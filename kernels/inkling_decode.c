@@ -1533,3 +1533,416 @@ void moe_gemv_iq4_nl_batch(const block_iq4_nl* __restrict__ W, const float* __re
     sum = wave64_sum(sum);
     if (lane == 0) y_all[((uint64_t)t * 8 + k_idx) * out_dim + row] = sum;
 }
+
+// ============================================================================
+// Wave64 Batched GEMV for M <= 4 (Speculative Verify without dequant_f16!)
+// Grid: (ceil(out_dim / 4), 1, 1), Block: (256, 1, 1)
+// ============================================================================
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemm_m4_q4_k(const block_q4_K* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+                  uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * WARPS_PER_BLOCK + warp;
+    if (row >= out_dim) return;
+
+    uint32_t nb = in_dim >> 8;
+    const block_q4_K* w_row = W + (uint64_t)row * nb;
+    uint32_t total_sub = nb << 3;
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t s = lane; s < total_sub; s += 64) {
+        uint32_t b = s >> 3;
+        uint32_t is = s & 7;
+        float d = fp16_to_f32(w_row[b].d);
+        float dmin = fp16_to_f32(w_row[b].dmin);
+        uint8_t sc, m;
+        get_scale_min_k4((int)is, w_row[b].scales, &sc, &m);
+        float ds = d * (float)sc;
+        float dm = dmin * (float)m;
+        uint32_t chunk = is >> 1;
+        uint32_t sub = is & 1;
+        const uint8_t* q = w_row[b].qs + chunk * 32;
+        uint32_t x_off = (b << 8) + is * 32;
+        float w[32];
+        if (sub == 0) {
+            for (int l = 0; l < 8; l++) {
+                uint32_t qw;
+                __builtin_memcpy(&qw, q + l * 4, 4);
+                w[l*4+0] = ds * (float)(qw & 0xF) - dm;
+                w[l*4+1] = ds * (float)((qw >> 8) & 0xF) - dm;
+                w[l*4+2] = ds * (float)((qw >> 16) & 0xF) - dm;
+                w[l*4+3] = ds * (float)((qw >> 24) & 0xF) - dm;
+            }
+        } else {
+            for (int l = 0; l < 8; l++) {
+                uint32_t qw;
+                __builtin_memcpy(&qw, q + l * 4, 4);
+                w[l*4+0] = ds * (float)((qw >> 4) & 0xF) - dm;
+                w[l*4+1] = ds * (float)((qw >> 12) & 0xF) - dm;
+                w[l*4+2] = ds * (float)((qw >> 20) & 0xF) - dm;
+                w[l*4+3] = ds * (float)(qw >> 28) - dm;
+            }
+        }
+        for (uint32_t t = 0; t < M; t++) {
+            const float4* x4 = (const float4*)(x + (uint64_t)t * in_dim + x_off);
+            float bs = 0.0f;
+            for (int l = 0; l < 8; l++) {
+                float4 xv = x4[l];
+                bs += w[l*4+0]*xv.x + w[l*4+1]*xv.y + w[l*4+2]*xv.z + w[l*4+3]*xv.w;
+            }
+            sum[t] += bs;
+        }
+    }
+    for (uint32_t t = 0; t < M; t++) {
+        float s = wave64_sum(sum[t]);
+        if (lane == 0) y[(uint64_t)t * out_dim + row] = s;
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemm_m4_q6_k(const block_q6_K* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+                  uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * WARPS_PER_BLOCK + warp;
+    if (row >= out_dim) return;
+
+    uint32_t nb = in_dim >> 8;
+    const block_q6_K* w_row = W + (uint64_t)row * nb;
+    uint32_t total_sub = nb << 3;
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t s = lane; s < total_sub; s += 64) {
+        uint32_t b = s >> 3;
+        uint32_t sub = s & 7;
+        uint32_t half_idx = sub >> 2;
+        uint32_t qtr = sub & 3;
+        float d = fp16_to_f32(w_row[b].d);
+        const uint8_t* ql = w_row[b].ql + half_idx * 64 + ((qtr & 1) * 32);
+        const uint8_t* qh = w_row[b].qh + half_idx * 32;
+        const int8_t* sc = w_row[b].scales + half_idx * 8 + qtr * 2;
+        uint32_t shift_qh = qtr * 2;
+        uint32_t shift_ql = (qtr >> 1) * 4;
+        float d0 = d * (float)sc[0], d1 = d * (float)sc[1];
+        float w[32];
+        for (int l = 0; l < 16; l++) {
+            int8_t q0 = (int8_t)(((ql[l] >> shift_ql) & 0xF) | (((qh[l] >> shift_qh) & 3) << 4)) - 32;
+            w[l] = d0 * (float)q0;
+        }
+        for (int l = 16; l < 32; l++) {
+            int8_t q1 = (int8_t)(((ql[l] >> shift_ql) & 0xF) | (((qh[l] >> shift_qh) & 3) << 4)) - 32;
+            w[l] = d1 * (float)q1;
+        }
+        uint32_t x_off = (b << 8) + sub * 32;
+        for (uint32_t t = 0; t < M; t++) {
+            const float4* x4 = (const float4*)(x + (uint64_t)t * in_dim + x_off);
+            float bs = 0.0f;
+            for (int l = 0; l < 8; l++) {
+                float4 xv = x4[l];
+                bs += w[l*4+0]*xv.x + w[l*4+1]*xv.y + w[l*4+2]*xv.z + w[l*4+3]*xv.w;
+            }
+            sum[t] += bs;
+        }
+    }
+    for (uint32_t t = 0; t < M; t++) {
+        float s = wave64_sum(sum[t]);
+        if (lane == 0) y[(uint64_t)t * out_dim + row] = s;
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemm_m4_q8_0(const block_q8_0* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+                  uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * WARPS_PER_BLOCK + warp;
+    if (row >= out_dim) return;
+
+    uint32_t nb = in_dim >> 5;
+    const block_q8_0* w_row = W + (uint64_t)row * nb;
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t b = lane; b < nb; b += 64) {
+        float d = fp16_to_f32(w_row[b].d);
+        float w[32];
+        for (int j = 0; j < 32; j++) w[j] = d * (float)w_row[b].qs[j];
+        for (uint32_t t = 0; t < M; t++) {
+            const float4* x4 = (const float4*)(x + (uint64_t)t * in_dim + (b << 5));
+            float bs = 0.0f;
+            for (int l = 0; l < 8; l++) {
+                float4 xv = x4[l];
+                bs += w[l*4+0]*xv.x + w[l*4+1]*xv.y + w[l*4+2]*xv.z + w[l*4+3]*xv.w;
+            }
+            sum[t] += bs;
+        }
+    }
+    for (uint32_t t = 0; t < M; t++) {
+        float s = wave64_sum(sum[t]);
+        if (lane == 0) y[(uint64_t)t * out_dim + row] = s;
+    }
+}
+
+// ============================================================================
+// Wave64 Grouped MoE for M <= 4 (half VGPRs + Wave64 coalescing)
+// Grid: (ceil(out_dim / 4), 128, 1), Block: (256, 1, 1) -> 4 Wave64 warps
+// ============================================================================
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void moe_grouped_m4_iq3_s(const block_iq3_s* __restrict__ W, const float* __restrict__ x_all,
+                          const uint32_t* __restrict__ exp_counts, const uint32_t* __restrict__ exp_offsets,
+                          const uint32_t* __restrict__ pair_tok, const uint32_t* __restrict__ pair_slot,
+                          float* __restrict__ y_all, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * WARPS_PER_BLOCK + warp;
+    if (row >= out_dim) return;
+
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 8;
+    const block_iq3_s* w_row = W + ((uint64_t)exp_id * out_dim + row) * nb;
+    uint32_t total_sub = nb << 3;
+
+    for (uint32_t base = 0; base < count; base += 4) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 4) n_tile = 4;
+        uint32_t toks[4], slots[4];
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t k = 0; k < n_tile; k++) {
+            toks[k] = pair_tok[off + base + k];
+            slots[k] = pair_slot[off + base + k];
+        }
+        for (uint32_t s = lane; s < total_sub; s += 64) {
+            const block_iq3_s* b = &w_row[s >> 3];
+            uint32_t ib32 = s & 7;
+            float d = fp16_to_f32(b->d);
+            uint8_t sc_byte = b->scales[ib32 >> 1];
+            float db = d * (float)(1 + 2 * ((ib32 & 1) ? (sc_byte >> 4) : (sc_byte & 0xF)));
+            const uint8_t* qs = b->qs + ib32 * 8;
+            const uint8_t qh = b->qh[ib32];
+            const uint8_t* signs = b->signs + ib32 * 4;
+            float w[32];
+            for (int l = 0; l < 4; l++) {
+                uint32_t g1 = iq3s_grid[qs[2*l+0] | (((uint32_t)qh << (8 - 2*l)) & 256)];
+                uint32_t g2 = iq3s_grid[qs[2*l+1] | (((uint32_t)qh << (7 - 2*l)) & 256)];
+                uint8_t sg = signs[l];
+                for (int j = 0; j < 4; j++) {
+                    w[l*8+j+0] = db * (float)((g1 >> (8*j)) & 0xFF) * ((sg & kmask_iq2xs[j+0]) ? -1.0f : 1.0f);
+                    w[l*8+j+4] = db * (float)((g2 >> (8*j)) & 0xFF) * ((sg & kmask_iq2xs[j+4]) ? -1.0f : 1.0f);
+                }
+            }
+            for (uint32_t k = 0; k < n_tile; k++) {
+                const float4* x4 = (const float4*)(x_all + (uint64_t)toks[k] * in_dim + (s << 5));
+                float bs = 0.0f;
+                for (int i = 0; i < 8; i++) {
+                    float4 xv = x4[i];
+                    bs += w[i*4+0]*xv.x + w[i*4+1]*xv.y + w[i*4+2]*xv.z + w[i*4+3]*xv.w;
+                }
+                acc[k] += bs;
+            }
+        }
+        for (uint32_t k = 0; k < n_tile; k++) {
+            float res = wave64_sum(acc[k]);
+            if (lane == 0) y_all[((uint64_t)toks[k] * 8 + slots[k]) * out_dim + row] = res;
+        }
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void moe_grouped_m4_iq3_xxs(const block_iq3_xxs* __restrict__ W, const float* __restrict__ x_all,
+                            const uint32_t* __restrict__ exp_counts, const uint32_t* __restrict__ exp_offsets,
+                            const uint32_t* __restrict__ pair_tok, const uint32_t* __restrict__ pair_slot,
+                            float* __restrict__ y_all, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * WARPS_PER_BLOCK + warp;
+    if (row >= out_dim) return;
+
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 8;
+    const block_iq3_xxs* w_row = W + ((uint64_t)exp_id * out_dim + row) * nb;
+    uint32_t total_sub = nb << 3;
+
+    for (uint32_t base = 0; base < count; base += 4) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 4) n_tile = 4;
+        uint32_t toks[4], slots[4];
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t k = 0; k < n_tile; k++) {
+            toks[k] = pair_tok[off + base + k];
+            slots[k] = pair_slot[off + base + k];
+        }
+        for (uint32_t s = lane; s < total_sub; s += 64) {
+            const block_iq3_xxs* b = &w_row[s >> 3];
+            uint32_t ib32 = s & 7;
+            float d = fp16_to_f32(b->d);
+            const uint8_t* qs = b->qs + ib32 * 8;
+            const uint8_t* ss = b->qs + 64 + ib32 * 4;
+            uint32_t aux32 = (uint32_t)ss[0] | ((uint32_t)ss[1] << 8) | ((uint32_t)ss[2] << 16) | ((uint32_t)ss[3] << 24);
+            float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+            float w[32];
+            for (int l = 0; l < 4; l++) {
+                uint8_t sg = ksigns_iq2xs[(aux32 >> (7*l)) & 127];
+                uint32_t g1 = iq3xxs_grid[qs[2*l+0]];
+                uint32_t g2 = iq3xxs_grid[qs[2*l+1]];
+                for (int j = 0; j < 4; j++) {
+                    w[l*8+j+0] = db * (float)((g1 >> (8*j)) & 0xFF) * ((sg & kmask_iq2xs[j+0]) ? -1.0f : 1.0f);
+                    w[l*8+j+4] = db * (float)((g2 >> (8*j)) & 0xFF) * ((sg & kmask_iq2xs[j+4]) ? -1.0f : 1.0f);
+                }
+            }
+            for (uint32_t k = 0; k < n_tile; k++) {
+                const float4* x4 = (const float4*)(x_all + (uint64_t)toks[k] * in_dim + (s << 5));
+                float bs = 0.0f;
+                for (int i = 0; i < 8; i++) {
+                    float4 xv = x4[i];
+                    bs += w[i*4+0]*xv.x + w[i*4+1]*xv.y + w[i*4+2]*xv.z + w[i*4+3]*xv.w;
+                }
+                acc[k] += bs;
+            }
+        }
+        for (uint32_t k = 0; k < n_tile; k++) {
+            float res = wave64_sum(acc[k]);
+            if (lane == 0) y_all[((uint64_t)toks[k] * 8 + slots[k]) * out_dim + row] = res;
+        }
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void moe_grouped_m4_q5_0(const block_q5_0* __restrict__ W, const float* __restrict__ x_all,
+                         const uint32_t* __restrict__ exp_counts, const uint32_t* __restrict__ exp_offsets,
+                         const uint32_t* __restrict__ pair_tok, const uint32_t* __restrict__ pair_slot,
+                         float* __restrict__ y_all, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * WARPS_PER_BLOCK + warp;
+    if (row >= out_dim) return;
+
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 5;
+    const block_q5_0* w_row = W + ((uint64_t)exp_id * out_dim + row) * nb;
+
+    for (uint32_t base = 0; base < count; base += 4) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 4) n_tile = 4;
+        uint32_t toks[4], slots[4];
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t k = 0; k < n_tile; k++) {
+            toks[k] = pair_tok[off + base + k];
+            slots[k] = pair_slot[off + base + k];
+        }
+        for (uint32_t b = lane; b < nb; b += 64) {
+            float d = fp16_to_f32(w_row[b].d);
+            uint32_t qh;
+            __builtin_memcpy(&qh, w_row[b].qh, 4);
+            float w[32];
+            for (int j = 0; j < 4; j++) {
+                uint32_t qw;
+                __builtin_memcpy(&qw, w_row[b].qs + j * 4, 4);
+                uint32_t j4 = j * 4;
+                w[j4+0]    = d * (float)((int)((qw & 0x0F) | (((qh >> (j4 + 0)) & 1) << 4)) - 16);
+                w[j4+1]    = d * (float)((int)(((qw >> 8) & 0x0F) | (((qh >> (j4 + 1)) & 1) << 4)) - 16);
+                w[j4+2]    = d * (float)((int)(((qw >> 16) & 0x0F) | (((qh >> (j4 + 2)) & 1) << 4)) - 16);
+                w[j4+3]    = d * (float)((int)(((qw >> 24) & 0x0F) | (((qh >> (j4 + 3)) & 1) << 4)) - 16);
+                w[16+j4+0] = d * (float)((int)(((qw >> 4) & 0x0F) | (((qh >> (j4 + 16)) & 1) << 4)) - 16);
+                w[16+j4+1] = d * (float)((int)(((qw >> 12) & 0x0F) | (((qh >> (j4 + 17)) & 1) << 4)) - 16);
+                w[16+j4+2] = d * (float)((int)(((qw >> 20) & 0x0F) | (((qh >> (j4 + 18)) & 1) << 4)) - 16);
+                w[16+j4+3] = d * (float)((int)((qw >> 28) | (((qh >> (j4 + 19)) & 1) << 4)) - 16);
+            }
+            for (uint32_t k = 0; k < n_tile; k++) {
+                const float4* x4 = (const float4*)(x_all + ((uint64_t)toks[k] * 8 + slots[k]) * in_dim + (b << 5));
+                float bs = 0.0f;
+                for (int i = 0; i < 8; i++) {
+                    float4 xv = x4[i];
+                    bs += w[i*4+0]*xv.x + w[i*4+1]*xv.y + w[i*4+2]*xv.z + w[i*4+3]*xv.w;
+                }
+                acc[k] += bs;
+            }
+        }
+        for (uint32_t k = 0; k < n_tile; k++) {
+            float res = wave64_sum(acc[k]);
+            if (lane == 0) y_all[((uint64_t)toks[k] * 8 + slots[k]) * out_dim + row] = res;
+        }
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void moe_grouped_m4_iq4_nl(const block_iq4_nl* __restrict__ W, const float* __restrict__ x_all,
+                           const uint32_t* __restrict__ exp_counts, const uint32_t* __restrict__ exp_offsets,
+                           const uint32_t* __restrict__ pair_tok, const uint32_t* __restrict__ pair_slot,
+                           float* __restrict__ y_all, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * WARPS_PER_BLOCK + warp;
+    if (row >= out_dim) return;
+
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 5;
+    const block_iq4_nl* w_row = W + ((uint64_t)exp_id * out_dim + row) * nb;
+
+    for (uint32_t base = 0; base < count; base += 4) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 4) n_tile = 4;
+        uint32_t toks[4], slots[4];
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t k = 0; k < n_tile; k++) {
+            toks[k] = pair_tok[off + base + k];
+            slots[k] = pair_slot[off + base + k];
+        }
+        for (uint32_t b = lane; b < nb; b += 64) {
+            float d = fp16_to_f32(w_row[b].d);
+            float w[32];
+            for (int j = 0; j < 4; j++) {
+                uint32_t qw;
+                __builtin_memcpy(&qw, w_row[b].qs + j * 4, 4);
+                uint32_t j4 = j * 4;
+                w[j4+0]    = d * (float)kvalues_iq4nl[qw & 0x0F];
+                w[j4+1]    = d * (float)kvalues_iq4nl[(qw >> 8) & 0x0F];
+                w[j4+2]    = d * (float)kvalues_iq4nl[(qw >> 16) & 0x0F];
+                w[j4+3]    = d * (float)kvalues_iq4nl[(qw >> 24) & 0x0F];
+                w[16+j4+0] = d * (float)kvalues_iq4nl[(qw >> 4) & 0x0F];
+                w[16+j4+1] = d * (float)kvalues_iq4nl[(qw >> 12) & 0x0F];
+                w[16+j4+2] = d * (float)kvalues_iq4nl[(qw >> 20) & 0x0F];
+                w[16+j4+3] = d * (float)kvalues_iq4nl[qw >> 28];
+            }
+            for (uint32_t k = 0; k < n_tile; k++) {
+                const float4* x4 = (const float4*)(x_all + ((uint64_t)toks[k] * 8 + slots[k]) * in_dim + (b << 5));
+                float bs = 0.0f;
+                for (int i = 0; i < 8; i++) {
+                    float4 xv = x4[i];
+                    bs += w[i*4+0]*xv.x + w[i*4+1]*xv.y + w[i*4+2]*xv.z + w[i*4+3]*xv.w;
+                }
+                acc[k] += bs;
+            }
+        }
+        for (uint32_t k = 0; k < n_tile; k++) {
+            float res = wave64_sum(acc[k]);
+            if (lane == 0) y_all[((uint64_t)toks[k] * 8 + slots[k]) * out_dim + row] = res;
+        }
+    }
+}

@@ -67,7 +67,7 @@ void dspark_mix_norm_f32(const float* __restrict__ taps,
                          const float* __restrict__ fuse,
                          const float* __restrict__ norm_w,
                          float* __restrict__ out,
-                         uint32_t mix_idx, uint32_t M, uint32_t dim, float eps) {
+                         uint32_t mix_idx, uint32_t tap_stride_m, uint32_t dim, float eps) {
     uint32_t t = __builtin_amdgcn_workgroup_id_x();
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
     uint32_t warp = tid >> 6;
@@ -75,7 +75,7 @@ void dspark_mix_norm_f32(const float* __restrict__ taps,
 
     const float* fm = fuse + mix_idx * 4;
     float f0 = fm[0], f1 = fm[1], f2 = fm[2], f3 = fm[3];
-    uint64_t m_stride = (uint64_t)M * dim;
+    uint64_t m_stride = (uint64_t)tap_stride_m * dim;
     const float* tp = taps + (uint64_t)t * dim;
     float* dst = out + (uint64_t)t * dim;
 
@@ -159,9 +159,10 @@ __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(64, 64)))
 void dspark_head_norm_rope_f32(float* __restrict__ X,
                                const float* __restrict__ norm_w,
-                               uint32_t pos_start,
+                               const uint32_t* __restrict__ pos_ptr,
                                uint32_t n_head, uint32_t head_dim,
                                float eps, float freq_base, uint32_t do_rope) {
+    uint32_t pos_start = pos_ptr[0];
     uint32_t h = __builtin_amdgcn_workgroup_id_x();
     uint32_t t = __builtin_amdgcn_workgroup_id_y();
     uint32_t lane = __builtin_amdgcn_workitem_id_x(); // 0..63
@@ -204,7 +205,8 @@ __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void dspark_kv_store_f16(const float* __restrict__ K, const float* __restrict__ V,
                          uint16_t* __restrict__ Kc, uint16_t* __restrict__ Vc,
-                         uint32_t pos_start, uint32_t cap, uint32_t kv_dim) {
+                         const uint32_t* __restrict__ pos_ptr, uint32_t cap, uint32_t kv_dim) {
+    uint32_t pos_start = pos_ptr[0];
     uint32_t i = __builtin_amdgcn_workgroup_id_x() * 256 + __builtin_amdgcn_workitem_id_x();
     uint32_t t = __builtin_amdgcn_workgroup_id_y();
     if (i < kv_dim) {
@@ -225,9 +227,12 @@ void dspark_attn_noncausal_f16(const float* __restrict__ Q,
                                const uint16_t* __restrict__ Kc,
                                const uint16_t* __restrict__ Vc,
                                float* __restrict__ out,
-                               uint32_t start_pos, uint32_t end_pos,
+                               const uint32_t* __restrict__ pos_ptr, uint32_t M,
                                uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
                                uint32_t cap, float qk_scale) {
+    uint32_t pos_anchor = pos_ptr[0];
+    uint32_t end_pos = pos_anchor + M;
+    uint32_t start_pos = (end_pos > cap) ? (end_pos - cap) : 0;
     uint32_t h = __builtin_amdgcn_workgroup_id_x();
     uint32_t qt = __builtin_amdgcn_workgroup_id_y();
     uint32_t lane = __builtin_amdgcn_workitem_id_x();
@@ -301,7 +306,7 @@ void dspark_markov_pack_f32(const float* __restrict__ state,
         if (i < rank) {
             joint_in[i] = state[i];
         } else if (i < 2 * rank) {
-            joint_in[i] = bf16_to_f32(w1_bf16[(uint64_t)prev_tok * rank + (i - rank)]);
+            joint_in[i] = bf16_to_f32(w1_bf16[i - rank]);
         } else if (i < 2 * rank + dim) {
             joint_in[i] = hidden_i[i - 2 * rank];
         } else {
@@ -427,10 +432,161 @@ void dspark_add_f32(float* __restrict__ a, const float* __restrict__ b, uint32_t
 
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void dspark_fill_mask_f32(float* __restrict__ dst, const float* __restrict__ mask_embd, uint32_t M, uint32_t dim) {
+void dspark_fill_mask_f32(float* __restrict__ dst, const float* __restrict__ mask_embd,
+                          uint32_t M, uint32_t dim, uint32_t mask_count) {
     uint32_t i = __builtin_amdgcn_workgroup_id_x() * 256 + __builtin_amdgcn_workitem_id_x();
     uint32_t t = __builtin_amdgcn_workgroup_id_y() + 1;
     if (t < M && i < dim) {
-        dst[(uint64_t)t * dim + i] = mask_embd[i];
+        uint32_t m_idx = (mask_count > 1) ? (t - 1) : 0;
+        dst[(uint64_t)t * dim + i] = mask_embd[(uint64_t)m_idx * dim + i];
     }
+}
+
+typedef struct __attribute__((packed)) {
+    uint16_t d;
+    int8_t qs[32];
+} block_q8_0;
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void dspark_gemm_q8_0_f32(const block_q8_0* __restrict__ W,
+                          const float* __restrict__ x,
+                          float* __restrict__ y,
+                          uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 4 + warp;
+    if (row >= out_dim) return;
+
+    uint32_t nb = in_dim >> 5;
+    const block_q8_0* w_row = W + (uint64_t)row * nb;
+    float acc[8];
+    for (uint32_t m = 0; m < M; m++) acc[m] = 0.0f;
+
+    for (uint32_t b = lane; b < nb; b += 64) {
+        float d = fp16_to_f32(w_row[b].d);
+        float w[32];
+        for (int j = 0; j < 32; j++) w[j] = d * (float)w_row[b].qs[j];
+        for (uint32_t m = 0; m < M; m++) {
+            const float4* x4 = (const float4*)(x + (uint64_t)m * in_dim + (b << 5));
+            float bs = 0.0f;
+            for (int i = 0; i < 8; i++) {
+                float4 xv = x4[i];
+                int k = i * 4;
+                bs += w[k+0] * xv.x + w[k+1] * xv.y + w[k+2] * xv.z + w[k+3] * xv.w;
+            }
+            acc[m] += bs;
+        }
+    }
+    for (uint32_t m = 0; m < M; m++) {
+        float s = wave64_sum(acc[m]);
+        if (lane == 0) y[(uint64_t)m * out_dim + row] = s;
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void dspark_add_copy_f32(const float* __restrict__ a, const float* __restrict__ b,
+                       float* __restrict__ out, uint32_t n) {
+    uint32_t i = __builtin_amdgcn_workgroup_id_x() * 256 + __builtin_amdgcn_workitem_id_x();
+    if (i < n) out[i] = a[i] + b[i];
+}
+
+// Pre-fold W_fold = W_lm_head (Q6_K [n_vocab, 2304]) @ W_hidden_out (BF16 [2304, 256]) -> Q8_0 [n_vocab, 256]
+// Grid: (n_vocab, 1, 1), Block: (256, 1, 1)
+static __attribute__((address_space(3), loader_uninitialized)) float lds_fold_row[256];
+static __attribute__((address_space(3), loader_uninitialized)) int8_t lds_fold_q8[256];
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void dspark_fold_q6k_bf16_to_q8_0(const block_q6_K* __restrict__ W_lm,
+                                  const uint16_t* __restrict__ W_ho_bf16,
+                                  block_q8_0* __restrict__ W_fold,
+                                  uint32_t n_vocab, uint32_t dim, uint32_t rank) {
+    uint32_t v = __builtin_amdgcn_workgroup_id_x();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    if (v >= n_vocab) return;
+
+    uint32_t nb = dim >> 8;
+    const block_q6_K* w_row = W_lm + (uint64_t)v * nb;
+    float acc = 0.0f;
+
+    for (uint32_t b = 0; b < nb; b++) {
+        uint32_t half_idx = tid >> 7;
+        uint32_t sub_in_half = tid & 127;
+        uint32_t qtr = sub_in_half >> 5;
+        uint32_t l = sub_in_half & 31;
+        uint32_t sc_idx = half_idx * 8 + qtr * 2 + (l >> 4);
+        const uint8_t* ql = w_row[b].ql + half_idx * 64 + ((qtr & 1) * 32);
+        const uint8_t* qh = w_row[b].qh + half_idx * 32;
+        uint32_t shift_qh = qtr * 2;
+        uint32_t shift_ql = (qtr >> 1) * 4;
+        int8_t q = (int8_t)(((ql[l] >> shift_ql) & 0xF) | (((qh[l] >> shift_qh) & 3) << 4)) - 32;
+        lds_fold_row[tid] = fp16_to_f32(w_row[b].d) * (float)w_row[b].scales[sc_idx] * (float)q;
+        LDS_BARRIER();
+
+        uint32_t k_base = b << 8;
+        for (uint32_t k = 0; k < 256; k++) {
+            acc += lds_fold_row[k] * bf16_to_f32(W_ho_bf16[(uint64_t)(k_base + k) * rank + tid]);
+        }
+        LDS_BARRIER();
+    }
+
+    // Quantize acc[0..255] into 8 Q8_0 blocks of 32
+    uint32_t lane = tid & 63;
+    float max_v = acc < 0.0f ? -acc : acc;
+    for (int off = 16; off >= 1; off >>= 1) {
+        float ov = bpermute_w64(lane ^ off, max_v);
+        if (ov > max_v) max_v = ov;
+    }
+    float d = max_v / 127.0f;
+    float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    float scaled = acc * id;
+    int qval = (int)(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
+    if (qval < -127) qval = -127;
+    if (qval > 127) qval = 127;
+    lds_fold_q8[tid] = (int8_t)qval;
+    LDS_BARRIER();
+
+    uint32_t blk_i = tid >> 5;
+    uint32_t in_b = tid & 31;
+    block_q8_0* out_b = W_fold + (uint64_t)v * (rank >> 5) + blk_i;
+    if (in_b == 0) out_b->d = f32_to_fp16_bits(d);
+    out_b->qs[in_b] = lds_fold_q8[blk_i * 32 + in_b];
+}
+
+// Fast Markov correction: out_logits[v] = base_logits[v] + b_fold[v] + dot(W_fold_q8_0[v], u)
+// Grid: (ceil(out_dim / 4), 1, 1), Block: (256, 1, 1) -> 1 Wave64 per row, 8 Q8_0 blocks/row
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void dspark_gemv_q8_0_add_f32(const block_q8_0* __restrict__ W_fold,
+                              const float* __restrict__ b_fold,
+                              const float* __restrict__ base_logits,
+                              const float* __restrict__ u,
+                              float* __restrict__ out_logits,
+                              uint32_t out_dim, uint32_t rank) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 4 + warp;
+    if (row >= out_dim) return;
+
+    uint32_t nb = rank >> 5; // 8
+    const block_q8_0* w_row = W_fold + (uint64_t)row * nb;
+    float sum = 0.0f;
+    if (lane < nb) {
+        float d = fp16_to_f32(w_row[lane].d);
+        const float4* x4 = (const float4*)(u + (lane << 5));
+        const int8_t* qs = w_row[lane].qs;
+        float bs = 0.0f;
+        for (int i = 0; i < 8; i++) {
+            float4 xv = x4[i];
+            int k = i * 4;
+            bs += (float)qs[k+0] * xv.x + (float)qs[k+1] * xv.y + (float)qs[k+2] * xv.z + (float)qs[k+3] * xv.w;
+        }
+        sum = d * bs;
+    }
+    sum = wave64_sum(sum);
+    if (lane == 0) out_logits[row] = base_logits[row] + b_fold[row] + sum;
 }

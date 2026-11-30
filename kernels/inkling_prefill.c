@@ -254,7 +254,8 @@ __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void shortconv_prefill_f32(const float* __restrict__ cur, const float* __restrict__ weight,
                            const float* __restrict__ dynamic, float* __restrict__ history,
                            const float* __restrict__ res_add,
-                           float* __restrict__ out, uint32_t M, uint32_t n_channels, uint32_t n_heads) {
+                           float* __restrict__ out, uint32_t M, uint32_t n_channels, uint32_t n_heads,
+                           float* __restrict__ hist_ckpts, uint32_t ckpt_stride) {
     uint32_t c = __builtin_amdgcn_workgroup_id_x() * 256 + __builtin_amdgcn_workitem_id_x();
     if (c >= n_channels) return;
 
@@ -284,6 +285,12 @@ void shortconv_prefill_f32(const float* __restrict__ cur, const float* __restric
         h0 = h1;
         h1 = h2;
         h2 = h3;
+        if (hist_ckpts) {
+            float* hc = hist_ckpts + (uint64_t)t * ckpt_stride + c * 3;
+            hc[0] = h0;
+            hc[1] = h1;
+            hc[2] = h2;
+        }
     }
     history[c * 3 + 0] = h0;
     history[c * 3 + 1] = h1;
@@ -295,7 +302,8 @@ __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void kv_store_prefill_f16(const float* __restrict__ K, const float* __restrict__ V,
                           uint16_t* __restrict__ K_cache, uint16_t* __restrict__ V_cache,
-                          uint32_t pos_start, uint32_t M, uint32_t capacity, uint32_t kv_dim) {
+                          const uint32_t* __restrict__ pos_ptr, uint32_t M, uint32_t capacity, uint32_t kv_dim) {
+    uint32_t pos_start = pos_ptr[0];
     uint32_t t = __builtin_amdgcn_workgroup_id_y();
     uint32_t i = __builtin_amdgcn_workgroup_id_x() * 256 + __builtin_amdgcn_workitem_id_x();
     if (i >= kv_dim) return;
@@ -310,7 +318,8 @@ __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(32, 32)))
 void kv_store_prefill_q4_0(const float* __restrict__ K, const float* __restrict__ V,
                            block_q4_0* __restrict__ K_cache, block_q4_0* __restrict__ V_cache,
-                           uint32_t pos_start, uint32_t M, uint32_t capacity, uint32_t kv_dim) {
+                           const uint32_t* __restrict__ pos_ptr, uint32_t M, uint32_t capacity, uint32_t kv_dim) {
+    uint32_t pos_start = pos_ptr[0];
     uint32_t t = __builtin_amdgcn_workgroup_id_y();
     uint32_t blk = __builtin_amdgcn_workgroup_id_x();
     uint32_t lane = __builtin_amdgcn_workitem_id_x();
@@ -371,10 +380,11 @@ void attn_rel_prefill_f16(const float* __restrict__ Q,
                           const float* __restrict__ rel_bias,
                           const float* __restrict__ sinks,
                           float* __restrict__ out,
-                          uint32_t pos_start,
+                          const uint32_t* __restrict__ pos_ptr,
                           uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
                           uint32_t capacity, uint32_t window,
                           uint32_t n_rel, uint32_t n_extent, float qk_scale) {
+    uint32_t pos_start = pos_ptr[0];
     uint32_t h = __builtin_amdgcn_workgroup_id_x();
     uint32_t qt = __builtin_amdgcn_workgroup_id_y();
     uint32_t lane = __builtin_amdgcn_workitem_id_x();
@@ -473,7 +483,8 @@ __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void clip_l2_prefill_f32(float* __restrict__ x, const float* __restrict__ scale_vec,
                          uint32_t n_heads, uint32_t dim, float threshold,
-                         uint32_t apply_tau, uint32_t pos_start, float inv_floor, float alpha) {
+                         uint32_t apply_tau, const uint32_t* __restrict__ pos_ptr, float inv_floor, float alpha) {
+    uint32_t pos_start = pos_ptr[0];
     uint32_t h = __builtin_amdgcn_workgroup_id_x();
     uint32_t t = __builtin_amdgcn_workgroup_id_y();
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
@@ -683,11 +694,12 @@ void attn_rel_prefill_q4_0(const float* __restrict__ Q,
                            const float* __restrict__ rel_bias,
                            const float* __restrict__ sinks,
                            float* __restrict__ out,
-                           uint32_t pos_start,
+                           const uint32_t* __restrict__ pos_ptr,
                            uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
                            uint32_t capacity, uint32_t window,
                            uint32_t n_rel, uint32_t n_extent, float qk_scale,
                            uint32_t M) {
+    uint32_t pos_start = pos_ptr[0];
     uint32_t kv_h = __builtin_amdgcn_workgroup_id_x();
     uint32_t qt_base = __builtin_amdgcn_workgroup_id_y() * 8;
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
