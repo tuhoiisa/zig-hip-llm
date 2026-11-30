@@ -1,0 +1,1593 @@
+const std = @import("std");
+const gguf = @import("gguf.zig");
+const hip = @import("hip.zig");
+
+pub const MAX_PHYS_LAYERS = 24;
+pub const MAX_LOGICAL_LAYERS = 48;
+pub const N_EXPERT = 128;
+pub const TOP_K = 8;
+
+pub const LayerWeights = struct {
+    wq: ?*anyopaque = null,
+    wq_type: gguf.GgmlType = .Q4_K,
+    wk: ?*anyopaque = null,
+    wk_type: gguf.GgmlType = .Q4_K,
+    wv: ?*anyopaque = null,
+    wv_type: gguf.GgmlType = .Q4_K,
+    wo: ?*anyopaque = null,
+    wo_type: gguf.GgmlType = .Q4_K,
+    wqkv_gate: ?*anyopaque = null,
+    wqkv_gate_type: gguf.GgmlType = .Q8_0,
+
+    attn_q_clip: ?*anyopaque = null,
+    attn_sink_proj: ?*anyopaque = null,
+    attn_sink_proj_type: gguf.GgmlType = .Q8_0,
+
+    attn_rel: ?*anyopaque = null,
+    attn_rel_type: gguf.GgmlType = .Q4_K,
+    attn_rel_bias: ?*anyopaque = null,
+    attn_rel_clip: ?*anyopaque = null,
+
+    attn_k_conv: ?*anyopaque = null,
+    attn_v_conv: ?*anyopaque = null,
+    attn_post_conv: ?*anyopaque = null,
+    ffn_post_conv: ?*anyopaque = null,
+
+    attn_norm: ?*anyopaque = null,
+    attn_q_inp_norm: ?*anyopaque = null,
+    attn_k_inp_norm: ?*anyopaque = null,
+    attn_v_inp_norm: ?*anyopaque = null,
+    attn_k_conv_proj: ?*anyopaque = null,
+    attn_k_conv_proj_type: gguf.GgmlType = .Q8_0,
+    attn_v_conv_proj: ?*anyopaque = null,
+    attn_v_conv_proj_type: gguf.GgmlType = .Q8_0,
+
+    attn_res_query: ?*anyopaque = null,
+    ffn_res_query: ?*anyopaque = null,
+
+    ffn_norm: ?*anyopaque = null,
+    ffn_gate_inp: ?*anyopaque = null,
+    ffn_exp_probs_b: ?*anyopaque = null,
+    ffn_gate_up_exps: ?*anyopaque = null,
+    ffn_gate_up_type: gguf.GgmlType = .IQ3_S,
+    ffn_down_exps: ?*anyopaque = null,
+    ffn_down_type: gguf.GgmlType = .Q5_0,
+};
+
+pub const LoopWeights = struct {
+    msg_query: ?*anyopaque = null,
+    ctrl_down: [4]?*anyopaque = .{ null, null, null, null },
+    ctrl_down_type: [4]gguf.GgmlType = .{ .Q8_0, .Q8_0, .Q8_0, .Q8_0 },
+    ctrl_gain: [4]?*anyopaque = .{ null, null, null, null },
+    ctrl_gain_type: [4]gguf.GgmlType = .{ .Q8_0, .Q8_0, .Q8_0, .Q8_0 },
+    ctrl_forget: [4]?*anyopaque = .{ null, null, null, null },
+    ctrl_forget_type: [4]gguf.GgmlType = .{ .Q8_0, .Q8_0, .Q8_0, .Q8_0 },
+};
+
+pub const Kernels = struct {
+    hmod: hip.hipModule_t,
+    gemv_f32: hip.hipFunction_t,
+    gemv_q8_0: hip.hipFunction_t,
+    gemv_q5_0: hip.hipFunction_t,
+    gemv_q4_k: hip.hipFunction_t,
+    gemv_q6_k: hip.hipFunction_t,
+    gemv_iq4_nl: hip.hipFunction_t,
+    moe_gemv_iq3_s: hip.hipFunction_t,
+    moe_gemv_iq3_xxs: hip.hipFunction_t,
+    moe_gemv_q5_0: hip.hipFunction_t,
+    moe_gemv_iq4_nl: hip.hipFunction_t,
+    moe_gemv_iq3_s_batch: hip.hipFunction_t,
+    moe_gemv_iq3_xxs_batch: hip.hipFunction_t,
+    moe_gemv_q5_0_batch: hip.hipFunction_t,
+    moe_gemv_iq4_nl_batch: hip.hipFunction_t,
+    rmsnorm_f32: hip.hipFunction_t,
+    clip_l2_f32: hip.hipFunction_t,
+    mix_attn_f32: hip.hipFunction_t,
+    mix_attn_fused_f32: hip.hipFunction_t,
+    shortconv_decode_f32: hip.hipFunction_t,
+    moe_router_topk_f32: hip.hipFunction_t,
+    situ_mul_f32: hip.hipFunction_t,
+    moe_reduce_f32: hip.hipFunction_t,
+    vec_add_f32: hip.hipFunction_t,
+    vec_mul_sigmoid_f32: hip.hipFunction_t,
+    loop_control_f32: hip.hipFunction_t,
+    logit_softcap_f32: hip.hipFunction_t,
+    kv_store_f16: hip.hipFunction_t,
+    attn_rel_decode_f32: hip.hipFunction_t,
+    kv_store_q4_0: hip.hipFunction_t,
+    attn_rel_decode_q4_0: hip.hipFunction_t,
+    argmax_f32: hip.hipFunction_t,
+    embed_lookup_q4_k: hip.hipFunction_t,
+    compute_tau_f32: hip.hipFunction_t,
+    inc_pos_u32: hip.hipFunction_t,
+    vec_scale_dev_f32: hip.hipFunction_t,
+
+    pub fn load(rt: *const hip.HipRuntime, path: [*:0]const u8) !Kernels {
+        var hmod: hip.hipModule_t = null;
+        try hip.check(rt.hipModuleLoad(&hmod, path));
+        return .{
+            .hmod = hmod,
+            .gemv_f32 = try getF(rt, hmod, "gemv_f32"),
+            .gemv_q8_0 = try getF(rt, hmod, "gemv_q8_0"),
+            .gemv_q5_0 = try getF(rt, hmod, "gemv_q5_0"),
+            .gemv_q4_k = try getF(rt, hmod, "gemv_q4_k"),
+            .gemv_q6_k = try getF(rt, hmod, "gemv_q6_k"),
+            .gemv_iq4_nl = try getF(rt, hmod, "gemv_iq4_nl"),
+            .moe_gemv_iq3_s = try getF(rt, hmod, "moe_gemv_iq3_s"),
+            .moe_gemv_iq3_xxs = try getF(rt, hmod, "moe_gemv_iq3_xxs"),
+            .moe_gemv_q5_0 = try getF(rt, hmod, "moe_gemv_q5_0"),
+            .moe_gemv_iq4_nl = try getF(rt, hmod, "moe_gemv_iq4_nl"),
+            .moe_gemv_iq3_s_batch = try getF(rt, hmod, "moe_gemv_iq3_s_batch"),
+            .moe_gemv_iq3_xxs_batch = try getF(rt, hmod, "moe_gemv_iq3_xxs_batch"),
+            .moe_gemv_q5_0_batch = try getF(rt, hmod, "moe_gemv_q5_0_batch"),
+            .moe_gemv_iq4_nl_batch = try getF(rt, hmod, "moe_gemv_iq4_nl_batch"),
+            .rmsnorm_f32 = try getF(rt, hmod, "rmsnorm_f32"),
+            .clip_l2_f32 = try getF(rt, hmod, "clip_l2_f32"),
+            .mix_attn_f32 = try getF(rt, hmod, "mix_attn_f32"),
+            .mix_attn_fused_f32 = try getF(rt, hmod, "mix_attn_fused_f32"),
+            .shortconv_decode_f32 = try getF(rt, hmod, "shortconv_decode_f32"),
+            .moe_router_topk_f32 = try getF(rt, hmod, "moe_router_topk_f32"),
+            .situ_mul_f32 = try getF(rt, hmod, "situ_mul_f32"),
+            .moe_reduce_f32 = try getF(rt, hmod, "moe_reduce_f32"),
+            .vec_add_f32 = try getF(rt, hmod, "vec_add_f32"),
+            .vec_mul_sigmoid_f32 = try getF(rt, hmod, "vec_mul_sigmoid_f32"),
+            .loop_control_f32 = try getF(rt, hmod, "loop_control_f32"),
+            .logit_softcap_f32 = try getF(rt, hmod, "logit_softcap_f32"),
+            .kv_store_f16 = try getF(rt, hmod, "kv_store_f16"),
+            .attn_rel_decode_f32 = try getF(rt, hmod, "attn_rel_decode_f32"),
+            .kv_store_q4_0 = try getF(rt, hmod, "kv_store_q4_0"),
+            .attn_rel_decode_q4_0 = try getF(rt, hmod, "attn_rel_decode_q4_0"),
+            .argmax_f32 = try getF(rt, hmod, "argmax_f32"),
+            .embed_lookup_q4_k = try getF(rt, hmod, "embed_lookup_q4_k"),
+            .compute_tau_f32 = try getF(rt, hmod, "compute_tau_f32"),
+            .inc_pos_u32 = try getF(rt, hmod, "inc_pos_u32"),
+            .vec_scale_dev_f32 = try getF(rt, hmod, "vec_scale_dev_f32"),
+        };
+    }
+
+    fn getF(rt: *const hip.HipRuntime, hmod: hip.hipModule_t, name: [*:0]const u8) !hip.hipFunction_t {
+        var f: hip.hipFunction_t = null;
+        try hip.check(rt.hipModuleGetFunction(&f, hmod, name));
+        return f;
+    }
+
+    pub fn gemvForType(self: *const Kernels, t: gguf.GgmlType) !hip.hipFunction_t {
+        return switch (t) {
+            .F32 => self.gemv_f32,
+            .Q8_0 => self.gemv_q8_0,
+            .Q5_0 => self.gemv_q5_0,
+            .Q4_K => self.gemv_q4_k,
+            .Q6_K => self.gemv_q6_k,
+            .IQ4_NL => self.gemv_iq4_nl,
+            else => error.UnsupportedGemvType,
+        };
+    }
+};
+
+pub const PrefillKernels = struct {
+    hmod: hip.hipModule_t,
+    f32_to_f16_pad: hip.hipFunction_t,
+    dequant_q4_k_f16: hip.hipFunction_t,
+    dequant_q8_0_f16: hip.hipFunction_t,
+    dequant_q6_k_f16: hip.hipFunction_t,
+    gemm_f16_wmma_prefill: hip.hipFunction_t,
+    gemm_f32_prefill: hip.hipFunction_t,
+    shortconv_prefill_f32: hip.hipFunction_t,
+    kv_store_prefill_f16: hip.hipFunction_t,
+    kv_store_prefill_q4_0: hip.hipFunction_t,
+    attn_rel_prefill_f16: hip.hipFunction_t,
+    attn_rel_prefill_q4_0: hip.hipFunction_t,
+    embed_lookup_prefill_q4_k: hip.hipFunction_t,
+    clip_l2_prefill_f32: hip.hipFunction_t,
+    mix_attn_prefill_f32: hip.hipFunction_t,
+    moe_router_topk_prefill_f32: hip.hipFunction_t,
+    moe_reduce_prefill_f32: hip.hipFunction_t,
+    moe_group_experts_prefill: hip.hipFunction_t,
+    moe_grouped_iq3_s_prefill: hip.hipFunction_t,
+    moe_grouped_iq3_xxs_prefill: hip.hipFunction_t,
+    moe_grouped_q5_0_prefill: hip.hipFunction_t,
+    moe_grouped_iq4_nl_prefill: hip.hipFunction_t,
+    ctrl_prep_prefill_f32: hip.hipFunction_t,
+    loop_control_prefill_f32: hip.hipFunction_t,
+    deinterleave3_prefill_f32: hip.hipFunction_t,
+
+    pub fn load(rt: *const hip.HipRuntime, path: [*:0]const u8) !PrefillKernels {
+        var hmod: hip.hipModule_t = null;
+        try hip.check(rt.hipModuleLoad(&hmod, path));
+        return .{
+            .hmod = hmod,
+            .f32_to_f16_pad = try Kernels.getF(rt, hmod, "f32_to_f16_pad"),
+            .dequant_q4_k_f16 = try Kernels.getF(rt, hmod, "dequant_q4_k_f16"),
+            .dequant_q8_0_f16 = try Kernels.getF(rt, hmod, "dequant_q8_0_f16"),
+            .dequant_q6_k_f16 = try Kernels.getF(rt, hmod, "dequant_q6_k_f16"),
+            .gemm_f16_wmma_prefill = try Kernels.getF(rt, hmod, "gemm_f16_wmma_prefill"),
+            .gemm_f32_prefill = try Kernels.getF(rt, hmod, "gemm_f32_prefill"),
+            .shortconv_prefill_f32 = try Kernels.getF(rt, hmod, "shortconv_prefill_f32"),
+            .kv_store_prefill_f16 = try Kernels.getF(rt, hmod, "kv_store_prefill_f16"),
+            .kv_store_prefill_q4_0 = try Kernels.getF(rt, hmod, "kv_store_prefill_q4_0"),
+            .attn_rel_prefill_f16 = try Kernels.getF(rt, hmod, "attn_rel_prefill_f16"),
+            .attn_rel_prefill_q4_0 = try Kernels.getF(rt, hmod, "attn_rel_prefill_q4_0"),
+            .embed_lookup_prefill_q4_k = try Kernels.getF(rt, hmod, "embed_lookup_prefill_q4_k"),
+            .clip_l2_prefill_f32 = try Kernels.getF(rt, hmod, "clip_l2_prefill_f32"),
+            .mix_attn_prefill_f32 = try Kernels.getF(rt, hmod, "mix_attn_prefill_f32"),
+            .moe_router_topk_prefill_f32 = try Kernels.getF(rt, hmod, "moe_router_topk_prefill_f32"),
+            .moe_reduce_prefill_f32 = try Kernels.getF(rt, hmod, "moe_reduce_prefill_f32"),
+            .moe_group_experts_prefill = try Kernels.getF(rt, hmod, "moe_group_experts_prefill"),
+            .moe_grouped_iq3_s_prefill = try Kernels.getF(rt, hmod, "moe_grouped_iq3_s_prefill"),
+            .moe_grouped_iq3_xxs_prefill = try Kernels.getF(rt, hmod, "moe_grouped_iq3_xxs_prefill"),
+            .moe_grouped_q5_0_prefill = try Kernels.getF(rt, hmod, "moe_grouped_q5_0_prefill"),
+            .moe_grouped_iq4_nl_prefill = try Kernels.getF(rt, hmod, "moe_grouped_iq4_nl_prefill"),
+            .ctrl_prep_prefill_f32 = try Kernels.getF(rt, hmod, "ctrl_prep_prefill_f32"),
+            .loop_control_prefill_f32 = try Kernels.getF(rt, hmod, "loop_control_prefill_f32"),
+            .deinterleave3_prefill_f32 = try Kernels.getF(rt, hmod, "deinterleave3_prefill_f32"),
+        };
+    }
+};
+
+pub const Engine = struct {
+    rt: hip.HipRuntime,
+    k: Kernels,
+    pk: ?PrefillKernels = null,
+    stream: hip.hipStream_t,
+    alloc: std.mem.Allocator,
+
+    // Hyperparameters
+    n_embd: u32 = 2304,
+    n_head: u32 = 24,
+    n_head_kv: u32 = 8,
+    head_dim: u32 = 128,
+    n_ff_exp: u32 = 1152,
+    n_rel: u32 = 16,
+    n_rel_extent: u32 = 1024,
+    n_swa: u32 = 1024,
+    n_vocab_padded: u32 = 201024,
+    n_vocab_unpadded: u32 = 200058,
+    n_phys: u32 = 24,
+    core_start: u32 = 6,
+    core_end: u32 = 18,
+    n_passes: u32 = 3,
+    loop_rank: u32 = 64,
+    attn_res_block_size: u32 = 6,
+    rms_eps: f32 = 1e-6,
+    qk_clip: f32 = 22.627417,
+    rel_clip: f32 = 8.0,
+    situ_beta: f32 = 4.0,
+    situ_linear_beta: f32 = 25.0,
+    expert_weights_scale: f32 = 8.0,
+    final_logit_softcap: f32 = 30.0,
+    log_scale_floor: f32 = 8192.0,
+    log_scale_alpha: f32 = 0.1,
+    is_swa: [MAX_PHYS_LAYERS]bool = undefined,
+
+    // Weights on GPU
+    tok_embd: ?*anyopaque = null,
+    tok_norm: ?*anyopaque = null,
+    output: ?*anyopaque = null,
+    output_type: gguf.GgmlType = .Q6_K,
+    output_norm: ?*anyopaque = null,
+    output_res_query: ?*anyopaque = null,
+    layers: [MAX_PHYS_LAYERS]LayerWeights = @splat(.{}),
+    loop_layers: [12]LoopWeights = @splat(.{}),
+
+    // State & KV cache on GPU
+    full_ctx_cap: u32 = 8192,
+    k_caches: [MAX_LOGICAL_LAYERS]?*anyopaque = @splat(null),
+    v_caches: [MAX_LOGICAL_LAYERS]?*anyopaque = @splat(null),
+    conv_hist: [MAX_LOGICAL_LAYERS]?*anyopaque = @splat(null),
+
+    // Scratchpad buffers on GPU
+    d_tok_id: ?*anyopaque = null,
+    d_pos: ?*anyopaque = null,
+    d_tau: ?*anyopaque = null,
+    d_out_id: ?*anyopaque = null,
+    d_cur: ?*anyopaque = null,
+    d_prelude: ?*anyopaque = null,
+    d_normed_blocks: [8]?*anyopaque = @splat(null),
+    d_prelude_blocks_count: usize = 0,
+    d_mix_states: ?*anyopaque = null, // up to 16 * n_embd
+    d_mixed: ?*anyopaque = null, // up to 4 * n_embd
+    d_msg: ?*anyopaque = null, // 4 * n_embd (dedicated loop msg buffer)
+    d_inp_q: ?*anyopaque = null,
+    d_inp_k: ?*anyopaque = null,
+    d_inp_v: ?*anyopaque = null,
+    d_ctrl_cat: ?*anyopaque = null, // 2 * n_embd
+    d_ctrl_gate: ?*anyopaque = null, // 64
+    d_ctrl_gain: ?*anyopaque = null, // n_embd
+    d_ctrl_forget: ?*anyopaque = null, // n_embd
+    d_q: ?*anyopaque = null, // 3072
+    d_k: ?*anyopaque = null, // 1024
+    d_v: ?*anyopaque = null, // 1024
+    d_k_conv: ?*anyopaque = null, // 1024
+    d_v_conv: ?*anyopaque = null, // 1024
+    d_k_dyn: ?*anyopaque = null, // 32
+    d_v_dyn: ?*anyopaque = null, // 32
+    d_r: ?*anyopaque = null, // 384
+    d_sinks: ?*anyopaque = null, // 24
+    d_attn_out: ?*anyopaque = null, // 3072
+    d_attn_gate: ?*anyopaque = null, // 3072
+    d_attn_proj: ?*anyopaque = null, // 2304
+    d_attn_post: ?*anyopaque = null, // 2304
+    d_ffn_inp: ?*anyopaque = null, // 2304
+    d_router_logits: ?*anyopaque = null, // 128
+    d_exp_ids: ?*anyopaque = null, // 8 * i32
+    d_exp_weights: ?*anyopaque = null, // 8 * f32
+    d_exp_gate_up: ?*anyopaque = null, // 8 * 2304
+    d_exp_act: ?*anyopaque = null, // 8 * 1152
+    d_exp_down: ?*anyopaque = null, // 8 * 2304
+    d_ffn_proj: ?*anyopaque = null, // 2304
+    d_ffn_post: ?*anyopaque = null, // 2304
+    d_logits: ?*anyopaque = null, // 201024
+
+    // Prefill scratchpads (chunk <= 64)
+    d_w_f16: ?*anyopaque = null, // 3072 * 2304 * 2 B
+    d_a_f16: ?*anyopaque = null, // 64 * 3072 * 2 B
+    d_p_tok_ids: ?*anyopaque = null, // 64 * u32
+    d_p_cur: ?*anyopaque = null, // 64 * 2304 * f32
+    d_p_prelude: ?*anyopaque = null, // 64 * 2304 * f32
+    d_p_normed_blocks: [8]?*anyopaque = @splat(null), // 64 * 2304 * f32 each
+    d_p_mixed: ?*anyopaque = null, // 64 * 4 * 2304 * f32
+    d_p_msg: ?*anyopaque = null, // 64 * 4 * 2304 * f32 (dedicated loop msg buffer)
+    d_p_inp_q: ?*anyopaque = null,
+    d_p_inp_k: ?*anyopaque = null,
+    d_p_inp_v: ?*anyopaque = null,
+    d_p_ctrl_cat: ?*anyopaque = null, // 64 * 2 * 2304 * f32
+    d_p_ctrl_gate: ?*anyopaque = null, // 64 * 64 * f32
+    d_p_ctrl_gain: ?*anyopaque = null, // 64 * 2304 * f32
+    d_p_ctrl_forget: ?*anyopaque = null, // 64 * 2304 * f32
+    d_p_q: ?*anyopaque = null, // 64 * 3072 * f32
+    d_p_k: ?*anyopaque = null, // 64 * 1024 * f32
+    d_p_v: ?*anyopaque = null, // 64 * 1024 * f32
+    d_p_k_conv: ?*anyopaque = null, // 64 * 1024 * f32
+    d_p_v_conv: ?*anyopaque = null, // 64 * 1024 * f32
+    d_p_k_dyn: ?*anyopaque = null, // 64 * 32 * f32
+    d_p_v_dyn: ?*anyopaque = null, // 64 * 32 * f32
+    d_p_r: ?*anyopaque = null, // 64 * 384 * f32
+    d_p_sinks: ?*anyopaque = null, // 64 * 24 * f32
+    d_p_attn_out: ?*anyopaque = null, // 64 * 3072 * f32
+    d_p_attn_gate: ?*anyopaque = null, // 64 * 3072 * f32
+    d_p_attn_proj: ?*anyopaque = null, // 64 * 2304 * f32
+    d_p_ffn_inp: ?*anyopaque = null, // 64 * 2304 * f32
+    d_p_router_logits: ?*anyopaque = null, // 64 * 128 * f32
+    d_p_exp_ids: ?*anyopaque = null, // 64 * 8 * i32
+    d_p_exp_counts: ?*anyopaque = null, // 128 * u32
+    d_p_exp_offsets: ?*anyopaque = null, // 128 * u32
+    d_p_pair_tok: ?*anyopaque = null, // 64 * 8 * u32
+    d_p_pair_slot: ?*anyopaque = null, // 64 * 8 * u32
+    d_p_exp_weights: ?*anyopaque = null, // 64 * 8 * f32
+    d_p_exp_gate_up: ?*anyopaque = null, // 64 * 8 * 2304 * f32
+    d_p_exp_act: ?*anyopaque = null, // 64 * 8 * 1152 * f32
+    d_p_exp_down: ?*anyopaque = null, // 64 * 8 * 2304 * f32
+    d_p_ffn_proj: ?*anyopaque = null, // 64 * 2304 * f32
+
+    decode_graph: hip.hipGraph_t = null,
+    decode_graph_exec: hip.hipGraphExec_t = null,
+
+    pub fn init(alloc: std.mem.Allocator, model_path: [*:0]const u8, hsaco_path: [*:0]const u8, full_ctx_cap: u32) !Engine {
+        var rt = try hip.HipRuntime.init();
+        errdefer rt.deinit();
+        try hip.check(rt.hipSetDevice(0));
+
+        const k = try Kernels.load(&rt, hsaco_path);
+        var stream: hip.hipStream_t = null;
+        try hip.check(rt.hipStreamCreate(&stream));
+
+        var eng = Engine{
+            .rt = rt,
+            .k = k,
+            .stream = stream,
+            .alloc = alloc,
+            .full_ctx_cap = full_ctx_cap,
+        };
+
+        var gf = try gguf.GgufFile.open(alloc, model_path);
+        defer gf.close();
+
+        // Read sliding window pattern
+        if (gf.kv_map.get("inkling2_loop.attention.sliding_window_pattern")) |v| {
+            switch (v) {
+                .array_bool => |arr| {
+                    for (0..24) |i| eng.is_swa[i] = arr[i];
+                },
+                else => return error.InvalidSwaPattern,
+            }
+        }
+
+        // Upload all model tensors to VRAM
+        try eng.uploadWeights(&gf);
+
+        // Allocate KV caches & recurrent shortconv states
+        const kv_dim = eng.n_head_kv * eng.head_dim; // 1024
+        for (0..MAX_LOGICAL_LAYERS) |slot| {
+            const phys = if (slot < eng.n_phys) slot else eng.core_start + (slot - eng.n_phys) % (eng.core_end - eng.core_start);
+            const is_swa = eng.is_swa[phys];
+            const cap = if (is_swa) eng.n_swa else eng.full_ctx_cap;
+            // SWA uses FP16 (2 B/elem), Full-Attention uses Q4_0 (18 B per 32 elems = 0.5625 B/elem)
+            const kv_bytes = if (is_swa) @as(usize, cap) * kv_dim * 2 else @as(usize, cap) * (kv_dim / 32) * 18;
+            eng.k_caches[slot] = try eng.rt.alloc(kv_bytes);
+            eng.v_caches[slot] = try eng.rt.alloc(kv_bytes);
+            try hip.check(eng.rt.hipMemset(eng.k_caches[slot], 0, kv_bytes));
+            try hip.check(eng.rt.hipMemset(eng.v_caches[slot], 0, kv_bytes));
+
+            // Shortconv state: (2*kv_dim + 2*n_embd) * 3 floats = 6656 * 3 * 4 B
+            const conv_bytes: usize = (2 * kv_dim + 2 * eng.n_embd) * 3 * 4;
+            eng.conv_hist[slot] = try eng.rt.alloc(conv_bytes);
+            try hip.check(eng.rt.hipMemset(eng.conv_hist[slot], 0, conv_bytes));
+        }
+
+        // Allocate scratchpads
+        eng.d_tok_id = try eng.rt.alloc(4);
+        eng.d_pos = try eng.rt.alloc(4);
+        eng.d_tau = try eng.rt.alloc(4);
+        eng.d_out_id = try eng.rt.alloc(4);
+        eng.d_cur = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_prelude = try eng.rt.alloc(eng.n_embd * 4);
+        for (0..8) |i| {
+            eng.d_normed_blocks[i] = try eng.rt.alloc(eng.n_embd * 4);
+        }
+        eng.d_mix_states = try eng.rt.alloc(16 * eng.n_embd * 4);
+        eng.d_mixed = try eng.rt.alloc(4 * eng.n_embd * 4);
+        eng.d_msg = try eng.rt.alloc(4 * eng.n_embd * 4);
+        eng.d_inp_q = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_inp_k = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_inp_v = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_ctrl_cat = try eng.rt.alloc(2 * eng.n_embd * 4);
+        eng.d_ctrl_gate = try eng.rt.alloc(eng.loop_rank * 4);
+        eng.d_ctrl_gain = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_ctrl_forget = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_q = try eng.rt.alloc(eng.n_head * eng.head_dim * 4);
+        eng.d_k = try eng.rt.alloc(kv_dim * 4);
+        eng.d_v = try eng.rt.alloc(kv_dim * 4);
+        eng.d_k_conv = try eng.rt.alloc(kv_dim * 4);
+        eng.d_v_conv = try eng.rt.alloc(kv_dim * 4);
+        eng.d_k_dyn = try eng.rt.alloc(4 * eng.n_head_kv * 4);
+        eng.d_v_dyn = try eng.rt.alloc(4 * eng.n_head_kv * 4);
+        eng.d_r = try eng.rt.alloc(eng.n_head * eng.n_rel * 4);
+        eng.d_sinks = try eng.rt.alloc(eng.n_head * 4);
+        eng.d_attn_out = try eng.rt.alloc(eng.n_head * eng.head_dim * 4);
+        eng.d_attn_gate = try eng.rt.alloc(eng.n_head * eng.head_dim * 4);
+        eng.d_attn_proj = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_attn_post = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_ffn_inp = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_router_logits = try eng.rt.alloc(N_EXPERT * 4);
+        eng.d_exp_ids = try eng.rt.alloc(TOP_K * 4);
+        eng.d_exp_weights = try eng.rt.alloc(TOP_K * 4);
+        eng.d_exp_gate_up = try eng.rt.alloc(TOP_K * 2 * eng.n_ff_exp * 4);
+        eng.d_exp_act = try eng.rt.alloc(TOP_K * eng.n_ff_exp * 4);
+        eng.d_exp_down = try eng.rt.alloc(TOP_K * eng.n_embd * 4);
+        eng.d_ffn_proj = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_ffn_post = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_logits = try eng.rt.alloc(eng.n_vocab_padded * 4);
+
+        try eng.captureDecodeGraph();
+        return eng;
+    }
+
+    fn uploadTensor(self: *Engine, gf: *const gguf.GgufFile, name: []const u8, out_type: ?*gguf.GgmlType) !?*anyopaque {
+        const idx = gf.tensor_map.get(name) orelse return error.MissingTensor;
+        const t = gf.tensors[idx];
+        if (out_type) |pt| pt.* = t.ggml_type;
+        const bytes = gf.tensorData(t);
+        const ptr = try self.rt.alloc(bytes.len);
+        try self.rt.upload(ptr, bytes);
+        return ptr;
+    }
+
+    fn uploadWeights(self: *Engine, gf: *const gguf.GgufFile) !void {
+        self.tok_embd = try self.uploadTensor(gf, "token_embd.weight", null);
+        self.tok_norm = try self.uploadTensor(gf, "token_embd_norm.weight", null);
+        self.output = try self.uploadTensor(gf, "output.weight", &self.output_type);
+        self.output_norm = try self.uploadTensor(gf, "output_norm.weight", null);
+        self.output_res_query = try self.uploadTensor(gf, "output_res_query.weight", null);
+
+        var buf: [128]u8 = undefined;
+        for (0..self.n_phys) |i| {
+            var lw = &self.layers[i];
+            lw.wq = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q.weight", .{i}), &lw.wq_type);
+            lw.wk = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k.weight", .{i}), &lw.wk_type);
+            lw.wv = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v.weight", .{i}), &lw.wv_type);
+            lw.wo = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_output.weight", .{i}), &lw.wo_type);
+            lw.wqkv_gate = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_gate.weight", .{i}), &lw.wqkv_gate_type);
+            lw.attn_q_clip = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_clip.weight", .{i}), null);
+            lw.attn_sink_proj = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_sink_proj.weight", .{i}), &lw.attn_sink_proj_type);
+            lw.attn_rel = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_rel.weight", .{i}), &lw.attn_rel_type);
+            lw.attn_rel_bias = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_rel_bias.weight", .{i}), null);
+            lw.attn_rel_clip = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_rel_clip.weight", .{i}), null);
+            lw.attn_k_conv = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_conv.weight", .{i}), null);
+            lw.attn_v_conv = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v_conv.weight", .{i}), null);
+            lw.attn_post_conv = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_post_conv.weight", .{i}), null);
+            lw.ffn_post_conv = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_post_conv.weight", .{i}), null);
+
+            if (self.is_swa[i]) {
+                lw.attn_norm = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_norm.weight", .{i}), null);
+            } else {
+                lw.attn_q_inp_norm = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_inp_norm.weight", .{i}), null);
+                lw.attn_k_inp_norm = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_inp_norm.weight", .{i}), null);
+                lw.attn_v_inp_norm = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v_inp_norm.weight", .{i}), null);
+                lw.attn_k_conv_proj = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_conv_proj.weight", .{i}), &lw.attn_k_conv_proj_type);
+                lw.attn_v_conv_proj = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v_conv_proj.weight", .{i}), &lw.attn_v_conv_proj_type);
+            }
+            if (i > 0) {
+                lw.attn_res_query = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_res_query.weight", .{i}), null);
+            }
+            lw.ffn_res_query = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_res_query.weight", .{i}), null);
+            lw.ffn_norm = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_norm.weight", .{i}), null);
+            lw.ffn_gate_inp = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_inp.weight", .{i}), null);
+            lw.ffn_exp_probs_b = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.exp_probs_b.bias", .{i}), null);
+            lw.ffn_gate_up_exps = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_up_exps.weight", .{i}), &lw.ffn_gate_up_type);
+            lw.ffn_down_exps = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down_exps.weight", .{i}), &lw.ffn_down_type);
+
+            if (i >= self.core_start and i < self.core_end) {
+                var lp = &self.loop_layers[i - self.core_start];
+                lp.msg_query = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_msg_query.weight", .{i}), null);
+                const ctrl_names = [4][]const u8{ "q", "k", "v", "ffn" };
+                for (0..4) |c| {
+                    lp.ctrl_down[c] = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_{s}_ctrl_down.weight", .{ i, ctrl_names[c] }), &lp.ctrl_down_type[c]);
+                    lp.ctrl_gain[c] = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_{s}_ctrl_gain.weight", .{ i, ctrl_names[c] }), &lp.ctrl_gain_type[c]);
+                    lp.ctrl_forget[c] = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_{s}_ctrl_forget.weight", .{ i, ctrl_names[c] }), &lp.ctrl_forget_type[c]);
+                }
+            }
+        }
+    }
+
+    fn launchGemv(self: *Engine, w: ?*anyopaque, wtype: gguf.GgmlType, x: ?*anyopaque, y: ?*anyopaque, out_dim: u32, in_dim: u32) !void {
+        const func = try self.k.gemvForType(wtype);
+        var w_arg = w;
+        var x_arg = x;
+        var y_arg = y;
+        var o_arg = out_dim;
+        var i_arg = in_dim;
+        var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
+        const gx = (out_dim + 3) / 4;
+        try self.rt.launch(func, gx, 1, 1, 256, 1, 1, 0, self.stream, &args);
+    }
+
+    fn launchRmsNorm(self: *Engine, x: ?*anyopaque, w: ?*anyopaque, y: ?*anyopaque, n_rows: u32, dim: u32) !void {
+        var x_arg = x;
+        var w_arg = w;
+        var y_arg = y;
+        var d_arg = dim;
+        var eps_arg = self.rms_eps;
+        var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&w_arg), @ptrCast(&y_arg), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+        try self.rt.launch(self.k.rmsnorm_f32, n_rows, 1, 1, 256, 1, 1, 0, self.stream, &args);
+    }
+
+    fn launchMix(self: *Engine, blocks: []const ?*anyopaque, cur: ?*anyopaque, query: ?*anyopaque, out: ?*anyopaque, n_queries: u32) !void {
+        var c_arg = cur;
+        var b0: ?*anyopaque = if (blocks.len > 0) blocks[0] else null;
+        var b1: ?*anyopaque = if (blocks.len > 1) blocks[1] else null;
+        var b2: ?*anyopaque = if (blocks.len > 2) blocks[2] else null;
+        var b3: ?*anyopaque = if (blocks.len > 3) blocks[3] else null;
+        var nb_arg: u32 = @intCast(blocks.len);
+        var q_arg = query;
+        var o_arg = out;
+        var d_arg = self.n_embd;
+        var eps_arg = self.rms_eps;
+        var args = [_]?*anyopaque{
+            @ptrCast(&c_arg), @ptrCast(&b0),     @ptrCast(&b1),  @ptrCast(&b2),  @ptrCast(&b3),
+            @ptrCast(&nb_arg), @ptrCast(&q_arg), @ptrCast(&o_arg), @ptrCast(&d_arg), @ptrCast(&eps_arg),
+        };
+        try self.rt.launch(self.k.mix_attn_fused_f32, n_queries, 1, 1, 256, 1, 1, 0, self.stream, &args);
+    }
+
+    fn launchControl(self: *Engine, cur: ?*anyopaque, msg: ?*anyopaque, lp: *const LoopWeights, ctrl: usize, out: ?*anyopaque) !void {
+        const dim = self.n_embd;
+        // rmsnorm(cur) -> d_ctrl_cat[0..dim], rmsnorm(msg) -> d_ctrl_cat[dim..2*dim]
+        try self.launchRmsNorm(cur, null, self.d_ctrl_cat, 1, dim);
+        const cat_hi: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_ctrl_cat.?) + dim * 4);
+        try self.launchRmsNorm(msg, null, cat_hi, 1, dim);
+
+        try self.launchGemv(lp.ctrl_down[ctrl], lp.ctrl_down_type[ctrl], self.d_ctrl_cat, self.d_ctrl_gate, self.loop_rank, 2 * dim);
+        try self.launchGemv(lp.ctrl_gain[ctrl], lp.ctrl_gain_type[ctrl], self.d_ctrl_gate, self.d_ctrl_gain, dim, self.loop_rank);
+        try self.launchGemv(lp.ctrl_forget[ctrl], lp.ctrl_forget_type[ctrl], self.d_ctrl_gate, self.d_ctrl_forget, dim, self.loop_rank);
+
+        var c_arg = cur;
+        var m_arg = msg;
+        var g_arg = self.d_ctrl_gain;
+        var f_arg = self.d_ctrl_forget;
+        var o_arg = out;
+        var n_arg = dim;
+        var args = [_]?*anyopaque{ @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&g_arg), @ptrCast(&f_arg), @ptrCast(&o_arg), @ptrCast(&n_arg) };
+        try self.rt.launch(self.k.loop_control_f32, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+    }
+
+    fn launchShortConv(self: *Engine, cur: ?*anyopaque, weight: ?*anyopaque, dyn: ?*anyopaque, hist: ?*anyopaque, res_add: ?*anyopaque, out: ?*anyopaque, n_channels: u32, n_heads: u32) !void {
+        var c_arg = cur;
+        var w_arg = weight;
+        var d_arg = dyn;
+        var h_arg = hist;
+        var r_arg = res_add;
+        var o_arg = out;
+        var nc_arg = n_channels;
+        var nh_arg = n_heads;
+        var args = [_]?*anyopaque{ @ptrCast(&c_arg), @ptrCast(&w_arg), @ptrCast(&d_arg), @ptrCast(&h_arg), @ptrCast(&r_arg), @ptrCast(&o_arg), @ptrCast(&nc_arg), @ptrCast(&nh_arg) };
+        try self.rt.launch(self.k.shortconv_decode_f32, (n_channels + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+    }
+
+    fn buildLayer(
+        self: *Engine,
+        slot: usize,
+        ip: usize,
+        blocks: *std.ArrayList(?*anyopaque),
+        d_msg: ?*anyopaque,
+        lp: ?*const LoopWeights,
+    ) !void {
+        const lw = &self.layers[ip];
+        const swa = self.is_swa[ip];
+        const dim = self.n_embd;
+        const kv_dim = self.n_head_kv * self.head_dim; // 1024
+        const q_dim = self.n_head * self.head_dim; // 3072
+
+        // Save inpSA into d_ffn_inp
+        try hip.check(self.rt.hipMemcpyAsync(self.d_ffn_inp, self.d_cur, dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+
+        var inp_q: ?*anyopaque = self.d_cur;
+        var inp_k: ?*anyopaque = self.d_cur;
+        var inp_v: ?*anyopaque = self.d_cur;
+
+        if (lw.attn_res_query) |arq| {
+            const nq: u32 = if (swa) 1 else 3;
+            try self.launchMix(blocks.items, self.d_cur, arq, self.d_mixed, nq);
+            inp_q = self.d_mixed;
+            if (swa) {
+                inp_k = self.d_mixed;
+                inp_v = self.d_mixed;
+            } else {
+                inp_k = @ptrFromInt(@intFromPtr(self.d_mixed.?) + dim * 4);
+                inp_v = @ptrFromInt(@intFromPtr(self.d_mixed.?) + 2 * dim * 4);
+            }
+        }
+
+        if (lp) |loop_w| {
+            const m0 = d_msg;
+            const m1: ?*anyopaque = @ptrFromInt(@intFromPtr(d_msg.?) + dim * 4);
+            const m2: ?*anyopaque = @ptrFromInt(@intFromPtr(d_msg.?) + 2 * dim * 4);
+            try self.launchControl(inp_q, m0, loop_w, 0, self.d_inp_q);
+            try self.launchControl(inp_k, m1, loop_w, 1, self.d_inp_k);
+            try self.launchControl(inp_v, m2, loop_w, 2, self.d_inp_v);
+            inp_q = self.d_inp_q;
+            inp_k = self.d_inp_k;
+            inp_v = self.d_inp_v;
+        }
+
+        if (swa) {
+            try self.launchRmsNorm(inp_q, lw.attn_norm, self.d_inp_q, 1, dim);
+            inp_q = self.d_inp_q;
+            if (lp != null) {
+                try self.launchRmsNorm(inp_k, lw.attn_norm, self.d_inp_k, 1, dim);
+                try self.launchRmsNorm(inp_v, lw.attn_norm, self.d_inp_v, 1, dim);
+                inp_k = self.d_inp_k;
+                inp_v = self.d_inp_v;
+            } else {
+                inp_k = self.d_inp_q;
+                inp_v = self.d_inp_q;
+            }
+        } else {
+            try self.launchRmsNorm(inp_q, lw.attn_q_inp_norm, self.d_inp_q, 1, dim);
+            try self.launchRmsNorm(inp_k, lw.attn_k_inp_norm, self.d_inp_k, 1, dim);
+            try self.launchRmsNorm(inp_v, lw.attn_v_inp_norm, self.d_inp_v, 1, dim);
+            inp_q = self.d_inp_q;
+            inp_k = self.d_inp_k;
+            inp_v = self.d_inp_v;
+        }
+
+        // Q, K, V, R, sinks, gate projections
+        try self.launchGemv(lw.wq, lw.wq_type, inp_q, self.d_q, q_dim, dim);
+        try self.launchGemv(lw.wk, lw.wk_type, inp_k, self.d_k, kv_dim, dim);
+        try self.launchGemv(lw.wv, lw.wv_type, inp_v, self.d_v, kv_dim, dim);
+        if (!swa) {
+            try self.launchGemv(lw.attn_k_conv_proj, lw.attn_k_conv_proj_type, inp_k, self.d_k_dyn, 4 * self.n_head_kv, dim);
+            try self.launchGemv(lw.attn_v_conv_proj, lw.attn_v_conv_proj_type, inp_v, self.d_v_dyn, 4 * self.n_head_kv, dim);
+        }
+
+        const hist_k = self.conv_hist[slot];
+        const hist_v: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + kv_dim * 3 * 4);
+        const hist_ao: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + 2 * kv_dim * 3 * 4);
+        const hist_fo: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + (2 * kv_dim + dim) * 3 * 4);
+
+        try self.launchShortConv(self.d_k, lw.attn_k_conv, if (swa) null else self.d_k_dyn, hist_k, null, self.d_k_conv, kv_dim, self.n_head_kv);
+        try self.launchShortConv(self.d_v, lw.attn_v_conv, if (swa) null else self.d_v_dyn, hist_v, null, self.d_v_conv, kv_dim, self.n_head_kv);
+
+        try self.launchGemv(lw.attn_rel, lw.attn_rel_type, inp_q, self.d_r, self.n_head * self.n_rel, dim);
+        try self.launchGemv(lw.attn_sink_proj, lw.attn_sink_proj_type, inp_q, self.d_sinks, self.n_head, dim);
+
+        // Clip Q, K, R (with fused tau_ptr for full-attn!) and RMSNorm V
+        const tau_ptr: ?*anyopaque = if (swa) null else self.d_tau;
+        {
+            var q_arg = self.d_q;
+            var qc_arg = lw.attn_q_clip;
+            var d_arg = self.head_dim;
+            var th_arg = self.qk_clip;
+            var tp_arg = tau_ptr;
+            var args = [_]?*anyopaque{ @ptrCast(&q_arg), @ptrCast(&qc_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&tp_arg) };
+            try self.rt.launch(self.k.clip_l2_f32, self.n_head, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        {
+            var k_arg = self.d_k_conv;
+            var null_p: ?*anyopaque = null;
+            var d_arg = self.head_dim;
+            var th_arg = self.qk_clip;
+            var tp_arg: ?*anyopaque = null;
+            var args = [_]?*anyopaque{ @ptrCast(&k_arg), @ptrCast(&null_p), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&tp_arg) };
+            try self.rt.launch(self.k.clip_l2_f32, self.n_head_kv, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        try self.launchRmsNorm(self.d_v_conv, null, self.d_v_conv, self.n_head_kv, self.head_dim);
+        {
+            var r_arg = self.d_r;
+            var rc_arg = lw.attn_rel_clip;
+            var d_arg = self.n_rel;
+            var th_arg = self.rel_clip;
+            var tp_arg = tau_ptr;
+            var args = [_]?*anyopaque{ @ptrCast(&r_arg), @ptrCast(&rc_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&tp_arg) };
+            try self.rt.launch(self.k.clip_l2_f32, self.n_head, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+
+        // KV store (FP16 for SWA, Q4_0 for Full-Attention)
+        const cap: u32 = if (swa) self.n_swa else self.full_ctx_cap;
+        {
+            var k_arg = self.d_k_conv;
+            var v_arg = self.d_v_conv;
+            var kc_arg = self.k_caches[slot];
+            var vc_arg = self.v_caches[slot];
+            var p_arg = self.d_pos;
+            var c_arg = cap;
+            var kvd_arg = kv_dim;
+            var args = [_]?*anyopaque{ @ptrCast(&k_arg), @ptrCast(&v_arg), @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&p_arg), @ptrCast(&c_arg), @ptrCast(&kvd_arg) };
+            if (swa) {
+                try self.rt.launch(self.k.kv_store_f16, (kv_dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            } else {
+                try self.rt.launch(self.k.kv_store_q4_0, kv_dim / 32, 1, 1, 32, 1, 1, 0, self.stream, &args);
+            }
+        }
+
+        // Attention
+        {
+            var q_arg = self.d_q;
+            var kc_arg = self.k_caches[slot];
+            var vc_arg = self.v_caches[slot];
+            var r_arg = self.d_r;
+            var rb_arg = lw.attn_rel_bias;
+            var s_arg = self.d_sinks;
+            var o_arg = self.d_attn_out;
+            var p_arg = self.d_pos;
+            var nh_arg = self.n_head;
+            var nhkv_arg = self.n_head_kv;
+            var hd_arg = self.head_dim;
+            var c_arg = cap;
+            var w_arg: u32 = if (swa) self.n_swa else self.full_ctx_cap;
+            var nr_arg = self.n_rel;
+            var ne_arg: u32 = if (swa) self.n_swa else self.n_rel_extent;
+            var sc_arg: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
+            var args = [_]?*anyopaque{
+                @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
+                @ptrCast(&rb_arg),  @ptrCast(&s_arg),  @ptrCast(&o_arg),  @ptrCast(&p_arg),
+                @ptrCast(&nh_arg),  @ptrCast(&nhkv_arg), @ptrCast(&hd_arg), @ptrCast(&c_arg),
+                @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg),
+            };
+            const attn_func = if (swa) self.k.attn_rel_decode_f32 else self.k.attn_rel_decode_q4_0;
+            try self.rt.launch(attn_func, self.n_head, 1, 1, 64, 1, 1, 0, self.stream, &args);
+        }
+
+        // Gate + WO + Post-Conv
+        try self.launchGemv(lw.wqkv_gate, lw.wqkv_gate_type, self.d_inp_q, self.d_attn_gate, q_dim, dim);
+        {
+            var a_arg = self.d_attn_out;
+            var g_arg = self.d_attn_gate;
+            var n_arg = q_dim;
+            var args = [_]?*anyopaque{ @ptrCast(&a_arg), @ptrCast(&g_arg), @ptrCast(&n_arg) };
+            try self.rt.launch(self.k.vec_mul_sigmoid_f32, (q_dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        try self.launchGemv(lw.wo, lw.wo_type, self.d_attn_out, self.d_attn_proj, dim, q_dim);
+
+        // Residual stream or push block (fuse residual add into shortconv_decode_f32!)
+        if (ip % self.attn_res_block_size == 0) {
+            const b_slot = blocks.items.len;
+            try self.launchRmsNorm(self.d_ffn_inp, null, self.d_normed_blocks[b_slot], 1, dim);
+            try blocks.append(self.alloc, self.d_normed_blocks[b_slot]);
+            try self.launchShortConv(self.d_attn_proj, lw.attn_post_conv, null, hist_ao, null, self.d_cur, dim, 1);
+        } else {
+            try self.launchShortConv(self.d_attn_proj, lw.attn_post_conv, null, hist_ao, self.d_ffn_inp, self.d_cur, dim, 1);
+        }
+
+        // Save ffn_inp = d_cur
+        try hip.check(self.rt.hipMemcpyAsync(self.d_ffn_inp, self.d_cur, dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+
+        // MoE mix + control + norm
+        try self.launchMix(blocks.items, self.d_cur, lw.ffn_res_query, self.d_cur, 1);
+        if (lp) |loop_w| {
+            const m3: ?*anyopaque = @ptrFromInt(@intFromPtr(d_msg.?) + 3 * dim * 4);
+            try self.launchControl(self.d_cur, m3, loop_w, 3, self.d_cur);
+        }
+        try self.launchRmsNorm(self.d_cur, lw.ffn_norm, self.d_cur, 1, dim);
+
+        // MoE Router + Top-8
+        try self.launchGemv(lw.ffn_gate_inp, .F32, self.d_cur, self.d_router_logits, N_EXPERT, dim);
+        {
+            var l_arg = self.d_router_logits;
+            var b_arg = lw.ffn_exp_probs_b;
+            var id_arg = self.d_exp_ids;
+            var w_arg = self.d_exp_weights;
+            var sc_arg = self.expert_weights_scale;
+            var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&b_arg), @ptrCast(&id_arg), @ptrCast(&w_arg), @ptrCast(&sc_arg) };
+            try self.rt.launch(self.k.moe_router_topk_f32, 1, 1, 1, 64, 1, 1, 0, self.stream, &args);
+        }
+
+        // MoE Gate+Up (2*1152 = 2304) -> 32 rows per block (8 lanes/row)
+        {
+            const ffn_gu_func = if (lw.ffn_gate_up_type == .IQ3_S) self.k.moe_gemv_iq3_s else self.k.moe_gemv_iq3_xxs;
+            var w_arg = lw.ffn_gate_up_exps;
+            var x_arg = self.d_cur;
+            var id_arg = self.d_exp_ids;
+            var y_arg = self.d_exp_gate_up;
+            var o_arg: u32 = 2 * self.n_ff_exp;
+            var i_arg = dim;
+            var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&id_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
+            try self.rt.launch(ffn_gu_func, (o_arg + 3) / 4, TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+
+        // Situ activation
+        {
+            var gu_arg = self.d_exp_gate_up;
+            var o_arg = self.d_exp_act;
+            var ffn_arg = self.n_ff_exp;
+            var b_arg = self.situ_beta;
+            var lb_arg = self.situ_linear_beta;
+            var args = [_]?*anyopaque{ @ptrCast(&gu_arg), @ptrCast(&o_arg), @ptrCast(&ffn_arg), @ptrCast(&b_arg), @ptrCast(&lb_arg) };
+            try self.rt.launch(self.k.situ_mul_f32, (self.n_ff_exp + 255) / 256, TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+
+        // MoE Down
+        {
+            const ffn_dn_func = if (lw.ffn_down_type == .Q5_0) self.k.moe_gemv_q5_0 else self.k.moe_gemv_iq4_nl;
+            var w_arg = lw.ffn_down_exps;
+            var x_arg = self.d_exp_act;
+            var id_arg = self.d_exp_ids;
+            var y_arg = self.d_exp_down;
+            var o_arg = dim;
+            var i_arg = self.n_ff_exp;
+            var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&id_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
+            try self.rt.launch(ffn_dn_func, (dim + 3) / 4, TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+
+        // MoE Reduce + Post-Conv + Residual
+        {
+            var eo_arg = self.d_exp_down;
+            var ew_arg = self.d_exp_weights;
+            var o_arg = self.d_ffn_proj;
+            var d_arg = dim;
+            var args = [_]?*anyopaque{ @ptrCast(&eo_arg), @ptrCast(&ew_arg), @ptrCast(&o_arg), @ptrCast(&d_arg) };
+            try self.rt.launch(self.k.moe_reduce_f32, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        try self.launchShortConv(self.d_ffn_proj, lw.ffn_post_conv, null, hist_fo, self.d_ffn_inp, self.d_cur, dim, 1);
+    }
+
+    fn captureDecodeGraph(self: *Engine) !void {
+        const dim = self.n_embd;
+        try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
+
+        // 1. Embedding lookup + tok_norm + compute tau
+        {
+            var e_arg = self.tok_embd;
+            var id_arg = self.d_tok_id;
+            var o_arg = self.d_cur;
+            var d_arg = dim;
+            var args = [_]?*anyopaque{ @ptrCast(&e_arg), @ptrCast(&id_arg), @ptrCast(&o_arg), @ptrCast(&d_arg) };
+            try self.rt.launch(self.k.embed_lookup_q4_k, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        try self.launchRmsNorm(self.d_cur, self.tok_norm, self.d_cur, 1, dim);
+        {
+            var p_arg = self.d_pos;
+            var t_arg = self.d_tau;
+            var inv_f: f32 = 1.0 / self.log_scale_floor;
+            var alpha = self.log_scale_alpha;
+            var args = [_]?*anyopaque{ @ptrCast(&p_arg), @ptrCast(&t_arg), @ptrCast(&inv_f), @ptrCast(&alpha) };
+            try self.rt.launch(self.k.compute_tau_f32, 1, 1, 1, 64, 1, 1, 0, self.stream, &args);
+        }
+
+        var blocks: std.ArrayList(?*anyopaque) = .empty;
+        defer blocks.deinit(self.alloc);
+
+        // Prelude (0..5)
+        for (0..self.core_start) |il| {
+            try self.buildLayer(il, il, &blocks, null, null);
+        }
+
+        // Save prelude output & block count
+        try hip.check(self.rt.hipMemcpyAsync(self.d_prelude, self.d_cur, dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+        const prelude_blocks_len = blocks.items.len;
+
+        // Loop passes 0..2 on layers 6..17
+        for (0..self.n_passes) |pass| {
+            var bank: std.ArrayList(?*anyopaque) = .empty;
+            defer bank.deinit(self.alloc);
+            if (pass > 0) {
+                for (prelude_blocks_len + 1..blocks.items.len) |bi| {
+                    try bank.append(self.alloc, blocks.items[bi]);
+                }
+                // bank_out = d_cur; restore d_cur = d_prelude, blocks = prelude_blocks
+                // Save bank_out into d_attn_post temporarily? No, launchMix reads bank_out before overwriting d_cur!
+                // Wait: launchMix needs bank_out to stay valid while d_cur is restored per-layer?
+                // Actually, in pass > 0, bank_out is fixed for the entire pass! Let's save bank_out in d_normed_blocks[7]!
+                try hip.check(self.rt.hipMemcpyAsync(self.d_normed_blocks[7], self.d_cur, dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+                try hip.check(self.rt.hipMemcpyAsync(self.d_cur, self.d_prelude, dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+                blocks.shrinkRetainingCapacity(prelude_blocks_len);
+            }
+            for (self.core_start..self.core_end) |ip| {
+                const slot = if (pass == 0) ip else self.n_phys + (pass - 1) * (self.core_end - self.core_start) + (ip - self.core_start);
+                if (pass == 0) {
+                    try self.buildLayer(slot, ip, &blocks, null, null);
+                } else {
+                    const lp = &self.loop_layers[ip - self.core_start];
+                    try self.launchMix(bank.items, self.d_normed_blocks[7], lp.msg_query, self.d_msg, 4);
+                    try self.buildLayer(slot, ip, &blocks, self.d_msg, lp);
+                }
+            }
+        }
+
+        // Epilogue (18..23)
+        for (self.core_end..self.n_phys) |il| {
+            try self.buildLayer(il, il, &blocks, null, null);
+        }
+
+        // Output
+        try self.launchMix(blocks.items, self.d_cur, self.output_res_query, self.d_cur, 1);
+        try self.launchRmsNorm(self.d_cur, self.output_norm, self.d_cur, 1, dim);
+        try self.launchGemv(self.output, self.output_type, self.d_cur, self.d_logits, self.n_vocab_unpadded, dim);
+        {
+            var l_arg = self.d_logits;
+            var n_arg = self.n_vocab_unpadded;
+            var cap = self.final_logit_softcap;
+            var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&n_arg), @ptrCast(&cap) };
+            try self.rt.launch(self.k.logit_softcap_f32, (self.n_vocab_unpadded + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        {
+            var l_arg = self.d_logits;
+            var o_arg = self.d_out_id;
+            var n_arg = self.n_vocab_unpadded;
+            var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&o_arg), @ptrCast(&n_arg) };
+            try self.rt.launch(self.k.argmax_f32, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        {
+            var p_arg = self.d_pos;
+            var args = [_]?*anyopaque{@ptrCast(&p_arg)};
+            try self.rt.launch(self.k.inc_pos_u32, 1, 1, 1, 64, 1, 1, 0, self.stream, &args);
+        }
+
+        try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.decode_graph));
+        try hip.check(self.rt.hipGraphInstantiate(&self.decode_graph_exec, self.decode_graph, null, null, 0));
+    }
+
+    pub fn resetState(self: *Engine) !void {
+        const kv_dim = self.n_head_kv * self.head_dim;
+        const conv_bytes: usize = (2 * kv_dim + 2 * self.n_embd) * 3 * 4;
+        for (0..MAX_LOGICAL_LAYERS) |slot| {
+            try hip.check(self.rt.hipMemsetAsync(self.conv_hist[slot], 0, conv_bytes, self.stream));
+        }
+        var zero: u32 = 0;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &zero, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+    }
+
+    pub fn stepToken(self: *Engine, tok_id: u32) !u32 {
+        var tid = tok_id;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &tid, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipGraphLaunch(self.decode_graph_exec, self.stream));
+        var next_id: u32 = 0;
+        try hip.check(self.rt.hipMemcpyAsync(&next_id, self.d_out_id, 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        return next_id;
+    }
+
+    pub fn vramUsedMiB(self: *const Engine) !usize {
+        var free_b: usize = 0;
+        var total_b: usize = 0;
+        try hip.check(self.rt.hipMemGetInfo(&free_b, &total_b));
+        return (total_b - free_b) / (1024 * 1024);
+    }
+
+    pub fn initPrefill(self: *Engine, prefill_hsaco_path: [*:0]const u8) !void {
+        if (self.pk != null) return;
+        self.pk = try PrefillKernels.load(&self.rt, prefill_hsaco_path);
+        const dim = self.n_embd;
+        const kv_dim = self.n_head_kv * self.head_dim;
+        const q_dim = self.n_head * self.head_dim;
+        const C: usize = 128;
+
+        self.d_w_f16 = try self.rt.alloc(q_dim * dim * 2); // 3072 * 2304 * 2 B = 13.5 MiB
+        self.d_a_f16 = try self.rt.alloc(C * q_dim * 2);
+        self.d_p_tok_ids = try self.rt.alloc(C * 4);
+        self.d_p_cur = try self.rt.alloc(C * dim * 4);
+        self.d_p_prelude = try self.rt.alloc(C * dim * 4);
+        for (0..8) |i| self.d_p_normed_blocks[i] = try self.rt.alloc(C * dim * 4);
+        self.d_p_mixed = try self.rt.alloc(C * 4 * dim * 4);
+        self.d_p_msg = try self.rt.alloc(C * 4 * dim * 4);
+        self.d_p_inp_q = try self.rt.alloc(C * dim * 4);
+        self.d_p_inp_k = try self.rt.alloc(C * dim * 4);
+        self.d_p_inp_v = try self.rt.alloc(C * dim * 4);
+        self.d_p_ctrl_cat = try self.rt.alloc(C * 2 * dim * 4);
+        self.d_p_ctrl_gate = try self.rt.alloc(C * self.loop_rank * 4);
+        self.d_p_ctrl_gain = try self.rt.alloc(C * dim * 4);
+        self.d_p_ctrl_forget = try self.rt.alloc(C * dim * 4);
+        self.d_p_q = try self.rt.alloc(C * q_dim * 4);
+        self.d_p_k = try self.rt.alloc(C * kv_dim * 4);
+        self.d_p_v = try self.rt.alloc(C * kv_dim * 4);
+        self.d_p_k_conv = try self.rt.alloc(C * kv_dim * 4);
+        self.d_p_v_conv = try self.rt.alloc(C * kv_dim * 4);
+        self.d_p_k_dyn = try self.rt.alloc(C * 4 * self.n_head_kv * 4);
+        self.d_p_v_dyn = try self.rt.alloc(C * 4 * self.n_head_kv * 4);
+        self.d_p_r = try self.rt.alloc(C * self.n_head * self.n_rel * 4);
+        self.d_p_sinks = try self.rt.alloc(C * self.n_head * 4);
+        self.d_p_attn_out = try self.rt.alloc(C * q_dim * 4);
+        self.d_p_attn_gate = try self.rt.alloc(C * q_dim * 4);
+        self.d_p_attn_proj = try self.rt.alloc(C * dim * 4);
+        self.d_p_ffn_inp = try self.rt.alloc(C * dim * 4);
+        self.d_p_router_logits = try self.rt.alloc(C * N_EXPERT * 4);
+        self.d_p_exp_ids = try self.rt.alloc(C * TOP_K * 4);
+        self.d_p_exp_counts = try self.rt.alloc(N_EXPERT * 4);
+        self.d_p_exp_offsets = try self.rt.alloc(N_EXPERT * 4);
+        self.d_p_pair_tok = try self.rt.alloc(C * TOP_K * 4);
+        self.d_p_pair_slot = try self.rt.alloc(C * TOP_K * 4);
+        self.d_p_exp_weights = try self.rt.alloc(C * TOP_K * 4);
+        self.d_p_exp_gate_up = try self.rt.alloc(C * TOP_K * 2 * self.n_ff_exp * 4);
+        self.d_p_exp_act = try self.rt.alloc(C * TOP_K * self.n_ff_exp * 4);
+        self.d_p_exp_down = try self.rt.alloc(C * TOP_K * dim * 4);
+        self.d_p_ffn_proj = try self.rt.alloc(C * dim * 4);
+    }
+
+    fn launchGemmPrefill(self: *Engine, w: ?*anyopaque, wtype: gguf.GgmlType, x: ?*anyopaque, y: ?*anyopaque, M: u32, out_dim: u32, in_dim: u32) !void {
+        const pk = &self.pk.?;
+        if (wtype == .F32) {
+            var a_arg = x;
+            var b_arg = w;
+            var c_arg = y;
+            var m_arg = M;
+            var n_arg = out_dim;
+            var k_arg = in_dim;
+            var args = [_]?*anyopaque{ @ptrCast(&a_arg), @ptrCast(&b_arg), @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&n_arg), @ptrCast(&k_arg) };
+            try self.rt.launch(pk.gemm_f32_prefill, out_dim, M, 1, 64, 1, 1, 0, self.stream, &args);
+            return;
+        }
+        // Dequantize W -> d_w_f16
+        {
+            var w_arg = w;
+            var o_arg = self.d_w_f16;
+            var n_arg = out_dim;
+            var k_arg = in_dim;
+            var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&o_arg), @ptrCast(&n_arg), @ptrCast(&k_arg) };
+            if (wtype == .Q4_K) {
+                const nb = in_dim >> 8;
+                try self.rt.launch(pk.dequant_q4_k_f16, (out_dim * nb + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            } else if (wtype == .Q6_K) {
+                const nb = in_dim >> 8;
+                try self.rt.launch(pk.dequant_q6_k_f16, (out_dim * nb + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            } else if (wtype == .Q8_0) {
+                const nb = in_dim >> 5;
+                try self.rt.launch(pk.dequant_q8_0_f16, (out_dim * nb + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            } else return error.UnsupportedPrefillGemmType;
+        }
+        // Convert x -> d_a_f16 padded to multiple of 64
+        const M_pad: u32 = ((M + 63) / 64) * 64;
+        {
+            var s_arg = x;
+            var d_arg = self.d_a_f16;
+            var m_arg = M;
+            var mp_arg = M_pad;
+            var k_arg = in_dim;
+            var args = [_]?*anyopaque{ @ptrCast(&s_arg), @ptrCast(&d_arg), @ptrCast(&m_arg), @ptrCast(&mp_arg), @ptrCast(&k_arg) };
+            try self.rt.launch(pk.f32_to_f16_pad, (M_pad * in_dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        // Wave32 WMMA GEMM
+        {
+            var a_arg = self.d_a_f16;
+            var b_arg = self.d_w_f16;
+            var c_arg = y;
+            var m_arg = M;
+            var n_arg = out_dim;
+            var k_arg = in_dim;
+            var args = [_]?*anyopaque{ @ptrCast(&a_arg), @ptrCast(&b_arg), @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&n_arg), @ptrCast(&k_arg) };
+            try self.rt.launch(pk.gemm_f16_wmma_prefill, (out_dim + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, 0, self.stream, &args);
+        }
+    }
+
+    fn launchMixPrefill(self: *Engine, blocks: []const ?*anyopaque, cur: ?*anyopaque, query: ?*anyopaque, out: ?*anyopaque, M: u32, n_queries: u32) !void {
+        const pk = &self.pk.?;
+        var c_arg = cur;
+        var b0: ?*anyopaque = if (blocks.len > 0) blocks[0] else null;
+        var b1: ?*anyopaque = if (blocks.len > 1) blocks[1] else null;
+        var b2: ?*anyopaque = if (blocks.len > 2) blocks[2] else null;
+        var b3: ?*anyopaque = if (blocks.len > 3) blocks[3] else null;
+        var nb_arg: u32 = @intCast(blocks.len);
+        var q_arg = query;
+        var o_arg = out;
+        var nq_arg = n_queries;
+        var d_arg = self.n_embd;
+        var eps_arg = self.rms_eps;
+        var args = [_]?*anyopaque{
+            @ptrCast(&c_arg),  @ptrCast(&b0),     @ptrCast(&b1),  @ptrCast(&b2),  @ptrCast(&b3),
+            @ptrCast(&nb_arg), @ptrCast(&q_arg),  @ptrCast(&o_arg), @ptrCast(&nq_arg), @ptrCast(&d_arg), @ptrCast(&eps_arg),
+        };
+        try self.rt.launch(pk.mix_attn_prefill_f32, n_queries, M, 1, 256, 1, 1, 0, self.stream, &args);
+    }
+
+    fn launchControlPrefill(self: *Engine, cur: ?*anyopaque, msg: ?*anyopaque, msg_stride: u32, lp: *const LoopWeights, ctrl: usize, out: ?*anyopaque, M: u32) !void {
+        const pk = &self.pk.?;
+        const dim = self.n_embd;
+        const c_u32: u32 = @intCast(ctrl);
+        {
+            var c_arg = cur;
+            var m_arg = msg;
+            var cat_arg = self.d_p_ctrl_cat;
+            var ms_arg = msg_stride;
+            var ctrl_arg = c_u32;
+            var dim_arg = dim;
+            var eps_arg = self.rms_eps;
+            var args = [_]?*anyopaque{ @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&cat_arg), @ptrCast(&ms_arg), @ptrCast(&ctrl_arg), @ptrCast(&dim_arg), @ptrCast(&eps_arg) };
+            try self.rt.launch(pk.ctrl_prep_prefill_f32, M, 2, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        try self.launchGemmPrefill(lp.ctrl_down[ctrl], lp.ctrl_down_type[ctrl], self.d_p_ctrl_cat, self.d_p_ctrl_gate, M, self.loop_rank, 2 * dim);
+        try self.launchGemmPrefill(lp.ctrl_gain[ctrl], lp.ctrl_gain_type[ctrl], self.d_p_ctrl_gate, self.d_p_ctrl_gain, M, dim, self.loop_rank);
+        try self.launchGemmPrefill(lp.ctrl_forget[ctrl], lp.ctrl_forget_type[ctrl], self.d_p_ctrl_gate, self.d_p_ctrl_forget, M, dim, self.loop_rank);
+        {
+            var c_arg = cur;
+            var m_arg = msg;
+            var g_arg = self.d_p_ctrl_gain;
+            var f_arg = self.d_p_ctrl_forget;
+            var o_arg = out;
+            var ms_arg = msg_stride;
+            var ctrl_arg = c_u32;
+            var dim_arg = dim;
+            var args = [_]?*anyopaque{ @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&g_arg), @ptrCast(&f_arg), @ptrCast(&o_arg), @ptrCast(&ms_arg), @ptrCast(&ctrl_arg), @ptrCast(&dim_arg) };
+            try self.rt.launch(pk.loop_control_prefill_f32, (dim + 255) / 256, M, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+    }
+
+    pub fn buildLayerPrefill(
+        self: *Engine,
+        slot: usize,
+        ip: usize,
+        M: u32,
+        pos_start: u32,
+        blocks: *std.ArrayList(?*anyopaque),
+        d_msg: ?*anyopaque,
+        lp: ?*const LoopWeights,
+    ) !void {
+        const pk = &self.pk.?;
+        const lw = &self.layers[ip];
+        const swa = self.is_swa[ip];
+        const dim = self.n_embd;
+        const kv_dim = self.n_head_kv * self.head_dim;
+        const q_dim = self.n_head * self.head_dim;
+
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_ffn_inp, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+
+        var inp_q: ?*anyopaque = self.d_p_cur;
+        var inp_k: ?*anyopaque = self.d_p_cur;
+        var inp_v: ?*anyopaque = self.d_p_cur;
+
+        if (lw.attn_res_query) |arq| {
+            const nq: u32 = if (swa) 1 else 3;
+            try self.launchMixPrefill(blocks.items, self.d_p_cur, arq, self.d_p_mixed, M, nq);
+            // d_p_mixed layout is [M, nq, dim]; for nq == 1 it is contiguous [M, dim]!
+            if (swa) {
+                inp_q = self.d_p_mixed;
+                inp_k = self.d_p_mixed;
+                inp_v = self.d_p_mixed;
+            } else {
+                // De-interleave [M, 3, dim] into d_p_inp_q, d_p_inp_k, d_p_inp_v [M, dim]
+                var m_arg = self.d_p_mixed;
+                var q_arg = self.d_p_inp_q;
+                var k_arg = self.d_p_inp_k;
+                var v_arg = self.d_p_inp_v;
+                var d_arg = dim;
+                var args = [_]?*anyopaque{ @ptrCast(&m_arg), @ptrCast(&q_arg), @ptrCast(&k_arg), @ptrCast(&v_arg), @ptrCast(&d_arg) };
+                try self.rt.launch(pk.deinterleave3_prefill_f32, (dim + 255) / 256, M, 1, 256, 1, 1, 0, self.stream, &args);
+                inp_q = self.d_p_inp_q;
+                inp_k = self.d_p_inp_k;
+                inp_v = self.d_p_inp_v;
+            }
+        }
+
+        if (lp) |loop_w| {
+            try self.launchControlPrefill(inp_q, d_msg, 4, loop_w, 0, self.d_p_inp_q, M);
+            try self.launchControlPrefill(inp_k, d_msg, 4, loop_w, 1, self.d_p_inp_k, M);
+            try self.launchControlPrefill(inp_v, d_msg, 4, loop_w, 2, self.d_p_inp_v, M);
+            inp_q = self.d_p_inp_q;
+            inp_k = self.d_p_inp_k;
+            inp_v = self.d_p_inp_v;
+        }
+
+        if (swa) {
+            try self.launchRmsNorm(inp_q, lw.attn_norm, self.d_p_inp_q, M, dim);
+            inp_q = self.d_p_inp_q;
+            if (lp != null) {
+                try self.launchRmsNorm(inp_k, lw.attn_norm, self.d_p_inp_k, M, dim);
+                try self.launchRmsNorm(inp_v, lw.attn_norm, self.d_p_inp_v, M, dim);
+                inp_k = self.d_p_inp_k;
+                inp_v = self.d_p_inp_v;
+            } else {
+                inp_k = self.d_p_inp_q;
+                inp_v = self.d_p_inp_q;
+            }
+        } else {
+            try self.launchRmsNorm(inp_q, lw.attn_q_inp_norm, self.d_p_inp_q, M, dim);
+            try self.launchRmsNorm(inp_k, lw.attn_k_inp_norm, self.d_p_inp_k, M, dim);
+            try self.launchRmsNorm(inp_v, lw.attn_v_inp_norm, self.d_p_inp_v, M, dim);
+            inp_q = self.d_p_inp_q;
+            inp_k = self.d_p_inp_k;
+            inp_v = self.d_p_inp_v;
+        }
+
+        // Wave32 WMMA GEMMs for Q, K, V, R, sinks, gate
+        try self.launchGemmPrefill(lw.wq, lw.wq_type, inp_q, self.d_p_q, M, q_dim, dim);
+        try self.launchGemmPrefill(lw.wk, lw.wk_type, inp_k, self.d_p_k, M, kv_dim, dim);
+        try self.launchGemmPrefill(lw.wv, lw.wv_type, inp_v, self.d_p_v, M, kv_dim, dim);
+        if (!swa) {
+            try self.launchGemmPrefill(lw.attn_k_conv_proj, lw.attn_k_conv_proj_type, inp_k, self.d_p_k_dyn, M, 4 * self.n_head_kv, dim);
+            try self.launchGemmPrefill(lw.attn_v_conv_proj, lw.attn_v_conv_proj_type, inp_v, self.d_p_v_dyn, M, 4 * self.n_head_kv, dim);
+        }
+
+        const hist_k = self.conv_hist[slot];
+        const hist_v: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + kv_dim * 3 * 4);
+        const hist_ao: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + 2 * kv_dim * 3 * 4);
+        const hist_fo: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + (2 * kv_dim + dim) * 3 * 4);
+
+        {
+            var c_arg = self.d_p_k;
+            var w_arg = lw.attn_k_conv;
+            var d_arg: ?*anyopaque = if (swa) null else self.d_p_k_dyn;
+            var h_arg = hist_k;
+            var r_arg: ?*anyopaque = null;
+            var o_arg = self.d_p_k_conv;
+            var m_arg = M;
+            var nc_arg = kv_dim;
+            var nh_arg = self.n_head_kv;
+            var args = [_]?*anyopaque{ @ptrCast(&c_arg), @ptrCast(&w_arg), @ptrCast(&d_arg), @ptrCast(&h_arg), @ptrCast(&r_arg), @ptrCast(&o_arg), @ptrCast(&m_arg), @ptrCast(&nc_arg), @ptrCast(&nh_arg) };
+            try self.rt.launch(pk.shortconv_prefill_f32, (kv_dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        {
+            var c_arg = self.d_p_v;
+            var w_arg = lw.attn_v_conv;
+            var d_arg: ?*anyopaque = if (swa) null else self.d_p_v_dyn;
+            var h_arg = hist_v;
+            var r_arg: ?*anyopaque = null;
+            var o_arg = self.d_p_v_conv;
+            var m_arg = M;
+            var nc_arg = kv_dim;
+            var nh_arg = self.n_head_kv;
+            var args = [_]?*anyopaque{ @ptrCast(&c_arg), @ptrCast(&w_arg), @ptrCast(&d_arg), @ptrCast(&h_arg), @ptrCast(&r_arg), @ptrCast(&o_arg), @ptrCast(&m_arg), @ptrCast(&nc_arg), @ptrCast(&nh_arg) };
+            try self.rt.launch(pk.shortconv_prefill_f32, (kv_dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+
+        try self.launchGemmPrefill(lw.attn_rel, lw.attn_rel_type, inp_q, self.d_p_r, M, self.n_head * self.n_rel, dim);
+        try self.launchGemmPrefill(lw.attn_sink_proj, lw.attn_sink_proj_type, inp_q, self.d_p_sinks, M, self.n_head, dim);
+
+        // Clip Q, K, R + RMSNorm V
+        const apply_tau: u32 = if (swa) 0 else 1;
+        const inv_f: f32 = 1.0 / self.log_scale_floor;
+        {
+            var x_arg = self.d_p_q;
+            var s_arg = lw.attn_q_clip;
+            var nh_arg = self.n_head;
+            var d_arg = self.head_dim;
+            var th_arg = self.qk_clip;
+            var at_arg = apply_tau;
+            var ps_arg = pos_start;
+            var if_arg = inv_f;
+            var al_arg = self.log_scale_alpha;
+            var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&s_arg), @ptrCast(&nh_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&at_arg), @ptrCast(&ps_arg), @ptrCast(&if_arg), @ptrCast(&al_arg) };
+            try self.rt.launch(pk.clip_l2_prefill_f32, self.n_head, M, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        {
+            var x_arg = self.d_p_k_conv;
+            var s_arg: ?*anyopaque = null;
+            var nh_arg = self.n_head_kv;
+            var d_arg = self.head_dim;
+            var th_arg = self.qk_clip;
+            var at_arg: u32 = 0;
+            var ps_arg = pos_start;
+            var if_arg = inv_f;
+            var al_arg = self.log_scale_alpha;
+            var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&s_arg), @ptrCast(&nh_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&at_arg), @ptrCast(&ps_arg), @ptrCast(&if_arg), @ptrCast(&al_arg) };
+            try self.rt.launch(pk.clip_l2_prefill_f32, self.n_head_kv, M, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        try self.launchRmsNorm(self.d_p_v_conv, null, self.d_p_v_conv, M * self.n_head_kv, self.head_dim);
+        {
+            var x_arg = self.d_p_r;
+            var s_arg = lw.attn_rel_clip;
+            var nh_arg = self.n_head;
+            var d_arg = self.n_rel;
+            var th_arg = self.rel_clip;
+            var at_arg = apply_tau;
+            var ps_arg = pos_start;
+            var if_arg = inv_f;
+            var al_arg = self.log_scale_alpha;
+            var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&s_arg), @ptrCast(&nh_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&at_arg), @ptrCast(&ps_arg), @ptrCast(&if_arg), @ptrCast(&al_arg) };
+            try self.rt.launch(pk.clip_l2_prefill_f32, self.n_head, M, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+
+        // Batched KV Store
+        const cap: u32 = if (swa) self.n_swa else self.full_ctx_cap;
+        {
+            var k_arg = self.d_p_k_conv;
+            var v_arg = self.d_p_v_conv;
+            var kc_arg = self.k_caches[slot];
+            var vc_arg = self.v_caches[slot];
+            var ps_arg = pos_start;
+            var m_arg = M;
+            var c_arg = cap;
+            var kvd_arg = kv_dim;
+            var args = [_]?*anyopaque{ @ptrCast(&k_arg), @ptrCast(&v_arg), @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&ps_arg), @ptrCast(&m_arg), @ptrCast(&c_arg), @ptrCast(&kvd_arg) };
+            if (swa) {
+                try self.rt.launch(pk.kv_store_prefill_f16, (kv_dim + 255) / 256, M, 1, 256, 1, 1, 0, self.stream, &args);
+            } else {
+                try self.rt.launch(pk.kv_store_prefill_q4_0, kv_dim / 32, M, 1, 32, 1, 1, 0, self.stream, &args);
+            }
+        }
+
+        // Wave32 Causal FlashAttention Prefill
+        {
+            var q_arg = self.d_p_q;
+            var kc_arg = self.k_caches[slot];
+            var vc_arg = self.v_caches[slot];
+            var r_arg = self.d_p_r;
+            var rb_arg = lw.attn_rel_bias;
+            var s_arg = self.d_p_sinks;
+            var o_arg = self.d_p_attn_out;
+            var ps_arg = pos_start;
+            var nh_arg = self.n_head;
+            var nhkv_arg = self.n_head_kv;
+            var hd_arg = self.head_dim;
+            var c_arg = cap;
+            var w_arg: u32 = if (swa) self.n_swa else self.full_ctx_cap;
+            var nr_arg = self.n_rel;
+            var ne_arg: u32 = if (swa) self.n_swa else self.n_rel_extent;
+            var sc_arg: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
+            var m_arg = M;
+            if (swa) {
+                var args = [_]?*anyopaque{
+                    @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
+                    @ptrCast(&rb_arg),  @ptrCast(&s_arg),  @ptrCast(&o_arg),  @ptrCast(&ps_arg),
+                    @ptrCast(&nh_arg),  @ptrCast(&nhkv_arg), @ptrCast(&hd_arg), @ptrCast(&c_arg),
+                    @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg),
+                };
+                try self.rt.launch(pk.attn_rel_prefill_f16, self.n_head, M, 1, 32, 1, 1, 0, self.stream, &args);
+            } else {
+                var args = [_]?*anyopaque{
+                    @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
+                    @ptrCast(&rb_arg),  @ptrCast(&s_arg),  @ptrCast(&o_arg),  @ptrCast(&ps_arg),
+                    @ptrCast(&nh_arg),  @ptrCast(&nhkv_arg), @ptrCast(&hd_arg), @ptrCast(&c_arg),
+                    @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg),
+                    @ptrCast(&m_arg),
+                };
+                try self.rt.launch(pk.attn_rel_prefill_q4_0, self.n_head_kv, (M + 7) / 8, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+        }
+
+        // Gate + WO + Post-Conv
+        try self.launchGemmPrefill(lw.wqkv_gate, lw.wqkv_gate_type, inp_q, self.d_p_attn_gate, M, q_dim, dim);
+        {
+            var a_arg = self.d_p_attn_out;
+            var g_arg = self.d_p_attn_gate;
+            var n_arg = M * q_dim;
+            var args = [_]?*anyopaque{ @ptrCast(&a_arg), @ptrCast(&g_arg), @ptrCast(&n_arg) };
+            try self.rt.launch(self.k.vec_mul_sigmoid_f32, (n_arg + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        try self.launchGemmPrefill(lw.wo, lw.wo_type, self.d_p_attn_out, self.d_p_attn_proj, M, dim, q_dim);
+
+        if (ip % self.attn_res_block_size == 0) {
+            const b_slot = blocks.items.len;
+            try self.launchRmsNorm(self.d_p_ffn_inp, null, self.d_p_normed_blocks[b_slot], M, dim);
+            try blocks.append(self.alloc, self.d_p_normed_blocks[b_slot]);
+            var c_arg = self.d_p_attn_proj;
+            var w_arg = lw.attn_post_conv;
+            var d_arg: ?*anyopaque = null;
+            var h_arg = hist_ao;
+            var r_arg: ?*anyopaque = null;
+            var o_arg = self.d_p_cur;
+            var m_arg = M;
+            var nc_arg = dim;
+            var nh_arg: u32 = 1;
+            var args = [_]?*anyopaque{ @ptrCast(&c_arg), @ptrCast(&w_arg), @ptrCast(&d_arg), @ptrCast(&h_arg), @ptrCast(&r_arg), @ptrCast(&o_arg), @ptrCast(&m_arg), @ptrCast(&nc_arg), @ptrCast(&nh_arg) };
+            try self.rt.launch(pk.shortconv_prefill_f32, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        } else {
+            var c_arg = self.d_p_attn_proj;
+            var w_arg = lw.attn_post_conv;
+            var d_arg: ?*anyopaque = null;
+            var h_arg = hist_ao;
+            var r_arg = self.d_p_ffn_inp;
+            var o_arg = self.d_p_cur;
+            var m_arg = M;
+            var nc_arg = dim;
+            var nh_arg: u32 = 1;
+            var args = [_]?*anyopaque{ @ptrCast(&c_arg), @ptrCast(&w_arg), @ptrCast(&d_arg), @ptrCast(&h_arg), @ptrCast(&r_arg), @ptrCast(&o_arg), @ptrCast(&m_arg), @ptrCast(&nc_arg), @ptrCast(&nh_arg) };
+            try self.rt.launch(pk.shortconv_prefill_f32, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_ffn_inp, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+        try self.launchMixPrefill(blocks.items, self.d_p_cur, lw.ffn_res_query, self.d_p_cur, M, 1);
+        if (lp) |loop_w| {
+            try self.launchControlPrefill(self.d_p_cur, d_msg, 4, loop_w, 3, self.d_p_cur, M);
+        }
+        try self.launchRmsNorm(self.d_p_cur, lw.ffn_norm, self.d_p_cur, M, dim);
+
+        // MoE Router + Top-8
+        try self.launchGemmPrefill(lw.ffn_gate_inp, .F32, self.d_p_cur, self.d_p_router_logits, M, N_EXPERT, dim);
+        {
+            var l_arg = self.d_p_router_logits;
+            var b_arg = lw.ffn_exp_probs_b;
+            var id_arg = self.d_p_exp_ids;
+            var w_arg = self.d_p_exp_weights;
+            var sc_arg = self.expert_weights_scale;
+            var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&b_arg), @ptrCast(&id_arg), @ptrCast(&w_arg), @ptrCast(&sc_arg) };
+            try self.rt.launch(pk.moe_router_topk_prefill_f32, M, 1, 1, 64, 1, 1, 0, self.stream, &args);
+        }
+
+        // Group (tok, slot) pairs by expert_id
+        {
+            var id_arg = self.d_p_exp_ids;
+            var cnt_arg = self.d_p_exp_counts;
+            var off_arg = self.d_p_exp_offsets;
+            var pt_arg = self.d_p_pair_tok;
+            var ps_arg = self.d_p_pair_slot;
+            var m_arg = M;
+            var tk_arg: u32 = TOP_K;
+            var args = [_]?*anyopaque{ @ptrCast(&id_arg), @ptrCast(&cnt_arg), @ptrCast(&off_arg), @ptrCast(&pt_arg), @ptrCast(&ps_arg), @ptrCast(&m_arg), @ptrCast(&tk_arg) };
+            try self.rt.launch(pk.moe_group_experts_prefill, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+
+        // Grouped MoE Gate+Up, Situ, Down, Reduce
+        {
+            const ffn_gu_func = if (lw.ffn_gate_up_type == .IQ3_S) pk.moe_grouped_iq3_s_prefill else pk.moe_grouped_iq3_xxs_prefill;
+            var w_arg = lw.ffn_gate_up_exps;
+            var x_arg = self.d_p_cur;
+            var cnt_arg = self.d_p_exp_counts;
+            var off_arg = self.d_p_exp_offsets;
+            var pt_arg = self.d_p_pair_tok;
+            var ps_arg = self.d_p_pair_slot;
+            var y_arg = self.d_p_exp_gate_up;
+            var o_arg: u32 = 2 * self.n_ff_exp;
+            var i_arg = dim;
+            var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&cnt_arg), @ptrCast(&off_arg), @ptrCast(&pt_arg), @ptrCast(&ps_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
+            try self.rt.launch(ffn_gu_func, (o_arg + 7) / 8, N_EXPERT, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        {
+            var gu_arg = self.d_p_exp_gate_up;
+            var o_arg = self.d_p_exp_act;
+            var ffn_arg = self.n_ff_exp;
+            var b_arg = self.situ_beta;
+            var lb_arg = self.situ_linear_beta;
+            var args = [_]?*anyopaque{ @ptrCast(&gu_arg), @ptrCast(&o_arg), @ptrCast(&ffn_arg), @ptrCast(&b_arg), @ptrCast(&lb_arg) };
+            try self.rt.launch(self.k.situ_mul_f32, (self.n_ff_exp + 255) / 256, M * TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        {
+            const ffn_dn_func = if (lw.ffn_down_type == .Q5_0) pk.moe_grouped_q5_0_prefill else pk.moe_grouped_iq4_nl_prefill;
+            var w_arg = lw.ffn_down_exps;
+            var x_arg = self.d_p_exp_act;
+            var cnt_arg = self.d_p_exp_counts;
+            var off_arg = self.d_p_exp_offsets;
+            var pt_arg = self.d_p_pair_tok;
+            var ps_arg = self.d_p_pair_slot;
+            var y_arg = self.d_p_exp_down;
+            var o_arg = dim;
+            var i_arg = self.n_ff_exp;
+            var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&cnt_arg), @ptrCast(&off_arg), @ptrCast(&pt_arg), @ptrCast(&ps_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
+            try self.rt.launch(ffn_dn_func, (dim + 7) / 8, N_EXPERT, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        {
+            var eo_arg = self.d_p_exp_down;
+            var ew_arg = self.d_p_exp_weights;
+            var o_arg = self.d_p_ffn_proj;
+            var d_arg = dim;
+            var args = [_]?*anyopaque{ @ptrCast(&eo_arg), @ptrCast(&ew_arg), @ptrCast(&o_arg), @ptrCast(&d_arg) };
+            try self.rt.launch(pk.moe_reduce_prefill_f32, (dim + 255) / 256, M, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        {
+            var c_arg = self.d_p_ffn_proj;
+            var w_arg = lw.ffn_post_conv;
+            var d_arg: ?*anyopaque = null;
+            var h_arg = hist_fo;
+            var r_arg = self.d_p_ffn_inp;
+            var o_arg = self.d_p_cur;
+            var m_arg = M;
+            var nc_arg = dim;
+            var nh_arg: u32 = 1;
+            var args = [_]?*anyopaque{ @ptrCast(&c_arg), @ptrCast(&w_arg), @ptrCast(&d_arg), @ptrCast(&h_arg), @ptrCast(&r_arg), @ptrCast(&o_arg), @ptrCast(&m_arg), @ptrCast(&nc_arg), @ptrCast(&nh_arg) };
+            try self.rt.launch(pk.shortconv_prefill_f32, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+    }
+
+    pub fn prefill(self: *Engine, tokens: []const u32) !u32 {
+        const pk = &self.pk.?;
+        const dim = self.n_embd;
+        var pos: u32 = 0;
+        var last_next_tok: u32 = 0;
+
+        while (pos < tokens.len) {
+            const M: u32 = @intCast(@min(128, tokens.len - pos));
+            const chunk = tokens[pos .. pos + M];
+            try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, chunk.ptr, M * 4, hip.hipMemcpyHostToDevice, self.stream));
+
+            {
+                var e_arg = self.tok_embd;
+                var id_arg = self.d_p_tok_ids;
+                var o_arg = self.d_p_cur;
+                var d_arg = dim;
+                var args = [_]?*anyopaque{ @ptrCast(&e_arg), @ptrCast(&id_arg), @ptrCast(&o_arg), @ptrCast(&d_arg) };
+                try self.rt.launch(pk.embed_lookup_prefill_q4_k, (dim + 255) / 256, M, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            try self.launchRmsNorm(self.d_p_cur, self.tok_norm, self.d_p_cur, M, dim);
+
+            var blocks: std.ArrayList(?*anyopaque) = .empty;
+            defer blocks.deinit(self.alloc);
+
+            for (0..self.core_start) |il| {
+                try self.buildLayerPrefill(il, il, M, pos, &blocks, null, null);
+            }
+
+            try hip.check(self.rt.hipMemcpyAsync(self.d_p_prelude, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+            const prelude_blocks_len = blocks.items.len;
+
+            for (0..self.n_passes) |pass| {
+                var bank: std.ArrayList(?*anyopaque) = .empty;
+                defer bank.deinit(self.alloc);
+                if (pass > 0) {
+                    for (prelude_blocks_len + 1..blocks.items.len) |bi| {
+                        try bank.append(self.alloc, blocks.items[bi]);
+                    }
+                    try hip.check(self.rt.hipMemcpyAsync(self.d_p_normed_blocks[7], self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+                    try hip.check(self.rt.hipMemcpyAsync(self.d_p_cur, self.d_p_prelude, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+                    blocks.shrinkRetainingCapacity(prelude_blocks_len);
+                }
+                for (self.core_start..self.core_end) |ip| {
+                    const slot = if (pass == 0) ip else self.n_phys + (pass - 1) * (self.core_end - self.core_start) + (ip - self.core_start);
+                    if (pass == 0) {
+                        try self.buildLayerPrefill(slot, ip, M, pos, &blocks, null, null);
+                    } else {
+                        const lp = &self.loop_layers[ip - self.core_start];
+                        try self.launchMixPrefill(bank.items, self.d_p_normed_blocks[7], lp.msg_query, self.d_p_msg, M, 4);
+                        try self.buildLayerPrefill(slot, ip, M, pos, &blocks, self.d_p_msg, lp);
+                    }
+                }
+            }
+
+            for (self.core_end..self.n_phys) |il| {
+                try self.buildLayerPrefill(il, il, M, pos, &blocks, null, null);
+            }
+
+            pos += M;
+
+            // Compute logits only on the very last token of the entire prompt!
+            if (pos == tokens.len) {
+                const last_off = (M - 1) * dim * 4;
+                const cur_last: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_cur.?) + last_off);
+                var last_blocks: [8]?*anyopaque = @splat(null);
+                for (blocks.items, 0..) |b_ptr, bi| {
+                    last_blocks[bi] = @ptrFromInt(@intFromPtr(b_ptr.?) + last_off);
+                }
+                try self.launchMix(last_blocks[0..blocks.items.len], cur_last, self.output_res_query, self.d_cur, 1);
+                try self.launchRmsNorm(self.d_cur, self.output_norm, self.d_cur, 1, dim);
+                try self.launchGemv(self.output, self.output_type, self.d_cur, self.d_logits, self.n_vocab_unpadded, dim);
+                {
+                    var l_arg = self.d_logits;
+                    var n_arg = self.n_vocab_unpadded;
+                    var cap = self.final_logit_softcap;
+                    var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&n_arg), @ptrCast(&cap) };
+                    try self.rt.launch(self.k.logit_softcap_f32, (self.n_vocab_unpadded + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                {
+                    var l_arg = self.d_logits;
+                    var o_arg = self.d_out_id;
+                    var n_arg = self.n_vocab_unpadded;
+                    var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&o_arg), @ptrCast(&n_arg) };
+                    try self.rt.launch(self.k.argmax_f32, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                try hip.check(self.rt.hipMemcpyAsync(&last_next_tok, self.d_out_id, 4, hip.hipMemcpyDeviceToHost, self.stream));
+            }
+        }
+
+        // Update d_pos = tokens.len for subsequent decode steps
+        var end_pos: u32 = @intCast(tokens.len);
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &end_pos, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        return last_next_tok;
+    }
+};

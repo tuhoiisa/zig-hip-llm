@@ -1,0 +1,8 @@
+{
+  "iter": 7,
+  "name": "iter07_q4_kv_256k",
+  "c1_decode_tps": 50.82,
+  "startup_ms": 5504,
+  "vram_mib": 15098,
+  "full_ctx_cap": 262144
+}

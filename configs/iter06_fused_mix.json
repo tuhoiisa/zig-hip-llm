@@ -1,0 +1,9 @@
+{
+  "iter": 6,
+  "name": "iter06_fused_mix",
+  "description": "Cache normalized blocks on push and fuse cur RMSNorm into mix_attn_fused_f32 (eliminates ~350 kernel launches/token)",
+  "kv_dtype": "f16",
+  "full_ctx_cap": 8192,
+  "hip_graph": true,
+  "fused_mix": true
+}

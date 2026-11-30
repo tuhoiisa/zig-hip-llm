@@ -1,0 +1,9 @@
+{
+  "iter": 1,
+  "name": "iter01_baseline",
+  "description": "Minimal vertical slice: Wave64 scalar GEMVs + HIP Graph replay + FP16 KV (8192 ctx)",
+  "kv_dtype": "f16",
+  "full_ctx_cap": 8192,
+  "hip_graph": true,
+  "gemv_threads_per_block": 1
+}

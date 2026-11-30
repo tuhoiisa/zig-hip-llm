@@ -1,0 +1,26 @@
+# Zig + Native HIP (`gfx1200`) LLM Engine — Experiment & Hill-Climb Log
+
+## Targets & Constraints
+- **Target Hardware:** AMD Radeon RX 9060 XT 16 GB GDDR6 (`gfx1200`, `HIP_VISIBLE_DEVICES=0`) on Windows 11 WDDM.
+- **VRAM Cap:** 15.2 GiB hard ceiling (zero host-RAM spilling).
+- **Context:** Up to 262,144 tokens (256K) verified with Needle-in-a-Haystack at 50% (128K) and ~100% (250K+).
+- **Quality:** Greedy (`temp=0`) token parity / tight KL-divergence vs `hybrid-engine` (`llama.cpp` fork) reference.
+- **Metrics:** `c1` decode tok/s (median of ≥7 runs), prefill tok/s (`pp512`, `pp2048`), VRAM MiB, NIAH pass/fail.
+
+## Experiment Log
+
+| Iter | Description | c1 Decode (tok/s) | pp512 (tok/s) | pp2048 (tok/s) | VRAM (MiB) | Gate | Verdict | Reason |
+|---|---|---:|---:|---:|---:|---|---|---|
+| 0 | Hardware probe + D2D BW (`283.5 GB/s`) + HSACO Graph Replay test | - | - | - | - | PASS | BASELINE_HW | `zig clang` + `amdhip64_7.dll` + `hipGraphLaunch` verified |
+| 1 | Minimal vertical slice (Wave64 scalar GEMV + HIP Graph + FP16 KV 8K) | **33.68** | - | - | 13,050 | PASS | ACCEPT | Coherent output; 37.0% of 91.12 tok/s ceiling. Bottleneck: 55/64 lanes idle in 256-elem block GEMVs (`nb=9`) |
+| 2 | 8 threads/block for 256-elem block GEMVs (`Q4_K`, `Q6_K`, `IQ3_S`, `IQ3_XXS`) | **47.22** | - | - | 13,050 | PASS | ACCEPT | +40.2% over Iter 1; identical greedy output. Remaining gap: tail wave idle (`72 % 64 = 8`) & 32-elem block GEMVs |
+| 3 | Sub-wave row-parallel GEMV (32–64 rows/WG, 4–8 lanes/row) | 44.61 | - | - | 13,050 | PASS | REJECT | -5.5% vs Iter 2; cutting grid 8x starved CU latency hiding (2.25 WGs/CU vs 18 WGs/CU) |
+| 4 | Zero-copy pointer-aliased `buildLayer` (eliminate redundant D2D memcpys) | **47.89** | - | - | 13,050 | PASS | ACCEPT | +1.4% over Iter 2; identical greedy output |
+| 5 | Vectorized `uint32_t` + `float4` loads in `Q4_K`, `Q5_0`, `IQ4_NL` GEMVs | **49.10** | - | - | 13,050 | PASS | ACCEPT | +2.5% over Iter 4; `moe_gemv_q5_0` hit 249.5 GB/s (88% BW) |
+| 6 | Cache normalized blocks + `mix_attn_fused_f32` (cut ~350 launches/tok) | **51.27** | - | - | 13,050 | PASS | ACCEPT | +4.4% over Iter 5 (56.3% of 91.12 tok/s ceiling) |
+| 7 | `Q4_0` KV cache for 262,144 (256K) ctx (FP16 for 40 SWA slots) | **50.82** | - | - | 15,098 | PASS | ACCEPT | Unlocks 256K ctx at 14.74 GiB (< 15.2 GiB cap) with identical greedy output |
+| 8 | Fuse residual add into `shortconv_decode_f32` + `d_tau` into `clip_l2_f32` | 50.01 | - | - | 15,098 | PASS | NEUTRAL | Within ±1.5% noise; confirms decode time is inside main GEMV kernels |
+| 9 | Wave32 WMMA prefill (`s_wait_dscnt 0` before `s_barrier` on `gfx1200`) + Grouped MoE (`moe_group_experts_prefill` + `moe_grouped_*_prefill`) | 50.82 | 159.40 | 145.73 | 15,184 | PASS (12/12) | ACCEPT | Fixed gfx1200 LDS barrier race; +39.5% pp512 / +35.7% pp2048 vs initial Wave32 (114.24 / 107.42) |
+| 10 | Batched `ctrl_prep_prefill_f32` + `loop_control_prefill_f32` + `deinterleave3_prefill_f32` | 50.82 | 212.88 | 189.52 | 15,184 | PASS (12/12) | ACCEPT | Eliminated ~11,776 per-token WDDM dispatches/chunk (+33.6% pp512) |
+| 11 | Increase Wave32 prefill `M_chunk` 64 → 128 | 50.82 | 228.13 | 205.54 | 15,207 | PASS (12/12) | ACCEPT | Halved launch count & doubled MoE grouping density (+7.2% pp512, +8.5% pp2048) |
+| 12 | Tiled FlashAttention-2 Q4_0 (`attn_rel_prefill_q4_0`: 8 queries × 3 GQA heads, 16-pos KV in 8 KB LDS) + `LDS_BARRIER()` (`s_wait_dscnt 0`) across all kernels | 50.82 | 226.73 | 208.66 | 15,207 | PASS (12/12) | ACCEPT | Eliminated all gfx1200 LDS barrier nondeterminism; 8K NIAH `180.0 -> 193.1 tok/s` (`pass=true`) |

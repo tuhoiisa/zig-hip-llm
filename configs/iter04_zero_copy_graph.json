@@ -1,0 +1,9 @@
+{
+  "iter": 4,
+  "name": "iter04_zero_copy_graph",
+  "description": "Eliminate redundant hipMemcpyAsync D2D nodes in buildLayer via direct pointer aliasing",
+  "kv_dtype": "f16",
+  "full_ctx_cap": 8192,
+  "hip_graph": true,
+  "gemv_threads_per_block": 8
+}

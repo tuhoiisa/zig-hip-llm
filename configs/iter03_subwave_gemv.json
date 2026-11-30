@@ -1,0 +1,9 @@
+{
+  "iter": 3,
+  "name": "iter03_subwave_gemv",
+  "description": "Sub-wave row-parallel Wave64 GEMVs (8 lanes/row for 256-elem blocks, 4 lanes/row for 32-elem blocks) for 100% lane utilization",
+  "kv_dtype": "f16",
+  "full_ctx_cap": 8192,
+  "hip_graph": true,
+  "gemv_subwave": true
+}

@@ -1,0 +1,8 @@
+{
+  "iter": 8,
+  "name": "iter08_fuse_conv_res_clip_tau",
+  "description": "Fuse residual add into shortconv_decode_f32 and d_tau into clip_l2_f32 (-104 kernel launches/token)",
+  "kv_dtype": "q4_0",
+  "full_ctx_cap": 262144,
+  "hip_graph": true
+}

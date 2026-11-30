@@ -1,0 +1,8 @@
+{
+  "iter": 7,
+  "name": "iter07_q4_kv_256k",
+  "description": "Q4_0 quantized KV cache for full-attention layers enabling 262,144 (256K) context under 15.2 GiB VRAM cap",
+  "kv_dtype": "q4_0",
+  "full_ctx_cap": 262144,
+  "hip_graph": true
+}

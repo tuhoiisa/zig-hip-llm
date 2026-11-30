@@ -1,0 +1,20 @@
+# Models & third-party binaries
+models/
+baseline_bin/
+*.gguf
+*.dll
+*.exe
+*.bin
+
+# Build artifacts, compiled kernels, logs & caches
+.zig-cache/
+zig-out/
+kernels/*.o
+kernels/*.hsaco
+kernels/*.s
+*.pdb
+*.log
+*.json
+*.jsonl
+!best-config.json
+!configs/*.json

@@ -1,0 +1,9 @@
+{
+  "iter": 2,
+  "name": "iter02_8tpb_gemv",
+  "description": "8 threads per 256-elem block in Wave64 GEMVs (Q4_K, Q6_K, IQ3_S, IQ3_XXS) so all 64 lanes are active",
+  "kv_dtype": "f16",
+  "full_ctx_cap": 8192,
+  "hip_graph": true,
+  "gemv_threads_per_block": 8
+}
