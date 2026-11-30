@@ -69,4 +69,13 @@ pub fn main(init: std.process.Init) !void {
             else => {},
         }
     }
+    if (args_it.next()) |arg2| {
+        if (std.mem.eql(u8, arg2, "--tensors")) {
+            for (gf.tensors) |t| {
+                std.debug.print("  tensor {s} | type={} | dims=[{d},{d},{d},{d}]\n", .{
+                    t.name, t.ggml_type, t.dims[0], t.dims[1], t.dims[2], t.dims[3],
+                });
+            }
+        }
+    }
 }

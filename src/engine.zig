@@ -145,7 +145,7 @@ pub const Kernels = struct {
         };
     }
 
-    fn getF(rt: *const hip.HipRuntime, hmod: hip.hipModule_t, name: [*:0]const u8) !hip.hipFunction_t {
+    pub fn getF(rt: *const hip.HipRuntime, hmod: hip.hipModule_t, name: [*:0]const u8) !hip.hipFunction_t {
         var f: hip.hipFunction_t = null;
         try hip.check(rt.hipModuleGetFunction(&f, hmod, name));
         return f;
@@ -358,6 +358,10 @@ pub const Engine = struct {
     d_p_exp_act: ?*anyopaque = null, // 64 * 8 * 1152 * f32
     d_p_exp_down: ?*anyopaque = null, // 64 * 8 * 2304 * f32
     d_p_ffn_proj: ?*anyopaque = null, // 64 * 2304 * f32
+    d_p_taps: ?*anyopaque = null, // 4 * 8 * 2304 * f32 (target_layers {5,23,41,48})
+    d_p_logits: ?*anyopaque = null, // 8 * n_vocab_unpadded * f32
+    d_conv_hist_snap: ?*anyopaque = null, // 48 * conv_hist_bytes
+    conv_hist_bytes: usize = 0,
 
     decode_graph: hip.hipGraph_t = null,
     decode_graph_exec: hip.hipGraphExec_t = null,
@@ -529,7 +533,7 @@ pub const Engine = struct {
         }
     }
 
-    fn launchGemv(self: *Engine, w: ?*anyopaque, wtype: gguf.GgmlType, x: ?*anyopaque, y: ?*anyopaque, out_dim: u32, in_dim: u32) !void {
+    pub fn launchGemv(self: *Engine, w: ?*anyopaque, wtype: gguf.GgmlType, x: ?*anyopaque, y: ?*anyopaque, out_dim: u32, in_dim: u32) !void {
         const func = try self.k.gemvForType(wtype);
         var w_arg = w;
         var x_arg = x;
@@ -541,7 +545,7 @@ pub const Engine = struct {
         try self.rt.launch(func, gx, 1, 1, 256, 1, 1, 0, self.stream, &args);
     }
 
-    fn launchRmsNorm(self: *Engine, x: ?*anyopaque, w: ?*anyopaque, y: ?*anyopaque, n_rows: u32, dim: u32) !void {
+    pub fn launchRmsNorm(self: *Engine, x: ?*anyopaque, w: ?*anyopaque, y: ?*anyopaque, n_rows: u32, dim: u32) !void {
         var x_arg = x;
         var w_arg = w;
         var y_arg = y;
@@ -1031,6 +1035,10 @@ pub const Engine = struct {
         self.d_p_exp_act = try self.rt.alloc(C * TOP_K * self.n_ff_exp * 4);
         self.d_p_exp_down = try self.rt.alloc(C * TOP_K * dim * 4);
         self.d_p_ffn_proj = try self.rt.alloc(C * dim * 4);
+        self.d_p_taps = try self.rt.alloc(4 * 8 * dim * 4);
+        self.d_p_logits = try self.rt.alloc(8 * self.n_vocab_unpadded * 4);
+        self.conv_hist_bytes = (2 * kv_dim + 2 * dim) * 3 * 4;
+        self.d_conv_hist_snap = try self.rt.alloc(self.conv_hist.len * self.conv_hist_bytes);
     }
 
     fn launchGemmPrefill(self: *Engine, w: ?*anyopaque, wtype: gguf.GgmlType, x: ?*anyopaque, y: ?*anyopaque, M: u32, out_dim: u32, in_dim: u32) !void {
@@ -1589,5 +1597,135 @@ pub const Engine = struct {
         try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &end_pos, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
         return last_next_tok;
+    }
+
+    pub fn snapshotConvHist(self: *Engine) !void {
+        for (0..self.conv_hist.len) |s| {
+            const dst: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_conv_hist_snap.?) + s * self.conv_hist_bytes);
+            try hip.check(self.rt.hipMemcpyAsync(dst, self.conv_hist[s], self.conv_hist_bytes, hip.hipMemcpyDeviceToDevice, self.stream));
+        }
+    }
+
+    pub fn restoreConvHist(self: *Engine) !void {
+        for (0..self.conv_hist.len) |s| {
+            const src: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_conv_hist_snap.?) + s * self.conv_hist_bytes);
+            try hip.check(self.rt.hipMemcpyAsync(self.conv_hist[s], src, self.conv_hist_bytes, hip.hipMemcpyDeviceToDevice, self.stream));
+        }
+    }
+
+    /// Run prefill layers for M <= 8 tokens at `start_pos`, optionally capturing taps [4, M, dim]
+    /// and optionally computing LM head logits for all M tokens via `gemm_q6_k_m8_fn`.
+    pub fn runBlock(
+        self: *Engine,
+        start_pos: u32,
+        tokens: []const u32,
+        capture_taps: bool,
+        gemm_q6_k_m8_fn: ?hip.hipFunction_t,
+        out_next_toks: ?[]u32,
+    ) !void {
+        const pk = &self.pk.?;
+        const dim = self.n_embd;
+        const M: u32 = @intCast(tokens.len);
+        std.debug.assert(M >= 1 and M <= 8);
+
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens.ptr, M * 4, hip.hipMemcpyHostToDevice, self.stream));
+        {
+            var e_arg = self.tok_embd;
+            var id_arg = self.d_p_tok_ids;
+            var o_arg = self.d_p_cur;
+            var d_arg = dim;
+            var args = [_]?*anyopaque{ @ptrCast(&e_arg), @ptrCast(&id_arg), @ptrCast(&o_arg), @ptrCast(&d_arg) };
+            try self.rt.launch(pk.embed_lookup_prefill_q4_k, (dim + 255) / 256, M, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        try self.launchRmsNorm(self.d_p_cur, self.tok_norm, self.d_p_cur, M, dim);
+
+        var blocks: std.ArrayList(?*anyopaque) = .empty;
+        defer blocks.deinit(self.alloc);
+        var logical_idx: usize = 0;
+
+        for (0..self.core_start) |il| {
+            try self.buildLayerPrefill(il, il, M, start_pos, &blocks, null, null);
+            logical_idx += 1;
+            if (capture_taps and logical_idx == 5) {
+                try hip.check(self.rt.hipMemcpyAsync(self.d_p_taps, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+            }
+        }
+
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_prelude, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+        const prelude_blocks_len = blocks.items.len;
+
+        for (0..self.n_passes) |pass| {
+            var bank: std.ArrayList(?*anyopaque) = .empty;
+            defer bank.deinit(self.alloc);
+            if (pass > 0) {
+                for (prelude_blocks_len + 1..blocks.items.len) |bi| {
+                    try bank.append(self.alloc, blocks.items[bi]);
+                }
+                try hip.check(self.rt.hipMemcpyAsync(self.d_p_normed_blocks[7], self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+                try hip.check(self.rt.hipMemcpyAsync(self.d_p_cur, self.d_p_prelude, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+                blocks.shrinkRetainingCapacity(prelude_blocks_len);
+            }
+            for (self.core_start..self.core_end) |ip| {
+                const slot = if (pass == 0) ip else self.n_phys + (pass - 1) * (self.core_end - self.core_start) + (ip - self.core_start);
+                if (pass == 0) {
+                    try self.buildLayerPrefill(slot, ip, M, start_pos, &blocks, null, null);
+                } else {
+                    const lp = &self.loop_layers[ip - self.core_start];
+                    try self.launchMixPrefill(bank.items, self.d_p_normed_blocks[7], lp.msg_query, self.d_p_msg, M, 4);
+                    try self.buildLayerPrefill(slot, ip, M, start_pos, &blocks, self.d_p_msg, lp);
+                }
+                logical_idx += 1;
+                if (capture_taps and (logical_idx == 23 or logical_idx == 41)) {
+                    const tap_i: usize = if (logical_idx == 23) 1 else 2;
+                    const dst: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_taps.?) + tap_i * M * dim * 4);
+                    try hip.check(self.rt.hipMemcpyAsync(dst, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+                }
+            }
+        }
+
+        for (self.core_end..self.n_phys) |il| {
+            try self.buildLayerPrefill(il, il, M, start_pos, &blocks, null, null);
+            logical_idx += 1;
+            if (capture_taps and logical_idx == 48) {
+                const dst: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_taps.?) + 3 * M * dim * 4);
+                try hip.check(self.rt.hipMemcpyAsync(dst, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+            }
+        }
+
+        if (gemm_q6_k_m8_fn) |q6_fn| {
+            try self.launchMixPrefill(blocks.items, self.d_p_cur, self.output_res_query, self.d_p_cur, M, 1);
+            try self.launchRmsNorm(self.d_p_cur, self.output_norm, self.d_p_cur, M, dim);
+            {
+                var w_arg = self.output;
+                var x_arg = self.d_p_cur;
+                var y_arg = self.d_p_logits;
+                var m_arg = M;
+                var o_arg = self.n_vocab_unpadded;
+                var i_arg = dim;
+                var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&y_arg), @ptrCast(&m_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
+                try self.rt.launch(q6_fn, (self.n_vocab_unpadded + 3) / 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            if (out_next_toks) |next_toks| {
+                for (0..M) |m| {
+                    const row_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_logits.?) + m * self.n_vocab_unpadded * 4);
+                    {
+                        var l_arg = row_ptr;
+                        var n_arg = self.n_vocab_unpadded;
+                        var cap = self.final_logit_softcap;
+                        var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&n_arg), @ptrCast(&cap) };
+                        try self.rt.launch(self.k.logit_softcap_f32, (self.n_vocab_unpadded + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                    }
+                    {
+                        var l_arg = row_ptr;
+                        var o_arg = self.d_out_id;
+                        var n_arg = self.n_vocab_unpadded;
+                        var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&o_arg), @ptrCast(&n_arg) };
+                        try self.rt.launch(self.k.argmax_f32, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                    }
+                    try hip.check(self.rt.hipMemcpyAsync(&next_toks[m], self.d_out_id, 4, hip.hipMemcpyDeviceToHost, self.stream));
+                }
+            }
+        }
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 };

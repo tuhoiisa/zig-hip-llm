@@ -30,6 +30,7 @@ A zero-dependency **Zig + native AMDGPU C (`gfx1200` / RDNA 4)** LLM inference e
 | Prefill `pp2048` | **208.66 tok/s** (median) | 15,207 MiB | Wave32 WMMA + tiled FlashAttention-2 |
 | 8K NIAH (`ctx=8192`, 50% depth) | **199.4 tok/s** (41.1s) | 15,207 MiB | **PASS** (exact passkey recall) |
 | 128K NIAH (`ctx=131072`, 50% depth) | **92.5 tok/s** (1417.1s) | 15,207 MiB | **PASS** (exact passkey recall) |
+| 256K NIAH (`ctx=256000`, ~98% depth) | **55.8 tok/s** (4587.4s) | 15,207 MiB | **PASS** (exact passkey recall) |
 
 ## Build & Run
 
