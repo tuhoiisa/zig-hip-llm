@@ -101,6 +101,7 @@ pub const Kernels = struct {
     clip_l2_f32: hip.hipFunction_t,
     mix_attn_f32: hip.hipFunction_t,
     mix_attn_fused_f32: hip.hipFunction_t,
+    mix_attn_rmsnorm_f32: hip.hipFunction_t,
     shortconv_decode_f32: hip.hipFunction_t,
     shortconv_kv_decode_f32: hip.hipFunction_t,
     moe_router_topk_f32: hip.hipFunction_t,
@@ -115,6 +116,8 @@ pub const Kernels = struct {
     loop_control_f32: hip.hipFunction_t,
     ctrl_down_norm_f32: hip.hipFunction_t,
     loop_control_apply_f32: hip.hipFunction_t,
+    ctrl_down_norm3_f32: hip.hipFunction_t,
+    loop_control_apply3_f32: hip.hipFunction_t,
     ctrl_down_norm_m4_f32: hip.hipFunction_t,
     loop_control_apply_m4_f32: hip.hipFunction_t,
     logit_softcap_f32: hip.hipFunction_t,
@@ -162,6 +165,7 @@ pub const Kernels = struct {
             .clip_l2_f32 = try getF(rt, hmod, "clip_l2_f32"),
             .mix_attn_f32 = try getF(rt, hmod, "mix_attn_f32"),
             .mix_attn_fused_f32 = try getF(rt, hmod, "mix_attn_fused_f32"),
+            .mix_attn_rmsnorm_f32 = try getF(rt, hmod, "mix_attn_rmsnorm_f32"),
             .shortconv_decode_f32 = try getF(rt, hmod, "shortconv_decode_f32"),
             .shortconv_kv_decode_f32 = try getF(rt, hmod, "shortconv_kv_decode_f32"),
             .moe_router_topk_f32 = try getF(rt, hmod, "moe_router_topk_f32"),
@@ -176,6 +180,8 @@ pub const Kernels = struct {
             .loop_control_f32 = try getF(rt, hmod, "loop_control_f32"),
             .ctrl_down_norm_f32 = try getF(rt, hmod, "ctrl_down_norm_f32"),
             .loop_control_apply_f32 = try getF(rt, hmod, "loop_control_apply_f32"),
+            .ctrl_down_norm3_f32 = try getF(rt, hmod, "ctrl_down_norm3_f32"),
+            .loop_control_apply3_f32 = try getF(rt, hmod, "loop_control_apply3_f32"),
             .ctrl_down_norm_m4_f32 = try getF(rt, hmod, "ctrl_down_norm_m4_f32"),
             .loop_control_apply_m4_f32 = try getF(rt, hmod, "loop_control_apply_m4_f32"),
             .logit_softcap_f32 = try getF(rt, hmod, "logit_softcap_f32"),
@@ -500,11 +506,11 @@ pub const Engine = struct {
         eng.d_mix_states = try eng.rt.alloc(16 * eng.n_embd * 4);
         eng.d_mixed = try eng.rt.alloc(4 * eng.n_embd * 4);
         eng.d_msg = try eng.rt.alloc(4 * eng.n_embd * 4);
-        eng.d_inp_q = try eng.rt.alloc(eng.n_embd * 4);
-        eng.d_inp_k = try eng.rt.alloc(eng.n_embd * 4);
-        eng.d_inp_v = try eng.rt.alloc(eng.n_embd * 4);
+        eng.d_inp_q = try eng.rt.alloc(3 * eng.n_embd * 4);
+        eng.d_inp_k = @ptrFromInt(@intFromPtr(eng.d_inp_q.?) + eng.n_embd * 4);
+        eng.d_inp_v = @ptrFromInt(@intFromPtr(eng.d_inp_q.?) + 2 * eng.n_embd * 4);
         eng.d_ctrl_cat = try eng.rt.alloc(2 * eng.n_embd * 4);
-        eng.d_ctrl_gate = try eng.rt.alloc(eng.loop_rank * 4);
+        eng.d_ctrl_gate = try eng.rt.alloc(4 * eng.loop_rank * 4);
         eng.d_ctrl_gain = try eng.rt.alloc(eng.n_embd * 4);
         eng.d_ctrl_forget = try eng.rt.alloc(eng.n_embd * 4);
         eng.d_q = try eng.rt.alloc(eng.n_head * eng.head_dim * 4);
@@ -518,9 +524,10 @@ pub const Engine = struct {
         eng.d_sinks = try eng.rt.alloc(eng.n_head * 4);
         eng.d_attn_out = try eng.rt.alloc(eng.n_head * eng.head_dim * 4);
         eng.d_attn_split = try eng.rt.alloc(32 * eng.n_head * (eng.head_dim + 2) * 4);
-        eng.d_q8_q = try eng.rt.alloc((eng.n_embd / 32) * 40);
-        eng.d_q8_k = try eng.rt.alloc((eng.n_embd / 32) * 40);
-        eng.d_q8_v = try eng.rt.alloc((eng.n_embd / 32) * 40);
+        const q8_bytes = (eng.n_embd / 32) * 40;
+        eng.d_q8_q = try eng.rt.alloc(3 * q8_bytes);
+        eng.d_q8_k = @ptrFromInt(@intFromPtr(eng.d_q8_q.?) + q8_bytes);
+        eng.d_q8_v = @ptrFromInt(@intFromPtr(eng.d_q8_q.?) + 2 * q8_bytes);
         eng.d_q8_attn_out = try eng.rt.alloc(((eng.n_head * eng.head_dim) / 32) * 40);
         eng.d_attn_gate = try eng.rt.alloc(eng.n_head * eng.head_dim * 4);
         eng.d_attn_proj = try eng.rt.alloc(eng.n_embd * 4);
@@ -546,30 +553,150 @@ pub const Engine = struct {
         const idx = gf.tensor_map.get(name) orelse return error.MissingTensor;
         const t = gf.tensors[idx];
         if (out_type) |pt| pt.* = t.ggml_type;
-        const bytes = gf.tensorData(t);
+        var bytes = gf.tensorData(t);
+        if (std.mem.eql(u8, name, "output.weight") and t.ggml_type == .Q6_K) {
+            const unpadded_bytes = @as(usize, self.n_vocab_unpadded) * (self.n_embd / 256) * 210;
+            if (unpadded_bytes <= bytes.len) bytes = bytes[0..unpadded_bytes];
+        }
         const ptr = try self.rt.alloc(bytes.len);
         try self.rt.upload(ptr, bytes);
         return ptr;
     }
 
+    fn uploadPinnedMappedTensor(self: *Engine, gf: *const gguf.GgufFile, name: []const u8) !?*anyopaque {
+        const idx = gf.tensor_map.get(name) orelse return error.MissingTensor;
+        const t = gf.tensors[idx];
+        var bytes = gf.tensorData(t);
+        if (std.mem.eql(u8, name, "output.weight") and t.ggml_type == .Q6_K) {
+            const unpadded_bytes = @as(usize, self.n_vocab_unpadded) * (self.n_embd / 256) * 210;
+            if (unpadded_bytes <= bytes.len) bytes = bytes[0..unpadded_bytes];
+        }
+        var host_ptr: ?*anyopaque = null;
+        try hip.check(self.rt.hipHostMalloc(&host_ptr, bytes.len, hip.hipHostMallocPortable | hip.hipHostMallocMapped));
+        @memcpy(@as([*]u8, @ptrCast(host_ptr.?))[0..bytes.len], bytes);
+        var dev_ptr: ?*anyopaque = null;
+        try hip.check(self.rt.hipHostGetDevicePointer(&dev_ptr, host_ptr, 0));
+        return dev_ptr;
+    }
+
+    fn uploadTensorBf16(self: *Engine, gf: *const gguf.GgufFile, name: []const u8, out_type: ?*gguf.GgmlType) !?*anyopaque {
+        const idx = gf.tensor_map.get(name) orelse return error.MissingTensor;
+        const t = gf.tensors[idx];
+        if (out_type) |pt| pt.* = t.ggml_type;
+        var bytes = gf.tensorData(t);
+        if (std.mem.eql(u8, name, "output.weight") and t.ggml_type == .Q6_K) {
+            const unpadded_bytes = @as(usize, self.n_vocab_unpadded) * (self.n_embd / 256) * 210;
+            if (unpadded_bytes <= bytes.len) bytes = bytes[0..unpadded_bytes];
+        }
+        if (t.ggml_type != .F32) {
+            const ptr = try self.rt.alloc(bytes.len);
+            try self.rt.upload(ptr, bytes);
+            return ptr;
+        }
+        const n = bytes.len / 4;
+        const src: [*]const u32 = @ptrCast(@alignCast(bytes.ptr));
+        const tmp = try self.alloc.alloc(u16, n);
+        defer self.alloc.free(tmp);
+        for (0..n) |i| {
+            const u = src[i];
+            const rounded = u + 0x7FFF + ((u >> 16) & 1);
+            tmp[i] = @truncate(rounded >> 16);
+        }
+        const out_bytes = std.mem.sliceAsBytes(tmp);
+        const ptr = try self.rt.alloc(out_bytes.len);
+        try self.rt.upload(ptr, out_bytes);
+        return ptr;
+    }
+
+    fn uploadTensorSoA(self: *Engine, gf: *const gguf.GgufFile, name: []const u8, out_type: ?*gguf.GgmlType) !?*anyopaque {
+        const idx = gf.tensor_map.get(name) orelse return error.MissingTensor;
+        const t = gf.tensors[idx];
+        if (out_type) |pt| pt.* = t.ggml_type;
+        var bytes = gf.tensorData(t);
+        if (std.mem.eql(u8, name, "output.weight") and t.ggml_type == .Q6_K) {
+            const unpadded_bytes = @as(usize, self.n_vocab_unpadded) * (self.n_embd / 256) * 210;
+            if (unpadded_bytes <= bytes.len) bytes = bytes[0..unpadded_bytes];
+        }
+        const q_m: ?[2]usize = switch (t.ggml_type) {
+            .IQ3_XXS => .{ 96, 2 },
+            .IQ4_NL => .{ 16, 2 },
+            .Q5_0 => .{ 16, 6 },
+            .IQ3_S => .{ 96, 14 },
+            .Q4_K => .{ 128, 16 },
+            .Q6_K => .{ 208, 2 },
+            else => null,
+        };
+        if (q_m == null) {
+            const ptr = try self.rt.alloc(bytes.len);
+            try self.rt.upload(ptr, bytes);
+            return ptr;
+        }
+        const qb = q_m.?[0];
+        const mb = q_m.?[1];
+        const bsize = qb + mb;
+        const n_blk = bytes.len / bsize;
+        const tmp = try self.alloc.alloc(u8, bytes.len);
+        defer self.alloc.free(tmp);
+        const q_plane = tmp[0 .. n_blk * qb];
+        const m_plane = tmp[n_blk * qb ..];
+        for (0..n_blk) |b| {
+            const src = bytes[b * bsize ..][0..bsize];
+            const qd = q_plane[b * qb ..][0..qb];
+            const md = m_plane[b * mb ..][0..mb];
+            switch (t.ggml_type) {
+                .IQ3_XXS => {
+                    @memcpy(md, src[0..2]);
+                    @memcpy(qd, src[2..98]);
+                },
+                .IQ4_NL => {
+                    @memcpy(md, src[0..2]);
+                    @memcpy(qd, src[2..18]);
+                },
+                .Q5_0 => {
+                    @memcpy(md, src[0..6]);
+                    @memcpy(qd, src[6..22]);
+                },
+                .IQ3_S => {
+                    @memcpy(md[0..2], src[0..2]);
+                    @memcpy(qd[0..64], src[2..66]);
+                    @memcpy(md[2..10], src[66..74]);
+                    @memcpy(qd[64..96], src[74..106]);
+                    @memcpy(md[10..14], src[106..110]);
+                },
+                .Q4_K => {
+                    @memcpy(md, src[0..16]);
+                    @memcpy(qd, src[16..144]);
+                },
+                .Q6_K => {
+                    @memcpy(qd, src[0..208]);
+                    @memcpy(md, src[208..210]);
+                },
+                else => unreachable,
+            }
+        }
+        const ptr = try self.rt.alloc(bytes.len);
+        try self.rt.upload(ptr, tmp);
+        return ptr;
+    }
+
     fn uploadWeights(self: *Engine, gf: *const gguf.GgufFile) !void {
-        self.tok_embd = try self.uploadTensor(gf, "token_embd.weight", null);
+        self.tok_embd = try self.uploadPinnedMappedTensor(gf, "token_embd.weight");
         self.tok_norm = try self.uploadTensor(gf, "token_embd_norm.weight", null);
-        self.output = try self.uploadTensor(gf, "output.weight", &self.output_type);
+        self.output = try self.uploadTensorSoA(gf, "output.weight", &self.output_type);
         self.output_norm = try self.uploadTensor(gf, "output_norm.weight", null);
         self.output_res_query = try self.uploadTensor(gf, "output_res_query.weight", null);
 
         var buf: [128]u8 = undefined;
         for (0..self.n_phys) |i| {
             var lw = &self.layers[i];
-            lw.wq = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q.weight", .{i}), &lw.wq_type);
-            lw.wk = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k.weight", .{i}), &lw.wk_type);
-            lw.wv = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v.weight", .{i}), &lw.wv_type);
-            lw.wo = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_output.weight", .{i}), &lw.wo_type);
-            lw.wqkv_gate = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_gate.weight", .{i}), &lw.wqkv_gate_type);
+            lw.wq = try self.uploadTensorSoA(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q.weight", .{i}), &lw.wq_type);
+            lw.wk = try self.uploadTensorSoA(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k.weight", .{i}), &lw.wk_type);
+            lw.wv = try self.uploadTensorSoA(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v.weight", .{i}), &lw.wv_type);
+            lw.wo = try self.uploadTensorSoA(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_output.weight", .{i}), &lw.wo_type);
+            lw.wqkv_gate = try self.uploadTensorSoA(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_gate.weight", .{i}), &lw.wqkv_gate_type);
             lw.attn_q_clip = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_clip.weight", .{i}), null);
-            lw.attn_sink_proj = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_sink_proj.weight", .{i}), &lw.attn_sink_proj_type);
-            lw.attn_rel = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_rel.weight", .{i}), &lw.attn_rel_type);
+            lw.attn_sink_proj = try self.uploadTensorSoA(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_sink_proj.weight", .{i}), &lw.attn_sink_proj_type);
+            lw.attn_rel = try self.uploadTensorSoA(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_rel.weight", .{i}), &lw.attn_rel_type);
             lw.attn_rel_bias = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_rel_bias.weight", .{i}), null);
             lw.attn_rel_clip = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_rel_clip.weight", .{i}), null);
             lw.attn_k_conv = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_conv.weight", .{i}), null);
@@ -591,19 +718,19 @@ pub const Engine = struct {
             }
             lw.ffn_res_query = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_res_query.weight", .{i}), null);
             lw.ffn_norm = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_norm.weight", .{i}), null);
-            lw.ffn_gate_inp = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_inp.weight", .{i}), null);
+            lw.ffn_gate_inp = try self.uploadTensorBf16(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_inp.weight", .{i}), null);
             lw.ffn_exp_probs_b = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.exp_probs_b.bias", .{i}), null);
-            lw.ffn_gate_up_exps = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_up_exps.weight", .{i}), &lw.ffn_gate_up_type);
-            lw.ffn_down_exps = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down_exps.weight", .{i}), &lw.ffn_down_type);
+            lw.ffn_gate_up_exps = try self.uploadTensorSoA(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_up_exps.weight", .{i}), &lw.ffn_gate_up_type);
+            lw.ffn_down_exps = try self.uploadTensorSoA(gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down_exps.weight", .{i}), &lw.ffn_down_type);
 
             if (i >= self.core_start and i < self.core_end) {
                 var lp = &self.loop_layers[i - self.core_start];
                 lp.msg_query = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_msg_query.weight", .{i}), null);
                 const ctrl_names = [4][]const u8{ "q", "k", "v", "ffn" };
                 for (0..4) |c| {
-                    lp.ctrl_down[c] = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_{s}_ctrl_down.weight", .{ i, ctrl_names[c] }), &lp.ctrl_down_type[c]);
-                    lp.ctrl_gain[c] = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_{s}_ctrl_gain.weight", .{ i, ctrl_names[c] }), &lp.ctrl_gain_type[c]);
-                    lp.ctrl_forget[c] = try self.uploadTensor(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_{s}_ctrl_forget.weight", .{ i, ctrl_names[c] }), &lp.ctrl_forget_type[c]);
+                    lp.ctrl_down[c] = try self.uploadTensorBf16(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_{s}_ctrl_down.weight", .{ i, ctrl_names[c] }), &lp.ctrl_down_type[c]);
+                    lp.ctrl_gain[c] = try self.uploadTensorBf16(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_{s}_ctrl_gain.weight", .{ i, ctrl_names[c] }), &lp.ctrl_gain_type[c]);
+                    lp.ctrl_forget[c] = try self.uploadTensorBf16(gf, try std.fmt.bufPrint(&buf, "blk.{d}.loop_{s}_ctrl_forget.weight", .{ i, ctrl_names[c] }), &lp.ctrl_forget_type[c]);
                 }
             }
         }
@@ -649,6 +776,29 @@ pub const Engine = struct {
             @ptrCast(&nb_arg), @ptrCast(&q_arg), @ptrCast(&o_arg), @ptrCast(&d_arg), @ptrCast(&eps_arg),
         };
         try self.rt.launch(self.k.mix_attn_fused_f32, n_queries, 1, 1, 256, 1, 1, 0, self.stream, &args);
+    }
+
+    fn launchMixRmsNorm(self: *Engine, blocks: []const ?*anyopaque, cur: ?*anyopaque, query: ?*anyopaque, nw0: ?*anyopaque, nw1: ?*anyopaque, nw2: ?*anyopaque, out: ?*anyopaque, out_q8: ?*anyopaque, n_queries: u32) !void {
+        var c_arg = cur;
+        var b0: ?*anyopaque = if (blocks.len > 0) blocks[0] else null;
+        var b1: ?*anyopaque = if (blocks.len > 1) blocks[1] else null;
+        var b2: ?*anyopaque = if (blocks.len > 2) blocks[2] else null;
+        var b3: ?*anyopaque = if (blocks.len > 3) blocks[3] else null;
+        var nb_arg: u32 = @intCast(blocks.len);
+        var q_arg = query;
+        var nw0_a = nw0;
+        var nw1_a = nw1;
+        var nw2_a = nw2;
+        var o_arg = out;
+        var oq_arg = out_q8;
+        var d_arg = self.n_embd;
+        var eps_arg = self.rms_eps;
+        var args = [_]?*anyopaque{
+            @ptrCast(&c_arg), @ptrCast(&b0), @ptrCast(&b1), @ptrCast(&b2), @ptrCast(&b3),
+            @ptrCast(&nb_arg), @ptrCast(&q_arg), @ptrCast(&nw0_a), @ptrCast(&nw1_a), @ptrCast(&nw2_a),
+            @ptrCast(&o_arg), @ptrCast(&oq_arg), @ptrCast(&d_arg), @ptrCast(&eps_arg),
+        };
+        try self.rt.launch(self.k.mix_attn_rmsnorm_f32, n_queries, 1, 1, 256, 1, 1, 0, self.stream, &args);
     }
 
     fn launchControl(self: *Engine, cur: ?*anyopaque, msg: ?*anyopaque, lp: *const LoopWeights, ctrl: usize, out: ?*anyopaque) !void {
@@ -711,68 +861,99 @@ pub const Engine = struct {
         var inp_k: ?*anyopaque = in_cur;
         var inp_v: ?*anyopaque = in_cur;
 
-        if (lw.attn_res_query) |arq| {
-            const nq: u32 = if (swa) 1 else 3;
-            try self.launchMix(blocks.items, in_cur, arq, self.d_mixed, nq);
-            inp_q = self.d_mixed;
-            if (swa) {
-                inp_k = self.d_mixed;
-                inp_v = self.d_mixed;
-            } else {
-                inp_k = @ptrFromInt(@intFromPtr(self.d_mixed.?) + dim * 4);
-                inp_v = @ptrFromInt(@intFromPtr(self.d_mixed.?) + 2 * dim * 4);
-            }
-        }
-
-        if (lp) |loop_w| {
-            const m0 = d_msg;
-            const m1: ?*anyopaque = @ptrFromInt(@intFromPtr(d_msg.?) + dim * 4);
-            const m2: ?*anyopaque = @ptrFromInt(@intFromPtr(d_msg.?) + 2 * dim * 4);
-            try self.launchControl(inp_q, m0, loop_w, 0, self.d_inp_q);
-            try self.launchControl(inp_k, m1, loop_w, 1, self.d_inp_k);
-            try self.launchControl(inp_v, m2, loop_w, 2, self.d_inp_v);
-            inp_q = self.d_inp_q;
-            inp_k = self.d_inp_k;
-            inp_v = self.d_inp_v;
-        }
-
         const r_dim = self.n_head * self.n_rel;
         const did_qkvr = (lw.wq_type == .Q4_K and lw.wk_type == .Q4_K and lw.wv_type == .Q4_K and lw.attn_rel_type == .Q4_K);
         const q8_q: ?*anyopaque = self.d_q8_q;
         var q8_k: ?*anyopaque = self.d_q8_k;
         var q8_v: ?*anyopaque = self.d_q8_v;
-        if (swa) {
-            if (lp != null) {
-                var x0 = inp_q; var w0 = lw.attn_norm; var y0 = self.d_inp_q; var yq0 = self.d_q8_q;
-                var x1 = inp_k; var w1 = lw.attn_norm; var y1 = self.d_inp_k; var yq1 = self.d_q8_k;
-                var x2 = inp_v; var w2 = lw.attn_norm; var y2 = self.d_inp_v; var yq2 = self.d_q8_v;
+
+        if (lw.attn_res_query != null and lp == null) {
+            // Fused attn_res_query mix + attn_norm (+ Q8_1)!
+            if (swa) {
+                try self.launchMixRmsNorm(blocks.items, in_cur, lw.attn_res_query.?, lw.attn_norm, null, null, self.d_inp_q, self.d_q8_q, 1);
+                inp_q = self.d_inp_q;
+                inp_k = self.d_inp_q;
+                inp_v = self.d_inp_q;
+                q8_k = self.d_q8_q;
+                q8_v = self.d_q8_q;
+            } else {
+                try self.launchMixRmsNorm(blocks.items, in_cur, lw.attn_res_query.?, lw.attn_q_inp_norm, lw.attn_k_inp_norm, lw.attn_v_inp_norm, self.d_inp_q, self.d_q8_q, 3);
+                inp_q = self.d_inp_q;
+                inp_k = self.d_inp_k;
+                inp_v = self.d_inp_v;
+            }
+        } else {
+            if (lw.attn_res_query) |arq| {
+                const nq: u32 = if (swa) 1 else 3;
+                try self.launchMix(blocks.items, in_cur, arq, self.d_mixed, nq);
+                inp_q = self.d_mixed;
+                if (swa) {
+                    inp_k = self.d_mixed;
+                    inp_v = self.d_mixed;
+                } else {
+                    inp_k = @ptrFromInt(@intFromPtr(self.d_mixed.?) + dim * 4);
+                    inp_v = @ptrFromInt(@intFromPtr(self.d_mixed.?) + 2 * dim * 4);
+                }
+            }
+
+            if (lp) |loop_w| {
+                {
+                    var w0 = loop_w.ctrl_down[0]; var w1 = loop_w.ctrl_down[1]; var w2 = loop_w.ctrl_down[2];
+                    var c0 = inp_q; var c1 = inp_k; var c2 = inp_v;
+                    var m_a = d_msg; var g_a = self.d_ctrl_gate;
+                    var d_a = dim; var e_a = self.rms_eps;
+                    var args = [_]?*anyopaque{ @ptrCast(&w0), @ptrCast(&w1), @ptrCast(&w2), @ptrCast(&c0), @ptrCast(&c1), @ptrCast(&c2), @ptrCast(&m_a), @ptrCast(&g_a), @ptrCast(&d_a), @ptrCast(&e_a) };
+                    try self.rt.launch(self.k.ctrl_down_norm3_f32, self.loop_rank, 3, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                {
+                    var wg0 = loop_w.ctrl_gain[0]; var wg1 = loop_w.ctrl_gain[1]; var wg2 = loop_w.ctrl_gain[2];
+                    var wf0 = loop_w.ctrl_forget[0]; var wf1 = loop_w.ctrl_forget[1]; var wf2 = loop_w.ctrl_forget[2];
+                    var g_a = self.d_ctrl_gate;
+                    var c0 = inp_q; var c1 = inp_k; var c2 = inp_v;
+                    var m_a = d_msg;
+                    var o0 = self.d_inp_q; var o1 = self.d_inp_k; var o2 = self.d_inp_v;
+                    var d_a = dim;
+                    var args = [_]?*anyopaque{ @ptrCast(&wg0), @ptrCast(&wg1), @ptrCast(&wg2), @ptrCast(&wf0), @ptrCast(&wf1), @ptrCast(&wf2), @ptrCast(&g_a), @ptrCast(&c0), @ptrCast(&c1), @ptrCast(&c2), @ptrCast(&m_a), @ptrCast(&o0), @ptrCast(&o1), @ptrCast(&o2), @ptrCast(&d_a) };
+                    try self.rt.launch(self.k.loop_control_apply3_f32, (dim + 31) / 32, 3, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                inp_q = self.d_inp_q;
+                inp_k = self.d_inp_k;
+                inp_v = self.d_inp_v;
+            }
+
+            if (swa) {
+                if (lp != null) {
+                    var x0 = inp_q; var w0 = lw.attn_norm; var y0 = self.d_inp_q; var yq0 = self.d_q8_q;
+                    var x1 = inp_k; var w1 = lw.attn_norm; var y1 = self.d_inp_k; var yq1 = self.d_q8_k;
+                    var x2 = inp_v; var w2 = lw.attn_norm; var y2 = self.d_inp_v; var yq2 = self.d_q8_v;
+                    var d_arg = dim; var eps_arg = self.rms_eps;
+                    var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&yq0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&yq1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&yq2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+                    try self.rt.launch(self.k.rmsnorm3_q8_1_f32, 3, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                    inp_q = self.d_inp_q;
+                    inp_k = self.d_inp_k;
+                    inp_v = self.d_inp_v;
+                } else {
+                    var x_arg = inp_q; var w_arg = lw.attn_norm; var y_arg = self.d_inp_q; var yq_arg = self.d_q8_q;
+                    var d_arg = dim; var eps_arg = self.rms_eps;
+                    var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&w_arg), @ptrCast(&y_arg), @ptrCast(&yq_arg), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+                    try self.rt.launch(self.k.rmsnorm_q8_1_f32, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                    inp_q = self.d_inp_q;
+                    inp_k = self.d_inp_q;
+                    inp_v = self.d_inp_q;
+                    q8_k = self.d_q8_q;
+                    q8_v = self.d_q8_q;
+                }
+            } else {
+                var x0 = inp_q; var w0 = lw.attn_q_inp_norm; var y0 = self.d_inp_q; var yq0 = self.d_q8_q;
+                var x1 = inp_k; var w1 = lw.attn_k_inp_norm; var y1 = self.d_inp_k; var yq1 = self.d_q8_k;
+                var x2 = inp_v; var w2 = lw.attn_v_inp_norm; var y2 = self.d_inp_v; var yq2 = self.d_q8_v;
                 var d_arg = dim; var eps_arg = self.rms_eps;
                 var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&yq0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&yq1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&yq2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
                 try self.rt.launch(self.k.rmsnorm3_q8_1_f32, 3, 1, 1, 256, 1, 1, 0, self.stream, &args);
                 inp_q = self.d_inp_q;
                 inp_k = self.d_inp_k;
                 inp_v = self.d_inp_v;
-            } else {
-                var x_arg = inp_q; var w_arg = lw.attn_norm; var y_arg = self.d_inp_q; var yq_arg = self.d_q8_q;
-                var d_arg = dim; var eps_arg = self.rms_eps;
-                var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&w_arg), @ptrCast(&y_arg), @ptrCast(&yq_arg), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
-                try self.rt.launch(self.k.rmsnorm_q8_1_f32, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
-                inp_q = self.d_inp_q;
-                inp_k = self.d_inp_q;
-                inp_v = self.d_inp_q;
-                q8_k = self.d_q8_q;
-                q8_v = self.d_q8_q;
             }
-        } else {
-            var x0 = inp_q; var w0 = lw.attn_q_inp_norm; var y0 = self.d_inp_q; var yq0 = self.d_q8_q;
-            var x1 = inp_k; var w1 = lw.attn_k_inp_norm; var y1 = self.d_inp_k; var yq1 = self.d_q8_k;
-            var x2 = inp_v; var w2 = lw.attn_v_inp_norm; var y2 = self.d_inp_v; var yq2 = self.d_q8_v;
-            var d_arg = dim; var eps_arg = self.rms_eps;
-            var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&yq0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&yq1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&yq2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
-            try self.rt.launch(self.k.rmsnorm3_q8_1_f32, 3, 1, 1, 256, 1, 1, 0, self.stream, &args);
-            inp_q = self.d_inp_q;
-            inp_k = self.d_inp_k;
-            inp_v = self.d_inp_v;
         }
 
         // Q, K, V, R projections (horizontal Q4_K + Q8_1 sudot4 fusion when all 4 are Q4_K)
@@ -826,7 +1007,8 @@ pub const Engine = struct {
             try self.launchGemv(lw.attn_sink_proj, lw.attn_sink_proj_type, inp_q, self.d_sinks, self.n_head, dim);
         }
 
-        // Fused Clip Q, K, R (with tau_ptr for full-attn) and RMSNorm V
+        // Fused Clip Q, K, R (with tau_ptr for full-attn), RMSNorm V, and FP16 KV store (when SWA)
+        const cap: u32 = if (swa) self.n_swa else self.full_ctx_cap;
         const tau_ptr: ?*anyopaque = if (swa) null else self.d_tau;
         {
             var q_arg = self.d_q;
@@ -836,6 +1018,10 @@ pub const Engine = struct {
             var r_arg = self.d_r;
             var rc_arg = lw.attn_rel_clip;
             var tp_arg = tau_ptr;
+            var kc_arg: ?*anyopaque = if (swa) self.k_caches[slot] else null;
+            var vc_arg: ?*anyopaque = if (swa) self.v_caches[slot] else null;
+            var p_arg = self.d_pos;
+            var c_arg = cap;
             var nh_arg = self.n_head;
             var nhkv_arg = self.n_head_kv;
             var hd_arg = self.head_dim;
@@ -846,15 +1032,14 @@ pub const Engine = struct {
             var args = [_]?*anyopaque{
                 @ptrCast(&q_arg), @ptrCast(&qc_arg), @ptrCast(&k_arg), @ptrCast(&v_arg),
                 @ptrCast(&r_arg), @ptrCast(&rc_arg), @ptrCast(&tp_arg),
+                @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&p_arg), @ptrCast(&c_arg),
                 @ptrCast(&nh_arg), @ptrCast(&nhkv_arg), @ptrCast(&hd_arg), @ptrCast(&nr_arg),
                 @ptrCast(&qkc_arg), @ptrCast(&rc_thr_arg), @ptrCast(&eps_arg),
             };
             try self.rt.launch(self.k.qkv_r_post_f32, 2 * self.n_head + 2 * self.n_head_kv, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
 
-        // KV store (FP16 for SWA, Q4_0 for Full-Attention)
-        const cap: u32 = if (swa) self.n_swa else self.full_ctx_cap;
-        {
+        if (!swa) {
             var k_arg = self.d_k_conv;
             var v_arg = self.d_v_conv;
             var kc_arg = self.k_caches[slot];
@@ -863,11 +1048,7 @@ pub const Engine = struct {
             var c_arg = cap;
             var kvd_arg = kv_dim;
             var args = [_]?*anyopaque{ @ptrCast(&k_arg), @ptrCast(&v_arg), @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&p_arg), @ptrCast(&c_arg), @ptrCast(&kvd_arg) };
-            if (swa) {
-                try self.rt.launch(self.k.kv_store_f16, (kv_dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
-            } else {
-                try self.rt.launch(self.k.kv_store_q4_0, kv_dim / 32, 1, 1, 32, 1, 1, 0, self.stream, &args);
-            }
+            try self.rt.launch(self.k.kv_store_q4_0, kv_dim / 32, 1, 1, 32, 1, 1, 0, self.stream, &args);
         }
 
         // GQA-Grouped Split-KV FlashDecoding + Fused Combine (with sigmoid gate when did_gate_sink)
@@ -947,12 +1128,14 @@ pub const Engine = struct {
         }
 
         // MoE mix + control + norm (read d_ffn_inp, write scratch to d_cur; d_ffn_inp stays intact for residual)
-        try self.launchMix(blocks.items, self.d_ffn_inp, lw.ffn_res_query, self.d_cur, 1);
         if (lp) |loop_w| {
+            try self.launchMix(blocks.items, self.d_ffn_inp, lw.ffn_res_query, self.d_cur, 1);
             const m3: ?*anyopaque = @ptrFromInt(@intFromPtr(d_msg.?) + 3 * dim * 4);
             try self.launchControl(self.d_cur, m3, loop_w, 3, self.d_cur);
+            try self.launchRmsNorm(self.d_cur, lw.ffn_norm, self.d_cur, 1, dim);
+        } else {
+            try self.launchMixRmsNorm(blocks.items, self.d_ffn_inp, lw.ffn_res_query, lw.ffn_norm, null, null, self.d_cur, null, 1);
         }
-        try self.launchRmsNorm(self.d_cur, lw.ffn_norm, self.d_cur, 1, dim);
 
         // MoE Router + Top-8 (32-WG float4 + atomic-counter last-WG top-8)
         {
@@ -1089,8 +1272,7 @@ pub const Engine = struct {
         }
 
         // Output
-        try self.launchMix(blocks.items, self.d_cur, self.output_res_query, self.d_cur, 1);
-        try self.launchRmsNorm(self.d_cur, self.output_norm, self.d_cur, 1, dim);
+        try self.launchMixRmsNorm(blocks.items, self.d_cur, self.output_res_query, self.output_norm, null, null, self.d_cur, null, 1);
         try self.launchGemv(self.output, self.output_type, self.d_cur, self.d_logits, self.n_vocab_unpadded, dim);
         // Greedy decode: monotonic cap * tanh(x / cap) preserves argmax identically.
         {

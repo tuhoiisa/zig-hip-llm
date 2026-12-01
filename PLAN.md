@@ -57,3 +57,9 @@
 | `attn_rel_split_q4_0` (`pos=16383`, 16K) | `6.329 ms` (`50.63 ms/tok`) | **`0.874 ms`** (`6.99 ms/tok`) | **7.24x faster** (GQA 3-head + 16-split) |
 | 8K NIAH (`ctx=8192`, 50% depth) | `199.4 tok/s` (41.1s) | **`232.8 tok/s`** (35.2s) | **PASS** (`15,221 MiB` VRAM) |
 | `TH_LOAD_NT` (`__builtin_nontemporal_load`) | `62.19 tok/s` | `35.97 tok/s` | **REVERTED** (broke coalesced 32-bit loads) |
+
+### M1: Load-Time Memory/Bandwidth Unlock & Launch Trim
+- **Pinned Host `token_embd.weight` (`248.5 MiB`):** Offloaded via `hipHostMalloc(..., Portable|Mapped)` + `hipHostGetDevicePointer` (`15,098 -> 14,849 MiB` VRAM, 0 WDDM TDR).
+- **Load-Time `F32 -> BF16` Loop Controllers & Routers:** Converted `ctrl_{down,gain,forget}` and `ffn_gate_inp` to `BF16` (`uint4` 8-BF16 loads), dropping VRAM to **`14,785 MiB`** and hitting **`65.97 tok/s`** (`max=66.93`) with `128/128` parity.
+- **SoA 16-Byte Aligned (`uint4`) Repacking:** Repacked `Q4_K`, `Q6_K` (unpadded `200,058` rows -> `14,783 MiB` VRAM), `IQ3_XXS`, `IQ3_S`, `Q5_0`, `IQ4_NL` at load time (`361` `global_load_b128` instructions). Reverted `TH_LOAD_NT` (`b128`) after A/B regression (`52.46` vs `62.93 tok/s`).
+- **Launch Reduction (`1,111 -> 927` nodes):** Added `mix_attn_rmsnorm_f32` (-48), `ctrl_down_norm3_f32` + `loop_control_apply3_f32` (-96), and fused FP16 `kv_store` into `qkv_r_post_f32` (-40). `128/128` greedy parity PASS (`15,133 MiB` VRAM with DSpark).

@@ -366,7 +366,7 @@ typedef struct __attribute__((packed)) {
 // Grid: (ceil(out_dim / 4), 1, 1), Block: (256, 1, 1)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void dspark_gemm_q6_k_m8(const block_q6_K* __restrict__ W,
+void dspark_gemm_q6_k_m8(const uint8_t* __restrict__ W,
                          const float* __restrict__ x,
                          float* __restrict__ y,
                          uint32_t M, uint32_t out_dim, uint32_t in_dim) {
@@ -377,7 +377,9 @@ void dspark_gemm_q6_k_m8(const block_q6_K* __restrict__ W,
     if (row >= out_dim) return;
 
     uint32_t nb = in_dim >> 8;
-    const block_q6_K* w_row = W + (uint64_t)row * nb;
+    uint64_t total_blocks = (uint64_t)out_dim * nb;
+    const uint8_t* qp_row = W + ((uint64_t)row * nb) * 208;
+    const uint16_t* dp_row = (const uint16_t*)(W + total_blocks * 208) + (uint64_t)row * nb;
     uint32_t total_sub = nb << 3;
     float acc[8];
     for (uint32_t m = 0; m < M; m++) acc[m] = 0.0f;
@@ -387,10 +389,11 @@ void dspark_gemm_q6_k_m8(const block_q6_K* __restrict__ W,
         uint32_t sub = s & 7;
         uint32_t half_idx = sub >> 2;
         uint32_t qtr = sub & 3;
-        float d = fp16_to_f32(w_row[b].d);
-        const uint8_t* ql = w_row[b].ql + half_idx * 64 + ((qtr & 1) * 32);
-        const uint8_t* qh = w_row[b].qh + half_idx * 32;
-        const int8_t* sc = w_row[b].scales + half_idx * 8 + qtr * 2;
+        float d = fp16_to_f32(dp_row[b]);
+        const uint8_t* qp = qp_row + (uint64_t)b * 208;
+        const uint8_t* ql = qp + half_idx * 64 + ((qtr & 1) * 32);
+        const uint8_t* qh = qp + 128 + half_idx * 32;
+        const int8_t* sc = (const int8_t*)(qp + 192 + half_idx * 8 + qtr * 2);
         uint32_t shift_qh = qtr * 2;
         uint32_t shift_ql = (qtr >> 1) * 4;
         float d0 = d * (float)sc[0];
@@ -500,7 +503,7 @@ static __attribute__((address_space(3), loader_uninitialized)) int8_t lds_fold_q
 
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void dspark_fold_q6k_bf16_to_q8_0(const block_q6_K* __restrict__ W_lm,
+void dspark_fold_q6k_bf16_to_q8_0(const uint8_t* __restrict__ W_lm,
                                   const uint16_t* __restrict__ W_ho_bf16,
                                   block_q8_0* __restrict__ W_fold,
                                   uint32_t n_vocab, uint32_t dim, uint32_t rank) {
@@ -509,7 +512,9 @@ void dspark_fold_q6k_bf16_to_q8_0(const block_q6_K* __restrict__ W_lm,
     if (v >= n_vocab) return;
 
     uint32_t nb = dim >> 8;
-    const block_q6_K* w_row = W_lm + (uint64_t)v * nb;
+    uint64_t total_blocks = (uint64_t)n_vocab * nb;
+    const uint8_t* qp_row = W_lm + ((uint64_t)v * nb) * 208;
+    const uint16_t* dp_row = (const uint16_t*)(W_lm + total_blocks * 208) + (uint64_t)v * nb;
     float acc = 0.0f;
 
     for (uint32_t b = 0; b < nb; b++) {
@@ -518,12 +523,14 @@ void dspark_fold_q6k_bf16_to_q8_0(const block_q6_K* __restrict__ W_lm,
         uint32_t qtr = sub_in_half >> 5;
         uint32_t l = sub_in_half & 31;
         uint32_t sc_idx = half_idx * 8 + qtr * 2 + (l >> 4);
-        const uint8_t* ql = w_row[b].ql + half_idx * 64 + ((qtr & 1) * 32);
-        const uint8_t* qh = w_row[b].qh + half_idx * 32;
+        const uint8_t* qp = qp_row + (uint64_t)b * 208;
+        const uint8_t* ql = qp + half_idx * 64 + ((qtr & 1) * 32);
+        const uint8_t* qh = qp + 128 + half_idx * 32;
+        const int8_t* scales = (const int8_t*)(qp + 192);
         uint32_t shift_qh = qtr * 2;
         uint32_t shift_ql = (qtr >> 1) * 4;
         int8_t q = (int8_t)(((ql[l] >> shift_ql) & 0xF) | (((qh[l] >> shift_qh) & 3) << 4)) - 32;
-        lds_fold_row[tid] = fp16_to_f32(w_row[b].d) * (float)w_row[b].scales[sc_idx] * (float)q;
+        lds_fold_row[tid] = fp16_to_f32(dp_row[b]) * (float)scales[sc_idx] * (float)q;
         LDS_BARRIER();
 
         uint32_t k_base = b << 8;

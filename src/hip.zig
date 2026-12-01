@@ -22,6 +22,11 @@ pub const hipMemcpyHostToDevice: c_int = 1;
 pub const hipMemcpyDeviceToHost: c_int = 2;
 pub const hipMemcpyDeviceToDevice: c_int = 3;
 
+pub const hipHostMallocPortable: c_uint = 1;
+pub const hipHostMallocMapped: c_uint = 2;
+pub const hipHostRegisterPortable: c_uint = 1;
+pub const hipHostRegisterMapped: c_uint = 2;
+
 fn getFn(comptime T: type, mod: win.HMODULE, name: [*:0]const u8) !T {
     const ptr = GetProcAddress(mod, name) orelse return error.MissingSymbol;
     return @ptrCast(@alignCast(ptr));
@@ -43,6 +48,9 @@ pub const HipRuntime = struct {
     hipFree: *const fn (?*anyopaque) callconv(.c) hipError_t,
     hipHostMalloc: *const fn (*?*anyopaque, usize, c_uint) callconv(.c) hipError_t,
     hipHostFree: *const fn (?*anyopaque) callconv(.c) hipError_t,
+    hipHostRegister: *const fn (?*anyopaque, usize, c_uint) callconv(.c) hipError_t,
+    hipHostUnregister: *const fn (?*anyopaque) callconv(.c) hipError_t,
+    hipHostGetDevicePointer: *const fn (*?*anyopaque, ?*anyopaque, c_uint) callconv(.c) hipError_t,
     hipMemset: *const fn (?*anyopaque, c_int, usize) callconv(.c) hipError_t,
     hipMemsetAsync: *const fn (?*anyopaque, c_int, usize, hipStream_t) callconv(.c) hipError_t,
     hipMemcpy: *const fn (?*anyopaque, ?*const anyopaque, usize, c_int) callconv(.c) hipError_t,
@@ -82,6 +90,9 @@ pub const HipRuntime = struct {
             .hipFree = try getFn(*const fn (?*anyopaque) callconv(.c) hipError_t, mod, "hipFree"),
             .hipHostMalloc = try getFn(*const fn (*?*anyopaque, usize, c_uint) callconv(.c) hipError_t, mod, "hipHostMalloc"),
             .hipHostFree = try getFn(*const fn (?*anyopaque) callconv(.c) hipError_t, mod, "hipHostFree"),
+            .hipHostRegister = try getFn(*const fn (?*anyopaque, usize, c_uint) callconv(.c) hipError_t, mod, "hipHostRegister"),
+            .hipHostUnregister = try getFn(*const fn (?*anyopaque) callconv(.c) hipError_t, mod, "hipHostUnregister"),
+            .hipHostGetDevicePointer = try getFn(*const fn (*?*anyopaque, ?*anyopaque, c_uint) callconv(.c) hipError_t, mod, "hipHostGetDevicePointer"),
             .hipMemset = try getFn(*const fn (?*anyopaque, c_int, usize) callconv(.c) hipError_t, mod, "hipMemset"),
             .hipMemsetAsync = try getFn(*const fn (?*anyopaque, c_int, usize, hipStream_t) callconv(.c) hipError_t, mod, "hipMemsetAsync"),
             .hipMemcpy = try getFn(*const fn (?*anyopaque, ?*const anyopaque, usize, c_int) callconv(.c) hipError_t, mod, "hipMemcpy"),

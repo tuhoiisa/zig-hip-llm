@@ -98,7 +98,7 @@ void f32_to_f16_pad(const float* __restrict__ src, half* __restrict__ dst,
 // 2. Dequantize Q4_K [N, K] -> half [N, K] (1 Wave32 per 256-elem block)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void dequant_q4_k_f16(const block_q4_K* __restrict__ W, half* __restrict__ out,
+void dequant_q4_k_f16(const uint8_t* __restrict__ W, half* __restrict__ out,
                       uint32_t N, uint32_t K) {
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
     uint32_t blk_id = __builtin_amdgcn_workgroup_id_x() * 8 + (tid >> 5);
@@ -107,18 +107,23 @@ void dequant_q4_k_f16(const block_q4_K* __restrict__ W, half* __restrict__ out,
     uint32_t total_blocks = N * nb;
     if (blk_id >= total_blocks) return;
 
-    const block_q4_K* b = &W[blk_id];
-    float d = fp16_to_f32(b->d);
-    float dmin = fp16_to_f32(b->dmin);
+    const uint8_t* qp = W + (uint64_t)blk_id * 128;
+    const uint8_t* mp = W + (uint64_t)total_blocks * 128 + (uint64_t)blk_id * 16;
+    uint16_t d_u16, dmin_u16;
+    __builtin_memcpy(&d_u16, mp, 2);
+    __builtin_memcpy(&dmin_u16, mp + 2, 2);
+    float d = fp16_to_f32(d_u16);
+    float dmin = fp16_to_f32(dmin_u16);
+    const uint8_t* scales = mp + 4;
     half* ob = out + (uint64_t)blk_id * 256;
 
     for (int is = 0; is < 8; is += 2) {
         uint8_t sc1, m1, sc2, m2;
-        get_scale_min_k4(is + 0, b->scales, &sc1, &m1);
-        get_scale_min_k4(is + 1, b->scales, &sc2, &m2);
+        get_scale_min_k4(is + 0, scales, &sc1, &m1);
+        get_scale_min_k4(is + 1, scales, &sc2, &m2);
         float d1 = d * (float)sc1, dm1 = dmin * (float)m1;
         float d2 = d * (float)sc2, dm2 = dmin * (float)m2;
-        uint8_t byte = b->qs[(is >> 1) * 32 + lane];
+        uint8_t byte = qp[(is >> 1) * 32 + lane];
         ob[is * 32 + lane]      = (half)(d1 * (float)(byte & 0xF) - dm1);
         ob[(is + 1) * 32 + lane] = (half)(d2 * (float)(byte >> 4)  - dm2);
     }
@@ -142,22 +147,24 @@ void dequant_q8_0_f16(const block_q8_0* __restrict__ W, half* __restrict__ out,
 // Dequantize Q6_K [N, K] -> half [N, K] (1 Wave32 per 256-elem block)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void dequant_q6_k_f16(const block_q6_K* __restrict__ W, half* __restrict__ out,
+void dequant_q6_k_f16(const uint8_t* __restrict__ W, half* __restrict__ out,
                       uint32_t N, uint32_t K) {
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
     uint32_t blk_id = __builtin_amdgcn_workgroup_id_x() * 8 + (tid >> 5);
     uint32_t lane = tid & 31;
     uint32_t nb = K >> 8;
-    if (blk_id >= N * nb) return;
+    uint32_t total_blocks = N * nb;
+    if (blk_id >= total_blocks) return;
 
-    const block_q6_K* b = &W[blk_id];
-    float d = fp16_to_f32(b->d);
+    const uint8_t* qp = W + (uint64_t)blk_id * 208;
+    const uint16_t* dp = (const uint16_t*)(W + (uint64_t)total_blocks * 208);
+    float d = fp16_to_f32(dp[blk_id]);
     half* ob = out + (uint64_t)blk_id * 256;
     uint32_t is = lane >> 4;
     for (int n = 0; n < 256; n += 128) {
-        const uint8_t* ql = b->ql + (n >> 1);
-        const uint8_t* qh = b->qh + (n >> 2);
-        const int8_t* sc = b->scales + (n >> 4);
+        const uint8_t* ql = qp + (n >> 1);
+        const uint8_t* qh = qp + 128 + (n >> 2);
+        const int8_t* sc = (const int8_t*)(qp + 192 + (n >> 4));
         uint8_t ql0 = ql[lane];
         uint8_t ql32 = ql[lane + 32];
         uint8_t qhv = qh[lane];
@@ -859,9 +866,15 @@ void attn_rel_prefill_q4_0(const float* __restrict__ Q,
 // Grid: (N, M, 1), Block: (64, 1, 1) -> 2 Wave32 warps
 static __attribute__((address_space(3), loader_uninitialized)) float lds_g[2];
 
+static inline float bf16_to_f32(uint16_t h) {
+    union { uint32_t u; float f; } v;
+    v.u = ((uint32_t)h) << 16;
+    return v.f;
+}
+
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(64, 64)))
-void gemm_f32_prefill(const float* __restrict__ A, const float* __restrict__ B,
+void gemm_f32_prefill(const float* __restrict__ A, const uint16_t* __restrict__ B,
                       float* __restrict__ C, uint32_t M, uint32_t N, uint32_t K) {
     uint32_t row = __builtin_amdgcn_workgroup_id_x();
     uint32_t t = __builtin_amdgcn_workgroup_id_y();
@@ -870,9 +883,9 @@ void gemm_f32_prefill(const float* __restrict__ A, const float* __restrict__ B,
     uint32_t lane = tid & 31;
 
     const float* a = A + (uint64_t)t * K;
-    const float* b = B + (uint64_t)row * K;
+    const uint16_t* b = B + (uint64_t)row * K;
     float sum = 0.0f;
-    for (uint32_t i = tid; i < K; i += 64) sum += a[i] * b[i];
+    for (uint32_t i = tid; i < K; i += 64) sum += a[i] * bf16_to_f32(b[i]);
     sum = wave32_sum(sum);
     if (lane == 0) lds_g[warp] = sum;
     LDS_BARRIER();
@@ -1093,7 +1106,7 @@ static inline float dot32_w_x(const float* w, const float* x) {
 // Grid: (ceil(out_dim / 8), 128, 1), Block: (256, 1, 1) -> 8 Wave32 warps/WG
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void moe_grouped_iq3_s_prefill(const block_iq3_s* __restrict__ W,
+void moe_grouped_iq3_s_prefill(const uint8_t* __restrict__ W,
                                const float* __restrict__ x_all,
                                const uint32_t* __restrict__ exp_counts,
                                const uint32_t* __restrict__ exp_offsets,
@@ -1113,7 +1126,9 @@ void moe_grouped_iq3_s_prefill(const block_iq3_s* __restrict__ W,
 
     uint32_t off = exp_offsets[exp_id];
     uint32_t nb = in_dim >> 8;
-    const block_iq3_s* w_row = W + ((uint64_t)exp_id * out_dim + row) * nb;
+    uint64_t blk_base = ((uint64_t)exp_id * out_dim + row) * nb;
+    const uint8_t* q_base = W + blk_base * 96;
+    const uint8_t* m_base = W + ((uint64_t)128 * out_dim * nb) * 96 + blk_base * 14;
     uint32_t total_sub = nb << 3;
 
     for (uint32_t base = 0; base < count; base += 8) {
@@ -1127,14 +1142,18 @@ void moe_grouped_iq3_s_prefill(const block_iq3_s* __restrict__ W,
             acc[k] = 0.0f;
         }
         for (uint32_t s = lane; s < total_sub; s += 32) {
-            const block_iq3_s* b = &w_row[s >> 3];
+            uint32_t b = s >> 3;
             uint32_t ib32 = s & 7;
-            float d = fp16_to_f32(b->d);
-            uint8_t sc_byte = b->scales[ib32 >> 1];
+            const uint8_t* qp = q_base + (uint64_t)b * 96;
+            const uint8_t* mp = m_base + (uint64_t)b * 14;
+            uint16_t d_u16;
+            __builtin_memcpy(&d_u16, mp, 2);
+            float d = fp16_to_f32(d_u16);
+            uint8_t sc_byte = mp[10 + (ib32 >> 1)];
             float db = d * (float)(1 + 2 * ((ib32 & 1) ? (sc_byte >> 4) : (sc_byte & 0xF)));
-            const uint8_t* qs = b->qs + ib32 * 8;
-            const uint8_t qh = b->qh[ib32];
-            const uint8_t* signs = b->signs + ib32 * 4;
+            const uint8_t* qs = qp + ib32 * 8;
+            const uint8_t qh = mp[2 + ib32];
+            const uint8_t* signs = qp + 64 + ib32 * 4;
             float w[32];
             for (int l = 0; l < 4; l++) {
                 uint32_t g1 = iq3s_grid[qs[2*l+0] | (((uint32_t)qh << (8 - 2*l)) & 256)];
@@ -1160,7 +1179,7 @@ void moe_grouped_iq3_s_prefill(const block_iq3_s* __restrict__ W,
 
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void moe_grouped_iq3_xxs_prefill(const block_iq3_xxs* __restrict__ W,
+void moe_grouped_iq3_xxs_prefill(const uint8_t* __restrict__ W,
                                  const float* __restrict__ x_all,
                                  const uint32_t* __restrict__ exp_counts,
                                  const uint32_t* __restrict__ exp_offsets,
@@ -1180,7 +1199,9 @@ void moe_grouped_iq3_xxs_prefill(const block_iq3_xxs* __restrict__ W,
 
     uint32_t off = exp_offsets[exp_id];
     uint32_t nb = in_dim >> 8;
-    const block_iq3_xxs* w_row = W + ((uint64_t)exp_id * out_dim + row) * nb;
+    uint64_t blk_base = ((uint64_t)exp_id * out_dim + row) * nb;
+    const uint8_t* q_base = W + blk_base * 96;
+    const uint16_t* d_base = (const uint16_t*)(W + ((uint64_t)128 * out_dim * nb) * 96) + blk_base;
     uint32_t total_sub = nb << 3;
 
     for (uint32_t base = 0; base < count; base += 8) {
@@ -1194,11 +1215,12 @@ void moe_grouped_iq3_xxs_prefill(const block_iq3_xxs* __restrict__ W,
             acc[k] = 0.0f;
         }
         for (uint32_t s = lane; s < total_sub; s += 32) {
-            const block_iq3_xxs* b = &w_row[s >> 3];
+            uint32_t b = s >> 3;
             uint32_t ib32 = s & 7;
-            float d = fp16_to_f32(b->d);
-            const uint8_t* qs = b->qs + ib32 * 8;
-            const uint8_t* ss = b->qs + 64 + ib32 * 4;
+            float d = fp16_to_f32(d_base[b]);
+            const uint8_t* qp = q_base + (uint64_t)b * 96;
+            const uint8_t* qs = qp + ib32 * 8;
+            const uint8_t* ss = qp + 64 + ib32 * 4;
             uint32_t aux32 = (uint32_t)ss[0] | ((uint32_t)ss[1] << 8) | ((uint32_t)ss[2] << 16) | ((uint32_t)ss[3] << 24);
             float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
             float w[32];
@@ -1226,7 +1248,7 @@ void moe_grouped_iq3_xxs_prefill(const block_iq3_xxs* __restrict__ W,
 
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void moe_grouped_q5_0_prefill(const block_q5_0* __restrict__ W,
+void moe_grouped_q5_0_prefill(const uint8_t* __restrict__ W,
                               const float* __restrict__ x_all,
                               const uint32_t* __restrict__ exp_counts,
                               const uint32_t* __restrict__ exp_offsets,
@@ -1246,7 +1268,9 @@ void moe_grouped_q5_0_prefill(const block_q5_0* __restrict__ W,
 
     uint32_t off = exp_offsets[exp_id];
     uint32_t nb = in_dim >> 5;
-    const block_q5_0* w_row = W + ((uint64_t)exp_id * out_dim + row) * nb;
+    uint64_t blk_base = ((uint64_t)exp_id * out_dim + row) * nb;
+    const uint8_t* q_base = W + blk_base * 16;
+    const uint8_t* m_base = W + ((uint64_t)128 * out_dim * nb) * 16 + blk_base * 6;
 
     for (uint32_t base = 0; base < count; base += 8) {
         uint32_t n_tile = count - base;
@@ -1259,13 +1283,17 @@ void moe_grouped_q5_0_prefill(const block_q5_0* __restrict__ W,
             acc[k] = 0.0f;
         }
         for (uint32_t b = lane; b < nb; b += 32) {
-            float d = fp16_to_f32(w_row[b].d);
+            const uint8_t* mp = m_base + (uint64_t)b * 6;
+            uint16_t d_u16;
+            __builtin_memcpy(&d_u16, mp, 2);
+            float d = fp16_to_f32(d_u16);
             uint32_t qh;
-            __builtin_memcpy(&qh, w_row[b].qh, 4);
+            __builtin_memcpy(&qh, mp + 2, 4);
+            const uint8_t* qp = q_base + (uint64_t)b * 16;
             float w[32];
             for (int j = 0; j < 4; j++) {
                 uint32_t qw;
-                __builtin_memcpy(&qw, w_row[b].qs + j * 4, 4);
+                __builtin_memcpy(&qw, qp + j * 4, 4);
                 uint32_t j4 = j * 4;
                 w[j4 + 0]  = d * (float)((int)((qw & 0x0F) | (((qh >> (j4 + 0)) & 1) << 4)) - 16);
                 w[j4 + 1]  = d * (float)((int)(((qw >> 8) & 0x0F) | (((qh >> (j4 + 1)) & 1) << 4)) - 16);
@@ -1292,7 +1320,7 @@ void moe_grouped_q5_0_prefill(const block_q5_0* __restrict__ W,
 
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
-void moe_grouped_iq4_nl_prefill(const block_iq4_nl* __restrict__ W,
+void moe_grouped_iq4_nl_prefill(const uint8_t* __restrict__ W,
                                 const float* __restrict__ x_all,
                                 const uint32_t* __restrict__ exp_counts,
                                 const uint32_t* __restrict__ exp_offsets,
@@ -1312,7 +1340,9 @@ void moe_grouped_iq4_nl_prefill(const block_iq4_nl* __restrict__ W,
 
     uint32_t off = exp_offsets[exp_id];
     uint32_t nb = in_dim >> 5;
-    const block_iq4_nl* w_row = W + ((uint64_t)exp_id * out_dim + row) * nb;
+    uint64_t blk_base = ((uint64_t)exp_id * out_dim + row) * nb;
+    const uint8_t* q_base = W + blk_base * 16;
+    const uint16_t* d_base = (const uint16_t*)(W + ((uint64_t)128 * out_dim * nb) * 16) + blk_base;
 
     for (uint32_t base = 0; base < count; base += 8) {
         uint32_t n_tile = count - base;
@@ -1325,11 +1355,12 @@ void moe_grouped_iq4_nl_prefill(const block_iq4_nl* __restrict__ W,
             acc[k] = 0.0f;
         }
         for (uint32_t b = lane; b < nb; b += 32) {
-            float d = fp16_to_f32(w_row[b].d);
+            float d = fp16_to_f32(d_base[b]);
+            const uint8_t* qp = q_base + (uint64_t)b * 16;
             float w[32];
             for (int j = 0; j < 4; j++) {
                 uint32_t qw;
-                __builtin_memcpy(&qw, w_row[b].qs + j * 4, 4);
+                __builtin_memcpy(&qw, qp + j * 4, 4);
                 uint32_t j4 = j * 4;
                 w[j4 + 0]      = d * (float)kvalues_iq4nl[qw & 0x0F];
                 w[j4 + 1]      = d * (float)kvalues_iq4nl[(qw >> 8) & 0x0F];
