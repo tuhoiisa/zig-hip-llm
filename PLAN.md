@@ -29,3 +29,31 @@
 | 15 | Wave64 `subwave8`/`subwave4` low-VGPR `gemm_m4_*` + `moe_grouped_m4_*` verify (`w[16]` streaming, zero `w[32]`) + `subwave8` decode GEMVs (`Q4_K`, `Q6_K`, `IQ3_S`, `IQ3_XXS`) | **51.36** (`53.81` JSON `n_max=3`, `48.33` Code `n_max=2`) | 226.73 | 208.66 | 15,098 / 15,448 | **PASS** (`128/128` parity) | ACCEPT | `gemm_m4_q6_k` hit `276.3 GB/s` (97.5% BW); `moe_gemv_iq3_s` hit `308.8 GB/s`; `verify` `46.2 -> 39.3 ms` (`M=4`), `40.5 -> 36.2 ms` (`M=3`); +16.1% Code `n_max=2` |
 | 16 | Fused MoE `gate+up+Situ` (`moe_gemv_*_situ`, `moe_grouped_m4_*_situ`) | 44.41 (`49.66` JSON `n_max=2`) | - | - | 15,448 | **PASS** (`128/128` parity) | REJECT | Halved grid parallelism (`1152` vs `2304` rows) and doubled VGPRs (`wg[16]+wu[16]`), regressing `c1` and `verify` |
 | 17 | Graph Node Fusion (`ctrl_down_norm_f32`, `loop_control_apply_f32`, `qkv_r_post_f32`, `rmsnorm3_f32`, `shortconv_kv_decode_f32`, `moe_reduce_shortconv_f32` + `*_m4_f32` verify mirrors) | **56.73** (`51.52` Code `n_max=2`, `50.73` Code `n_max=3`) | 226.73 | 208.66 | 15,098 / 15,448 | **PASS** (`128/128` parity) | ACCEPT | Cut `c1` kernel launches `2,032 -> 1,352` (-680) and `verify M=4` graph nodes `2,101 -> 1,653` (-448); `c1` +10.5%, `verify` `33.5-38.1 ms` |
+
+### Iteration 18: RDNA 4 (`gfx1200`) Optimization Campaign Baseline (`e20ffff`)
+- **`c1` Decode HIP Graph Nodes:** `total=1453` (`kernel=1352`, `memcpy=101`, `memset=0`)
+- **`Verify M=4` HIP Graph Nodes:** `total=1653` (`kernel=1548`, `memcpy=105`, `memset=0`)
+- **Microbenchmark (`profile_gemvs.zig`, ceiling `283.5 GB/s`):**
+  - `gemv_q6_k` (`200058x2304`): `1.388 ms` (`272.5 GB/s`, `96.1% BW`)
+  - `gemv_q4_k` (`3072x2304` / `2304x3072`): `0.029 ms` / `0.028 ms` (`139.3` / `143.6 GB/s`)
+  - `gemv_q8_0` (`3072x2304`): `0.017 ms` (`442.4 GB/s` L2/ICache-hit)
+  - `gemv_f32` (`128x2304` router): `0.011 ms` (`108.2 GB/s`, `38.2% BW`)
+  - `moe_gemv_iq3_s` / `iq3_xxs`: `0.065 ms` (`280.3 GB/s`) / `0.055 ms` (`293.4 GB/s`)
+  - `moe_gemv_q5_0` / `iq4_nl` (`2304x1152`, k=8): `0.057 ms` (`257.9 GB/s`) / `0.057 ms` (`208.4 GB/s`)
+  - `attn_rel_decode_f32` (`pos=1023`, `win=1024`, x40): `0.582 ms` (`7.2 GB/s` uniq KV, `23.27 ms/tok`)
+  - `attn_rel_decode_q4_0` (`pos=16383`, `win=262144`, x8): `9.057 ms` (`2.1 GB/s` uniq KV, `72.46 ms/tok`)
+
+### Iteration 19: RDNA 4 (`gfx1200`) Low-Level Optimization Campaign (Steps 1–7)
+| Metric | Baseline (`e20ffff`) | After Campaign | Delta / Notes |
+| --- | --- | --- | --- |
+| `c1` Decode (`main.zig` median-of-7) | `56.73 tok/s` | **`64.01 tok/s`** (`max=64.43`) | **+12.8%** (`15,098 MiB` VRAM, 0 spilling) |
+| `c1` HIP Graph Nodes | `1,453` (`1,352` kernel + `101` memcpy) | **`1,111`** (`1,111` kernel + `0` memcpy) | **-342 nodes** (100% D2D memcpy eliminated) |
+| `Verify M=4` HIP Graph Nodes | `1,653` (`1,548` kernel + `105` memcpy) | **`1,352`** (`1,352` kernel + `0` memcpy) | **-301 nodes** (100% D2D memcpy eliminated) |
+| `Verify M=4` Latency (`n_max=2` / `n_max=3`) | `33.51` / `38.11 ms` | **`31.25`** / **`34.86 ms`** | **-6.8% / -8.5%** |
+| DSpark JSON `n_max=3` / Code `n_max=2` | `53.81` / `51.52 tok/s` | **`57.28`** / **`53.07 tok/s`** | `128/128` greedy parity, `15,448 MiB` VRAM |
+| `moe_gemv_q5_0` / `iq4_nl` (`subwave4`) | `257.9` / `208.4 GB/s` | **`311.3`** / **`281.3 GB/s`** | Fixed 28/64 idle lanes |
+| `gemv_q4_k` (`Q8_1` + `v_dot4_i32_iu8`) | `130.1 GB/s` (`0.031 ms`) | **`457.6 GB/s`** (`0.009 ms`) | 3.44x faster, fused into `rmsnorm`/`combine` |
+| `attn_rel_split_f32` (`pos=1023`, SWA) | `0.489 ms` (`19.58 ms/tok`) | **`0.225 ms`** (`8.99 ms/tok`) | **2.18x faster** (GQA 3-head + 4-split) |
+| `attn_rel_split_q4_0` (`pos=16383`, 16K) | `6.329 ms` (`50.63 ms/tok`) | **`0.874 ms`** (`6.99 ms/tok`) | **7.24x faster** (GQA 3-head + 16-split) |
+| 8K NIAH (`ctx=8192`, 50% depth) | `199.4 tok/s` (41.1s) | **`232.8 tok/s`** (35.2s) | **PASS** (`15,221 MiB` VRAM) |
+| `TH_LOAD_NT` (`__builtin_nontemporal_load`) | `62.19 tok/s` | `35.97 tok/s` | **REVERTED** (broke coalesced 32-bit loads) |

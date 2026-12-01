@@ -68,8 +68,12 @@ pub const Kernels = struct {
     hmod: hip.hipModule_t,
     gemv_f32: hip.hipFunction_t,
     gemv_q8_0: hip.hipFunction_t,
+    gemv_q8_0_gate_sink: hip.hipFunction_t,
     gemv_q5_0: hip.hipFunction_t,
     gemv_q4_k: hip.hipFunction_t,
+    gemv_q4_k_qkvr: hip.hipFunction_t,
+    gemv_q4_k_q8_1_sudot4: hip.hipFunction_t,
+    gemv_q4_k_qkvr_q8_1: hip.hipFunction_t,
     gemv_q6_k: hip.hipFunction_t,
     gemv_iq4_nl: hip.hipFunction_t,
     moe_gemv_iq3_s: hip.hipFunction_t,
@@ -81,14 +85,18 @@ pub const Kernels = struct {
     moe_gemv_q5_0_batch: hip.hipFunction_t,
     moe_gemv_iq4_nl_batch: hip.hipFunction_t,
     gemm_m4_q4_k: hip.hipFunction_t,
+    gemm_m4_q4_k_qkvr: hip.hipFunction_t,
     gemm_m4_q6_k: hip.hipFunction_t,
     gemm_m4_q8_0: hip.hipFunction_t,
+    gemm_m4_q8_0_gate_sink: hip.hipFunction_t,
     moe_grouped_m4_iq3_s: hip.hipFunction_t,
     moe_grouped_m4_iq3_xxs: hip.hipFunction_t,
     moe_grouped_m4_q5_0: hip.hipFunction_t,
     moe_grouped_m4_iq4_nl: hip.hipFunction_t,
     rmsnorm_f32: hip.hipFunction_t,
+    rmsnorm_q8_1_f32: hip.hipFunction_t,
     rmsnorm3_f32: hip.hipFunction_t,
+    rmsnorm3_q8_1_f32: hip.hipFunction_t,
     rmsnorm3_m4_f32: hip.hipFunction_t,
     clip_l2_f32: hip.hipFunction_t,
     mix_attn_f32: hip.hipFunction_t,
@@ -96,6 +104,7 @@ pub const Kernels = struct {
     shortconv_decode_f32: hip.hipFunction_t,
     shortconv_kv_decode_f32: hip.hipFunction_t,
     moe_router_topk_f32: hip.hipFunction_t,
+    moe_router_fused32_f32: hip.hipFunction_t,
     qkv_r_post_f32: hip.hipFunction_t,
     qkv_r_post_m4_f32: hip.hipFunction_t,
     situ_mul_f32: hip.hipFunction_t,
@@ -111,8 +120,11 @@ pub const Kernels = struct {
     logit_softcap_f32: hip.hipFunction_t,
     kv_store_f16: hip.hipFunction_t,
     attn_rel_decode_f32: hip.hipFunction_t,
+    attn_rel_split_f32: hip.hipFunction_t,
     kv_store_q4_0: hip.hipFunction_t,
     attn_rel_decode_q4_0: hip.hipFunction_t,
+    attn_rel_split_q4_0: hip.hipFunction_t,
+    attn_rel_combine_f32: hip.hipFunction_t,
     argmax_f32: hip.hipFunction_t,
     embed_lookup_q4_k: hip.hipFunction_t,
     compute_tau_f32: hip.hipFunction_t,
@@ -126,8 +138,12 @@ pub const Kernels = struct {
             .hmod = hmod,
             .gemv_f32 = try getF(rt, hmod, "gemv_f32"),
             .gemv_q8_0 = try getF(rt, hmod, "gemv_q8_0"),
+            .gemv_q8_0_gate_sink = try getF(rt, hmod, "gemv_q8_0_gate_sink"),
             .gemv_q5_0 = try getF(rt, hmod, "gemv_q5_0"),
             .gemv_q4_k = try getF(rt, hmod, "gemv_q4_k"),
+            .gemv_q4_k_qkvr = try getF(rt, hmod, "gemv_q4_k_qkvr"),
+            .gemv_q4_k_q8_1_sudot4 = try getF(rt, hmod, "gemv_q4_k_q8_1_sudot4"),
+            .gemv_q4_k_qkvr_q8_1 = try getF(rt, hmod, "gemv_q4_k_qkvr_q8_1"),
             .gemv_q6_k = try getF(rt, hmod, "gemv_q6_k"),
             .gemv_iq4_nl = try getF(rt, hmod, "gemv_iq4_nl"),
             .moe_gemv_iq3_s = try getF(rt, hmod, "moe_gemv_iq3_s"),
@@ -139,7 +155,9 @@ pub const Kernels = struct {
             .moe_gemv_q5_0_batch = try getF(rt, hmod, "moe_gemv_q5_0_batch"),
             .moe_gemv_iq4_nl_batch = try getF(rt, hmod, "moe_gemv_iq4_nl_batch"),
             .rmsnorm_f32 = try getF(rt, hmod, "rmsnorm_f32"),
+            .rmsnorm_q8_1_f32 = try getF(rt, hmod, "rmsnorm_q8_1_f32"),
             .rmsnorm3_f32 = try getF(rt, hmod, "rmsnorm3_f32"),
+            .rmsnorm3_q8_1_f32 = try getF(rt, hmod, "rmsnorm3_q8_1_f32"),
             .rmsnorm3_m4_f32 = try getF(rt, hmod, "rmsnorm3_m4_f32"),
             .clip_l2_f32 = try getF(rt, hmod, "clip_l2_f32"),
             .mix_attn_f32 = try getF(rt, hmod, "mix_attn_f32"),
@@ -147,6 +165,7 @@ pub const Kernels = struct {
             .shortconv_decode_f32 = try getF(rt, hmod, "shortconv_decode_f32"),
             .shortconv_kv_decode_f32 = try getF(rt, hmod, "shortconv_kv_decode_f32"),
             .moe_router_topk_f32 = try getF(rt, hmod, "moe_router_topk_f32"),
+            .moe_router_fused32_f32 = try getF(rt, hmod, "moe_router_fused32_f32"),
             .qkv_r_post_f32 = try getF(rt, hmod, "qkv_r_post_f32"),
             .qkv_r_post_m4_f32 = try getF(rt, hmod, "qkv_r_post_m4_f32"),
             .situ_mul_f32 = try getF(rt, hmod, "situ_mul_f32"),
@@ -162,16 +181,21 @@ pub const Kernels = struct {
             .logit_softcap_f32 = try getF(rt, hmod, "logit_softcap_f32"),
             .kv_store_f16 = try getF(rt, hmod, "kv_store_f16"),
             .attn_rel_decode_f32 = try getF(rt, hmod, "attn_rel_decode_f32"),
+            .attn_rel_split_f32 = try getF(rt, hmod, "attn_rel_split_f32"),
             .kv_store_q4_0 = try getF(rt, hmod, "kv_store_q4_0"),
             .attn_rel_decode_q4_0 = try getF(rt, hmod, "attn_rel_decode_q4_0"),
+            .attn_rel_split_q4_0 = try getF(rt, hmod, "attn_rel_split_q4_0"),
+            .attn_rel_combine_f32 = try getF(rt, hmod, "attn_rel_combine_f32"),
             .argmax_f32 = try getF(rt, hmod, "argmax_f32"),
             .embed_lookup_q4_k = try getF(rt, hmod, "embed_lookup_q4_k"),
             .compute_tau_f32 = try getF(rt, hmod, "compute_tau_f32"),
             .inc_pos_u32 = try getF(rt, hmod, "inc_pos_u32"),
             .vec_scale_dev_f32 = try getF(rt, hmod, "vec_scale_dev_f32"),
             .gemm_m4_q4_k = try getF(rt, hmod, "gemm_m4_q4_k"),
+            .gemm_m4_q4_k_qkvr = try getF(rt, hmod, "gemm_m4_q4_k_qkvr"),
             .gemm_m4_q6_k = try getF(rt, hmod, "gemm_m4_q6_k"),
             .gemm_m4_q8_0 = try getF(rt, hmod, "gemm_m4_q8_0"),
+            .gemm_m4_q8_0_gate_sink = try getF(rt, hmod, "gemm_m4_q8_0_gate_sink"),
             .moe_grouped_m4_iq3_s = try getF(rt, hmod, "moe_grouped_m4_iq3_s"),
             .moe_grouped_m4_iq3_xxs = try getF(rt, hmod, "moe_grouped_m4_iq3_xxs"),
             .moe_grouped_m4_q5_0 = try getF(rt, hmod, "moe_grouped_m4_q5_0"),
@@ -337,12 +361,18 @@ pub const Engine = struct {
     d_v_dyn: ?*anyopaque = null, // 32
     d_r: ?*anyopaque = null, // 384
     d_sinks: ?*anyopaque = null, // 24
-    d_attn_out: ?*anyopaque = null, // 3072
+    d_attn_out: ?*anyopaque = null,
+    d_attn_split: ?*anyopaque = null, // 32 * n_head * (head_dim + 2)
+    d_q8_q: ?*anyopaque = null,
+    d_q8_k: ?*anyopaque = null,
+    d_q8_v: ?*anyopaque = null,
+    d_q8_attn_out: ?*anyopaque = null, // 3072
     d_attn_gate: ?*anyopaque = null, // 3072
     d_attn_proj: ?*anyopaque = null, // 2304
     d_attn_post: ?*anyopaque = null, // 2304
     d_ffn_inp: ?*anyopaque = null, // 2304
     d_router_logits: ?*anyopaque = null, // 128
+    d_router_done_cnt: ?*anyopaque = null, // 1 u32 atomic counter
     d_exp_ids: ?*anyopaque = null, // 8 * i32
     d_exp_weights: ?*anyopaque = null, // 8 * f32
     d_exp_gate_up: ?*anyopaque = null, // 8 * 2304
@@ -487,11 +517,18 @@ pub const Engine = struct {
         eng.d_r = try eng.rt.alloc(eng.n_head * eng.n_rel * 4);
         eng.d_sinks = try eng.rt.alloc(eng.n_head * 4);
         eng.d_attn_out = try eng.rt.alloc(eng.n_head * eng.head_dim * 4);
+        eng.d_attn_split = try eng.rt.alloc(32 * eng.n_head * (eng.head_dim + 2) * 4);
+        eng.d_q8_q = try eng.rt.alloc((eng.n_embd / 32) * 40);
+        eng.d_q8_k = try eng.rt.alloc((eng.n_embd / 32) * 40);
+        eng.d_q8_v = try eng.rt.alloc((eng.n_embd / 32) * 40);
+        eng.d_q8_attn_out = try eng.rt.alloc(((eng.n_head * eng.head_dim) / 32) * 40);
         eng.d_attn_gate = try eng.rt.alloc(eng.n_head * eng.head_dim * 4);
         eng.d_attn_proj = try eng.rt.alloc(eng.n_embd * 4);
         eng.d_attn_post = try eng.rt.alloc(eng.n_embd * 4);
         eng.d_ffn_inp = try eng.rt.alloc(eng.n_embd * 4);
         eng.d_router_logits = try eng.rt.alloc(N_EXPERT * 4);
+        eng.d_router_done_cnt = try eng.rt.alloc(4);
+        try hip.check(eng.rt.hipMemset(eng.d_router_done_cnt, 0, 4));
         eng.d_exp_ids = try eng.rt.alloc(TOP_K * 4);
         eng.d_exp_weights = try eng.rt.alloc(TOP_K * 4);
         eng.d_exp_gate_up = try eng.rt.alloc(TOP_K * 2 * eng.n_ff_exp * 4);
@@ -580,9 +617,10 @@ pub const Engine = struct {
         var o_arg = out_dim;
         var i_arg = in_dim;
         var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-        const rows_per_wg: u32 = if (wtype == .Q4_K or wtype == .Q6_K) 32 else 4;
+        const rows_per_wg: u32 = if (wtype == .Q4_K or wtype == .Q6_K or wtype == .Q8_0) 32 else 4;
+        const block_x: u32 = if (wtype == .F32) 64 else 256;
         const gx = (out_dim + rows_per_wg - 1) / rows_per_wg;
-        try self.rt.launch(func, gx, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        try self.rt.launch(func, gx, 1, 1, block_x, 1, 1, 0, self.stream, &args);
     }
 
     pub fn launchRmsNorm(self: *Engine, x: ?*anyopaque, w: ?*anyopaque, y: ?*anyopaque, n_rows: u32, dim: u32) !void {
@@ -660,6 +698,8 @@ pub const Engine = struct {
         blocks: *std.ArrayList(?*anyopaque),
         d_msg: ?*anyopaque,
         lp: ?*const LoopWeights,
+        in_cur: ?*anyopaque,
+        out_cur: ?*anyopaque,
     ) !void {
         const lw = &self.layers[ip];
         const swa = self.is_swa[ip];
@@ -667,16 +707,13 @@ pub const Engine = struct {
         const kv_dim = self.n_head_kv * self.head_dim; // 1024
         const q_dim = self.n_head * self.head_dim; // 3072
 
-        // Save inpSA into d_ffn_inp
-        try hip.check(self.rt.hipMemcpyAsync(self.d_ffn_inp, self.d_cur, dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
-
-        var inp_q: ?*anyopaque = self.d_cur;
-        var inp_k: ?*anyopaque = self.d_cur;
-        var inp_v: ?*anyopaque = self.d_cur;
+        var inp_q: ?*anyopaque = in_cur;
+        var inp_k: ?*anyopaque = in_cur;
+        var inp_v: ?*anyopaque = in_cur;
 
         if (lw.attn_res_query) |arq| {
             const nq: u32 = if (swa) 1 else 3;
-            try self.launchMix(blocks.items, self.d_cur, arq, self.d_mixed, nq);
+            try self.launchMix(blocks.items, in_cur, arq, self.d_mixed, nq);
             inp_q = self.d_mixed;
             if (swa) {
                 inp_k = self.d_mixed;
@@ -699,39 +736,64 @@ pub const Engine = struct {
             inp_v = self.d_inp_v;
         }
 
+        const r_dim = self.n_head * self.n_rel;
+        const did_qkvr = (lw.wq_type == .Q4_K and lw.wk_type == .Q4_K and lw.wv_type == .Q4_K and lw.attn_rel_type == .Q4_K);
+        const q8_q: ?*anyopaque = self.d_q8_q;
+        var q8_k: ?*anyopaque = self.d_q8_k;
+        var q8_v: ?*anyopaque = self.d_q8_v;
         if (swa) {
             if (lp != null) {
-                var x0 = inp_q; var w0 = lw.attn_norm; var y0 = self.d_inp_q;
-                var x1 = inp_k; var w1 = lw.attn_norm; var y1 = self.d_inp_k;
-                var x2 = inp_v; var w2 = lw.attn_norm; var y2 = self.d_inp_v;
+                var x0 = inp_q; var w0 = lw.attn_norm; var y0 = self.d_inp_q; var yq0 = self.d_q8_q;
+                var x1 = inp_k; var w1 = lw.attn_norm; var y1 = self.d_inp_k; var yq1 = self.d_q8_k;
+                var x2 = inp_v; var w2 = lw.attn_norm; var y2 = self.d_inp_v; var yq2 = self.d_q8_v;
                 var d_arg = dim; var eps_arg = self.rms_eps;
-                var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
-                try self.rt.launch(self.k.rmsnorm3_f32, 3, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&yq0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&yq1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&yq2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+                try self.rt.launch(self.k.rmsnorm3_q8_1_f32, 3, 1, 1, 256, 1, 1, 0, self.stream, &args);
                 inp_q = self.d_inp_q;
                 inp_k = self.d_inp_k;
                 inp_v = self.d_inp_v;
             } else {
-                try self.launchRmsNorm(inp_q, lw.attn_norm, self.d_inp_q, 1, dim);
+                var x_arg = inp_q; var w_arg = lw.attn_norm; var y_arg = self.d_inp_q; var yq_arg = self.d_q8_q;
+                var d_arg = dim; var eps_arg = self.rms_eps;
+                var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&w_arg), @ptrCast(&y_arg), @ptrCast(&yq_arg), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+                try self.rt.launch(self.k.rmsnorm_q8_1_f32, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
                 inp_q = self.d_inp_q;
                 inp_k = self.d_inp_q;
                 inp_v = self.d_inp_q;
+                q8_k = self.d_q8_q;
+                q8_v = self.d_q8_q;
             }
         } else {
-            var x0 = inp_q; var w0 = lw.attn_q_inp_norm; var y0 = self.d_inp_q;
-            var x1 = inp_k; var w1 = lw.attn_k_inp_norm; var y1 = self.d_inp_k;
-            var x2 = inp_v; var w2 = lw.attn_v_inp_norm; var y2 = self.d_inp_v;
+            var x0 = inp_q; var w0 = lw.attn_q_inp_norm; var y0 = self.d_inp_q; var yq0 = self.d_q8_q;
+            var x1 = inp_k; var w1 = lw.attn_k_inp_norm; var y1 = self.d_inp_k; var yq1 = self.d_q8_k;
+            var x2 = inp_v; var w2 = lw.attn_v_inp_norm; var y2 = self.d_inp_v; var yq2 = self.d_q8_v;
             var d_arg = dim; var eps_arg = self.rms_eps;
-            var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
-            try self.rt.launch(self.k.rmsnorm3_f32, 3, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&yq0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&yq1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&yq2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+            try self.rt.launch(self.k.rmsnorm3_q8_1_f32, 3, 1, 1, 256, 1, 1, 0, self.stream, &args);
             inp_q = self.d_inp_q;
             inp_k = self.d_inp_k;
             inp_v = self.d_inp_v;
         }
 
-        // Q, K, V, R, sinks, gate projections
-        try self.launchGemv(lw.wq, lw.wq_type, inp_q, self.d_q, q_dim, dim);
-        try self.launchGemv(lw.wk, lw.wk_type, inp_k, self.d_k, kv_dim, dim);
-        try self.launchGemv(lw.wv, lw.wv_type, inp_v, self.d_v, kv_dim, dim);
+        // Q, K, V, R projections (horizontal Q4_K + Q8_1 sudot4 fusion when all 4 are Q4_K)
+        if (did_qkvr) {
+            var wq_a = lw.wq; var wk_a = lw.wk; var wv_a = lw.wv; var wr_a = lw.attn_rel;
+            var xq_a = q8_q; var xk_a = q8_k; var xv_a = q8_v;
+            var yq_a = self.d_q; var yk_a = self.d_k; var yv_a = self.d_v; var yr_a = self.d_r;
+            var qd_a = q_dim; var kvd_a = kv_dim; var rd_a = r_dim; var id_a = dim;
+            var args = [_]?*anyopaque{
+                @ptrCast(&wq_a), @ptrCast(&wk_a), @ptrCast(&wv_a), @ptrCast(&wr_a),
+                @ptrCast(&xq_a), @ptrCast(&xk_a), @ptrCast(&xv_a),
+                @ptrCast(&yq_a), @ptrCast(&yk_a), @ptrCast(&yv_a), @ptrCast(&yr_a),
+                @ptrCast(&qd_a), @ptrCast(&kvd_a), @ptrCast(&rd_a), @ptrCast(&id_a),
+            };
+            const tot_rows = q_dim + 2 * kv_dim + r_dim;
+            try self.rt.launch(self.k.gemv_q4_k_qkvr_q8_1, (tot_rows + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        } else {
+            try self.launchGemv(lw.wq, lw.wq_type, inp_q, self.d_q, q_dim, dim);
+            try self.launchGemv(lw.wk, lw.wk_type, inp_k, self.d_k, kv_dim, dim);
+            try self.launchGemv(lw.wv, lw.wv_type, inp_v, self.d_v, kv_dim, dim);
+        }
         if (!swa) {
             try self.launchGemv(lw.attn_k_conv_proj, lw.attn_k_conv_proj_type, inp_k, self.d_k_dyn, 4 * self.n_head_kv, dim);
             try self.launchGemv(lw.attn_v_conv_proj, lw.attn_v_conv_proj_type, inp_v, self.d_v_dyn, 4 * self.n_head_kv, dim);
@@ -750,8 +812,19 @@ pub const Engine = struct {
             try self.rt.launch(self.k.shortconv_kv_decode_f32, 2 * ((kv_dim + 255) / 256), 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
 
-        try self.launchGemv(lw.attn_rel, lw.attn_rel_type, inp_q, self.d_r, self.n_head * self.n_rel, dim);
-        try self.launchGemv(lw.attn_sink_proj, lw.attn_sink_proj_type, inp_q, self.d_sinks, self.n_head, dim);
+        if (!did_qkvr) {
+            try self.launchGemv(lw.attn_rel, lw.attn_rel_type, inp_q, self.d_r, r_dim, dim);
+        }
+        const did_gate_sink = (lw.wqkv_gate_type == .Q8_0 and lw.attn_sink_proj_type == .Q8_0);
+        if (did_gate_sink) {
+            var wg_a = lw.wqkv_gate; var ws_a = lw.attn_sink_proj;
+            var x_a = self.d_inp_q; var yg_a = self.d_attn_gate; var ys_a = self.d_sinks;
+            var gd_a = q_dim; var sd_a = self.n_head; var id_a = dim;
+            var args = [_]?*anyopaque{ @ptrCast(&wg_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&yg_a), @ptrCast(&ys_a), @ptrCast(&gd_a), @ptrCast(&sd_a), @ptrCast(&id_a) };
+            try self.rt.launch(self.k.gemv_q8_0_gate_sink, (q_dim + self.n_head + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        } else {
+            try self.launchGemv(lw.attn_sink_proj, lw.attn_sink_proj_type, inp_q, self.d_sinks, self.n_head, dim);
+        }
 
         // Fused Clip Q, K, R (with tau_ptr for full-attn) and RMSNorm V
         const tau_ptr: ?*anyopaque = if (swa) null else self.d_tau;
@@ -797,15 +870,15 @@ pub const Engine = struct {
             }
         }
 
-        // Attention
+        // GQA-Grouped Split-KV FlashDecoding + Fused Combine (with sigmoid gate when did_gate_sink)
         {
+            const n_splits: u32 = if (swa) 4 else 16;
             var q_arg = self.d_q;
             var kc_arg = self.k_caches[slot];
             var vc_arg = self.v_caches[slot];
             var r_arg = self.d_r;
             var rb_arg = lw.attn_rel_bias;
-            var s_arg = self.d_sinks;
-            var o_arg = self.d_attn_out;
+            var sp_arg = self.d_attn_split;
             var p_arg = self.d_pos;
             var nh_arg = self.n_head;
             var nhkv_arg = self.n_head_kv;
@@ -815,58 +888,90 @@ pub const Engine = struct {
             var nr_arg = self.n_rel;
             var ne_arg: u32 = if (swa) self.n_swa else self.n_rel_extent;
             var sc_arg: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
+            var ns_arg = n_splits;
             var args = [_]?*anyopaque{
                 @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
-                @ptrCast(&rb_arg),  @ptrCast(&s_arg),  @ptrCast(&o_arg),  @ptrCast(&p_arg),
+                @ptrCast(&rb_arg),  @ptrCast(&sp_arg), @ptrCast(&p_arg),
                 @ptrCast(&nh_arg),  @ptrCast(&nhkv_arg), @ptrCast(&hd_arg), @ptrCast(&c_arg),
-                @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg),
+                @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg), @ptrCast(&ns_arg),
             };
-            const attn_func = if (swa) self.k.attn_rel_decode_f32 else self.k.attn_rel_decode_q4_0;
-            try self.rt.launch(attn_func, self.n_head, 1, 1, 64, 1, 1, 0, self.stream, &args);
+            const split_func = if (swa) self.k.attn_rel_split_f32 else self.k.attn_rel_split_q4_0;
+            try self.rt.launch(split_func, self.n_head_kv, n_splits, 1, 64, 1, 1, 0, self.stream, &args);
+
+            const use_q8_wo = (did_gate_sink and lw.wo_type == .Q4_K);
+            var c_sp = self.d_attn_split;
+            var c_sk = self.d_sinks;
+            var c_gt: ?*anyopaque = if (did_gate_sink) self.d_attn_gate else null;
+            var c_out = self.d_attn_out;
+            var c_oq8: ?*anyopaque = if (use_q8_wo) self.d_q8_attn_out else null;
+            var c_nh = self.n_head;
+            var c_hd = self.head_dim;
+            var c_ns = n_splits;
+            var c_args = [_]?*anyopaque{
+                @ptrCast(&c_sp), @ptrCast(&c_sk), @ptrCast(&c_gt), @ptrCast(&c_out), @ptrCast(&c_oq8),
+                @ptrCast(&c_nh), @ptrCast(&c_hd), @ptrCast(&c_ns),
+            };
+            try self.rt.launch(self.k.attn_rel_combine_f32, self.n_head, 1, 1, 64, 1, 1, 0, self.stream, &c_args);
         }
 
-        // Gate + WO + Post-Conv
-        try self.launchGemv(lw.wqkv_gate, lw.wqkv_gate_type, self.d_inp_q, self.d_attn_gate, q_dim, dim);
-        {
+        // Gate (if not already fused) + WO + Post-Conv
+        if (!did_gate_sink) {
+            try self.launchGemv(lw.wqkv_gate, lw.wqkv_gate_type, self.d_inp_q, self.d_attn_gate, q_dim, dim);
             var a_arg = self.d_attn_out;
             var g_arg = self.d_attn_gate;
             var n_arg = q_dim;
             var args = [_]?*anyopaque{ @ptrCast(&a_arg), @ptrCast(&g_arg), @ptrCast(&n_arg) };
             try self.rt.launch(self.k.vec_mul_sigmoid_f32, (q_dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
-        try self.launchGemv(lw.wo, lw.wo_type, self.d_attn_out, self.d_attn_proj, dim, q_dim);
-
-        // Residual stream or push block (fuse residual add into shortconv_decode_f32!)
-        if (ip % self.attn_res_block_size == 0) {
-            const b_slot = blocks.items.len;
-            try self.launchRmsNorm(self.d_ffn_inp, null, self.d_normed_blocks[b_slot], 1, dim);
-            try blocks.append(self.alloc, self.d_normed_blocks[b_slot]);
-            try self.launchShortConv(self.d_attn_proj, lw.attn_post_conv, null, hist_ao, null, self.d_cur, dim, 1);
+        if (did_gate_sink and lw.wo_type == .Q4_K) {
+            var w_arg = lw.wo;
+            var x_arg = self.d_q8_attn_out;
+            var y_arg = self.d_attn_proj;
+            var o_arg = dim;
+            var i_arg = q_dim;
+            var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
+            try self.rt.launch(self.k.gemv_q4_k_q8_1_sudot4, (dim + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
         } else {
-            try self.launchShortConv(self.d_attn_proj, lw.attn_post_conv, null, hist_ao, self.d_ffn_inp, self.d_cur, dim, 1);
+            try self.launchGemv(lw.wo, lw.wo_type, self.d_attn_out, self.d_attn_proj, dim, q_dim);
         }
 
-        // Save ffn_inp = d_cur
-        try hip.check(self.rt.hipMemcpyAsync(self.d_ffn_inp, self.d_cur, dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+        // Residual stream or push block (fuse residual add into shortconv_decode_f32!)
+        // Write directly into d_ffn_inp so in_cur is preserved as residual and no D2D copy is needed.
+        if (ip % self.attn_res_block_size == 0) {
+            const b_slot = blocks.items.len;
+            try self.launchRmsNorm(in_cur, null, self.d_normed_blocks[b_slot], 1, dim);
+            try blocks.append(self.alloc, self.d_normed_blocks[b_slot]);
+            try self.launchShortConv(self.d_attn_proj, lw.attn_post_conv, null, hist_ao, null, self.d_ffn_inp, dim, 1);
+        } else {
+            try self.launchShortConv(self.d_attn_proj, lw.attn_post_conv, null, hist_ao, in_cur, self.d_ffn_inp, dim, 1);
+        }
 
-        // MoE mix + control + norm
-        try self.launchMix(blocks.items, self.d_cur, lw.ffn_res_query, self.d_cur, 1);
+        // MoE mix + control + norm (read d_ffn_inp, write scratch to d_cur; d_ffn_inp stays intact for residual)
+        try self.launchMix(blocks.items, self.d_ffn_inp, lw.ffn_res_query, self.d_cur, 1);
         if (lp) |loop_w| {
             const m3: ?*anyopaque = @ptrFromInt(@intFromPtr(d_msg.?) + 3 * dim * 4);
             try self.launchControl(self.d_cur, m3, loop_w, 3, self.d_cur);
         }
         try self.launchRmsNorm(self.d_cur, lw.ffn_norm, self.d_cur, 1, dim);
 
-        // MoE Router + Top-8
-        try self.launchGemv(lw.ffn_gate_inp, .F32, self.d_cur, self.d_router_logits, N_EXPERT, dim);
+        // MoE Router + Top-8 (32-WG float4 + atomic-counter last-WG top-8)
         {
-            var l_arg = self.d_router_logits;
+            var w_arg = lw.ffn_gate_inp;
+            var x_arg = self.d_cur;
             var b_arg = lw.ffn_exp_probs_b;
+            var l_arg = self.d_router_logits;
             var id_arg = self.d_exp_ids;
-            var w_arg = self.d_exp_weights;
+            var ew_arg = self.d_exp_weights;
+            var dc_arg = self.d_router_done_cnt;
+            var o_arg: u32 = N_EXPERT;
+            var i_arg = dim;
             var sc_arg = self.expert_weights_scale;
-            var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&b_arg), @ptrCast(&id_arg), @ptrCast(&w_arg), @ptrCast(&sc_arg) };
-            try self.rt.launch(self.k.moe_router_topk_f32, 1, 1, 1, 64, 1, 1, 0, self.stream, &args);
+            var args = [_]?*anyopaque{
+                @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&b_arg), @ptrCast(&l_arg),
+                @ptrCast(&id_arg), @ptrCast(&ew_arg), @ptrCast(&dc_arg),
+                @ptrCast(&o_arg), @ptrCast(&i_arg), @ptrCast(&sc_arg),
+            };
+            try self.rt.launch(self.k.moe_router_fused32_f32, 32, 1, 1, 64, 1, 1, 0, self.stream, &args);
         }
 
         // MoE Gate+Up (2*1152 = 2304) -> 32 rows per block (8 lanes/row)
@@ -903,7 +1008,7 @@ pub const Engine = struct {
             var o_arg = dim;
             var i_arg = self.n_ff_exp;
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&id_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-            try self.rt.launch(ffn_dn_func, (dim + 3) / 4, TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
+            try self.rt.launch(ffn_dn_func, (dim + 63) / 64, TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
         }
 
         // Fused MoE Reduce + Post-Conv + Residual
@@ -913,7 +1018,7 @@ pub const Engine = struct {
             var w_arg = lw.ffn_post_conv;
             var h_arg = hist_fo;
             var r_arg = self.d_ffn_inp;
-            var o_arg = self.d_cur;
+            var o_arg = out_cur;
             var d_arg = dim;
             var args = [_]?*anyopaque{ @ptrCast(&eo_arg), @ptrCast(&ew_arg), @ptrCast(&w_arg), @ptrCast(&h_arg), @ptrCast(&r_arg), @ptrCast(&o_arg), @ptrCast(&d_arg) };
             try self.rt.launch(self.k.moe_reduce_shortconv_f32, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
@@ -946,13 +1051,12 @@ pub const Engine = struct {
         var blocks: std.ArrayList(?*anyopaque) = .empty;
         defer blocks.deinit(self.alloc);
 
-        // Prelude (0..5)
+        // Prelude (0..5) -> last prelude layer writes directly to d_prelude
         for (0..self.core_start) |il| {
-            try self.buildLayer(il, il, &blocks, null, null);
+            const out_ptr = if (il + 1 == self.core_start) self.d_prelude else self.d_cur;
+            try self.buildLayer(il, il, &blocks, null, null, self.d_cur, out_ptr);
         }
 
-        // Save prelude output & block count
-        try hip.check(self.rt.hipMemcpyAsync(self.d_prelude, self.d_cur, dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
         const prelude_blocks_len = blocks.items.len;
 
         // Loop passes 0..2 on layers 6..17
@@ -963,42 +1067,32 @@ pub const Engine = struct {
                 for (prelude_blocks_len + 1..blocks.items.len) |bi| {
                     try bank.append(self.alloc, blocks.items[bi]);
                 }
-                // bank_out = d_cur; restore d_cur = d_prelude, blocks = prelude_blocks
-                // Save bank_out into d_attn_post temporarily? No, launchMix reads bank_out before overwriting d_cur!
-                // Wait: launchMix needs bank_out to stay valid while d_cur is restored per-layer?
-                // Actually, in pass > 0, bank_out is fixed for the entire pass! Let's save bank_out in d_normed_blocks[7]!
-                try hip.check(self.rt.hipMemcpyAsync(self.d_normed_blocks[7], self.d_cur, dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
-                try hip.check(self.rt.hipMemcpyAsync(self.d_cur, self.d_prelude, dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
                 blocks.shrinkRetainingCapacity(prelude_blocks_len);
             }
             for (self.core_start..self.core_end) |ip| {
                 const slot = if (pass == 0) ip else self.n_phys + (pass - 1) * (self.core_end - self.core_start) + (ip - self.core_start);
+                const in_ptr = if (ip == self.core_start) self.d_prelude else self.d_cur;
+                const out_ptr = if (pass + 1 < self.n_passes and ip + 1 == self.core_end) self.d_normed_blocks[7] else self.d_cur;
                 if (pass == 0) {
-                    try self.buildLayer(slot, ip, &blocks, null, null);
+                    try self.buildLayer(slot, ip, &blocks, null, null, in_ptr, out_ptr);
                 } else {
                     const lp = &self.loop_layers[ip - self.core_start];
                     try self.launchMix(bank.items, self.d_normed_blocks[7], lp.msg_query, self.d_msg, 4);
-                    try self.buildLayer(slot, ip, &blocks, self.d_msg, lp);
+                    try self.buildLayer(slot, ip, &blocks, self.d_msg, lp, in_ptr, out_ptr);
                 }
             }
         }
 
         // Epilogue (18..23)
         for (self.core_end..self.n_phys) |il| {
-            try self.buildLayer(il, il, &blocks, null, null);
+            try self.buildLayer(il, il, &blocks, null, null, self.d_cur, self.d_cur);
         }
 
         // Output
         try self.launchMix(blocks.items, self.d_cur, self.output_res_query, self.d_cur, 1);
         try self.launchRmsNorm(self.d_cur, self.output_norm, self.d_cur, 1, dim);
         try self.launchGemv(self.output, self.output_type, self.d_cur, self.d_logits, self.n_vocab_unpadded, dim);
-        {
-            var l_arg = self.d_logits;
-            var n_arg = self.n_vocab_unpadded;
-            var cap = self.final_logit_softcap;
-            var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&n_arg), @ptrCast(&cap) };
-            try self.rt.launch(self.k.logit_softcap_f32, (self.n_vocab_unpadded + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
-        }
+        // Greedy decode: monotonic cap * tanh(x / cap) preserves argmax identically.
         {
             var l_arg = self.d_logits;
             var o_arg = self.d_out_id;
@@ -1261,6 +1355,21 @@ pub const Engine = struct {
         d_msg: ?*anyopaque,
         lp: ?*const LoopWeights,
     ) !void {
+        try self.buildLayerPrefillIO(slot, ip, M, pos_start, blocks, d_msg, lp, self.d_p_cur, self.d_p_cur);
+    }
+
+    pub fn buildLayerPrefillIO(
+        self: *Engine,
+        slot: usize,
+        ip: usize,
+        M: u32,
+        pos_start: u32,
+        blocks: *std.ArrayList(?*anyopaque),
+        d_msg: ?*anyopaque,
+        lp: ?*const LoopWeights,
+        in_cur: ?*anyopaque,
+        out_cur: ?*anyopaque,
+    ) !void {
         _ = pos_start;
         const pk = &self.pk.?;
         const lw = &self.layers[ip];
@@ -1269,15 +1378,13 @@ pub const Engine = struct {
         const kv_dim = self.n_head_kv * self.head_dim;
         const q_dim = self.n_head * self.head_dim;
 
-        try hip.check(self.rt.hipMemcpyAsync(self.d_p_ffn_inp, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
-
-        var inp_q: ?*anyopaque = self.d_p_cur;
-        var inp_k: ?*anyopaque = self.d_p_cur;
-        var inp_v: ?*anyopaque = self.d_p_cur;
+        var inp_q: ?*anyopaque = in_cur;
+        var inp_k: ?*anyopaque = in_cur;
+        var inp_v: ?*anyopaque = in_cur;
 
         if (lw.attn_res_query) |arq| {
             const nq: u32 = if (swa) 1 else 3;
-            try self.launchMixPrefill(blocks.items, self.d_p_cur, arq, self.d_p_mixed, M, nq);
+            try self.launchMixPrefill(blocks.items, in_cur, arq, self.d_p_mixed, M, nq);
             // d_p_mixed layout is [M, nq, dim]; for nq == 1 it is contiguous [M, dim]!
             if (swa) {
                 inp_q = self.d_p_mixed;
@@ -1338,10 +1445,27 @@ pub const Engine = struct {
             inp_v = self.d_p_inp_v;
         }
 
-        // Wave32 WMMA GEMMs for Q, K, V, R, sinks, gate
-        try self.launchGemmPrefill(lw.wq, lw.wq_type, inp_q, self.d_p_q, M, q_dim, dim);
-        try self.launchGemmPrefill(lw.wk, lw.wk_type, inp_k, self.d_p_k, M, kv_dim, dim);
-        try self.launchGemmPrefill(lw.wv, lw.wv_type, inp_v, self.d_p_v, M, kv_dim, dim);
+        // Wave32 WMMA GEMMs (or horizontal M<=4 GEMVs) for Q, K, V, R, sinks, gate
+        const r_dim = self.n_head * self.n_rel;
+        const did_qkvr = (M <= 4 and lw.wq_type == .Q4_K and lw.wk_type == .Q4_K and lw.wv_type == .Q4_K and lw.attn_rel_type == .Q4_K);
+        if (did_qkvr) {
+            var wq_a = lw.wq; var wk_a = lw.wk; var wv_a = lw.wv; var wr_a = lw.attn_rel;
+            var xq_a = inp_q; var xk_a = inp_k; var xv_a = inp_v;
+            var yq_a = self.d_p_q; var yk_a = self.d_p_k; var yv_a = self.d_p_v; var yr_a = self.d_p_r;
+            var m_a = M; var qd_a = q_dim; var kvd_a = kv_dim; var rd_a = r_dim; var id_a = dim;
+            var args = [_]?*anyopaque{
+                @ptrCast(&wq_a), @ptrCast(&wk_a), @ptrCast(&wv_a), @ptrCast(&wr_a),
+                @ptrCast(&xq_a), @ptrCast(&xk_a), @ptrCast(&xv_a),
+                @ptrCast(&yq_a), @ptrCast(&yk_a), @ptrCast(&yv_a), @ptrCast(&yr_a),
+                @ptrCast(&m_a), @ptrCast(&qd_a), @ptrCast(&kvd_a), @ptrCast(&rd_a), @ptrCast(&id_a),
+            };
+            const tot_rows = q_dim + 2 * kv_dim + r_dim;
+            try self.rt.launch(self.k.gemm_m4_q4_k_qkvr, (tot_rows + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        } else {
+            try self.launchGemmPrefill(lw.wq, lw.wq_type, inp_q, self.d_p_q, M, q_dim, dim);
+            try self.launchGemmPrefill(lw.wk, lw.wk_type, inp_k, self.d_p_k, M, kv_dim, dim);
+            try self.launchGemmPrefill(lw.wv, lw.wv_type, inp_v, self.d_p_v, M, kv_dim, dim);
+        }
         if (!swa) {
             try self.launchGemmPrefill(lw.attn_k_conv_proj, lw.attn_k_conv_proj_type, inp_k, self.d_p_k_dyn, M, 4 * self.n_head_kv, dim);
             try self.launchGemmPrefill(lw.attn_v_conv_proj, lw.attn_v_conv_proj_type, inp_v, self.d_p_v_dyn, M, 4 * self.n_head_kv, dim);
@@ -1389,8 +1513,19 @@ pub const Engine = struct {
             try self.rt.launch(pk.shortconv_prefill_f32, (kv_dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
 
-        try self.launchGemmPrefill(lw.attn_rel, lw.attn_rel_type, inp_q, self.d_p_r, M, self.n_head * self.n_rel, dim);
-        try self.launchGemmPrefill(lw.attn_sink_proj, lw.attn_sink_proj_type, inp_q, self.d_p_sinks, M, self.n_head, dim);
+        if (!did_qkvr) {
+            try self.launchGemmPrefill(lw.attn_rel, lw.attn_rel_type, inp_q, self.d_p_r, M, r_dim, dim);
+        }
+        const did_gate_sink = (M <= 4 and lw.wqkv_gate_type == .Q8_0 and lw.attn_sink_proj_type == .Q8_0);
+        if (did_gate_sink) {
+            var wg_a = lw.wqkv_gate; var ws_a = lw.attn_sink_proj;
+            var x_a = inp_q; var yg_a = self.d_p_attn_gate; var ys_a = self.d_p_sinks;
+            var m_a = M; var gd_a = q_dim; var sd_a = self.n_head; var id_a = dim;
+            var args = [_]?*anyopaque{ @ptrCast(&wg_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&yg_a), @ptrCast(&ys_a), @ptrCast(&m_a), @ptrCast(&gd_a), @ptrCast(&sd_a), @ptrCast(&id_a) };
+            try self.rt.launch(self.k.gemm_m4_q8_0_gate_sink, (q_dim + self.n_head + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        } else {
+            try self.launchGemmPrefill(lw.attn_sink_proj, lw.attn_sink_proj_type, inp_q, self.d_p_sinks, M, self.n_head, dim);
+        }
 
         // Clip Q, K, R + RMSNorm V
         const apply_tau: u32 = if (swa) 0 else 1;
@@ -1522,7 +1657,9 @@ pub const Engine = struct {
         }
 
         // Gate + WO + Post-Conv
-        try self.launchGemmPrefill(lw.wqkv_gate, lw.wqkv_gate_type, inp_q, self.d_p_attn_gate, M, q_dim, dim);
+        if (!did_gate_sink) {
+            try self.launchGemmPrefill(lw.wqkv_gate, lw.wqkv_gate_type, inp_q, self.d_p_attn_gate, M, q_dim, dim);
+        }
         {
             var a_arg = self.d_p_attn_out;
             var g_arg = self.d_p_attn_gate;
@@ -1534,14 +1671,14 @@ pub const Engine = struct {
 
         if (ip % self.attn_res_block_size == 0) {
             const b_slot = blocks.items.len;
-            try self.launchRmsNorm(self.d_p_ffn_inp, null, self.d_p_normed_blocks[b_slot], M, dim);
+            try self.launchRmsNorm(in_cur, null, self.d_p_normed_blocks[b_slot], M, dim);
             try blocks.append(self.alloc, self.d_p_normed_blocks[b_slot]);
             var c_arg = self.d_p_attn_proj;
             var w_arg = lw.attn_post_conv;
             var d_arg: ?*anyopaque = null;
             var h_arg = hist_ao;
             var r_arg: ?*anyopaque = null;
-            var o_arg = self.d_p_cur;
+            var o_arg = self.d_p_ffn_inp;
             var m_arg = M;
             var nc_arg = dim;
             var nh_arg: u32 = 1;
@@ -1554,8 +1691,8 @@ pub const Engine = struct {
             var w_arg = lw.attn_post_conv;
             var d_arg: ?*anyopaque = null;
             var h_arg = hist_ao;
-            var r_arg = self.d_p_ffn_inp;
-            var o_arg = self.d_p_cur;
+            var r_arg = in_cur;
+            var o_arg = self.d_p_ffn_inp;
             var m_arg = M;
             var nc_arg = dim;
             var nh_arg: u32 = 1;
@@ -1565,8 +1702,7 @@ pub const Engine = struct {
             try self.rt.launch(pk.shortconv_prefill_f32, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
 
-        try hip.check(self.rt.hipMemcpyAsync(self.d_p_ffn_inp, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
-        try self.launchMixPrefill(blocks.items, self.d_p_cur, lw.ffn_res_query, self.d_p_cur, M, 1);
+        try self.launchMixPrefill(blocks.items, self.d_p_ffn_inp, lw.ffn_res_query, self.d_p_cur, M, 1);
         if (lp) |loop_w| {
             try self.launchControlPrefill(self.d_p_cur, d_msg, 4, loop_w, 3, self.d_p_cur, M);
         }
@@ -1649,7 +1785,7 @@ pub const Engine = struct {
             var d_arg: ?*anyopaque = null;
             var h_arg = hist_fo;
             var r_arg = self.d_p_ffn_inp;
-            var o_arg = self.d_p_cur;
+            var o_arg = out_cur;
             var m_arg = M;
             var nc_arg = dim;
             var nh_arg: u32 = 1;
@@ -1918,14 +2054,14 @@ pub const Engine = struct {
         defer blocks.deinit(self.alloc);
         var logical_idx: usize = 0;
 
+        const tap1: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_taps.?) + 1 * M * dim * 4);
+        const tap2: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_taps.?) + 2 * M * dim * 4);
         for (0..self.core_start) |il| {
-            if (logical_idx == 5) {
-                try hip.check(self.rt.hipMemcpyAsync(self.d_p_taps, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
-            }
-            try self.buildLayerPrefill(il, il, M, 0, &blocks, null, null);
+            const in_ptr = if (logical_idx == 5) self.d_p_taps else self.d_p_cur;
+            const out_ptr = if (logical_idx == 4) self.d_p_taps else if (il + 1 == self.core_start) self.d_p_prelude else self.d_p_cur;
+            try self.buildLayerPrefillIO(il, il, M, 0, &blocks, null, null, in_ptr, out_ptr);
             logical_idx += 1;
         }
-        try hip.check(self.rt.hipMemcpyAsync(self.d_p_prelude, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
         const prelude_blocks_len = blocks.items.len;
 
         for (0..self.n_passes) |pass| {
@@ -1935,38 +2071,32 @@ pub const Engine = struct {
                 for (prelude_blocks_len + 1..blocks.items.len) |bi| {
                     try bank.append(self.alloc, blocks.items[bi]);
                 }
-                try hip.check(self.rt.hipMemcpyAsync(self.d_p_normed_blocks[7], self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
-                try hip.check(self.rt.hipMemcpyAsync(self.d_p_cur, self.d_p_prelude, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
                 blocks.shrinkRetainingCapacity(prelude_blocks_len);
             }
             for (self.core_start..self.core_end) |ip| {
-                if (logical_idx == 23 or logical_idx == 41) {
-                    const tap_i: usize = if (logical_idx == 23) 1 else 2;
-                    const dst: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_taps.?) + tap_i * M * dim * 4);
-                    try hip.check(self.rt.hipMemcpyAsync(dst, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
-                }
+                const in_ptr = if (ip == self.core_start) self.d_p_prelude else if (logical_idx == 23) tap1 else if (logical_idx == 41) tap2 else self.d_p_cur;
+                const out_ptr = if (logical_idx == 22) tap1 else if (logical_idx == 40) tap2 else if (pass + 1 < self.n_passes and ip + 1 == self.core_end) self.d_p_normed_blocks[7] else self.d_p_cur;
                 const slot = if (pass == 0) ip else self.n_phys + (pass - 1) * (self.core_end - self.core_start) + (ip - self.core_start);
                 if (pass == 0) {
-                    try self.buildLayerPrefill(slot, ip, M, 0, &blocks, null, null);
+                    try self.buildLayerPrefillIO(slot, ip, M, 0, &blocks, null, null, in_ptr, out_ptr);
                 } else {
                     const lp = &self.loop_layers[ip - self.core_start];
                     try self.launchMixPrefill(bank.items, self.d_p_normed_blocks[7], lp.msg_query, self.d_p_msg, M, 4);
-                    try self.buildLayerPrefill(slot, ip, M, 0, &blocks, self.d_p_msg, lp);
+                    try self.buildLayerPrefillIO(slot, ip, M, 0, &blocks, self.d_p_msg, lp, in_ptr, out_ptr);
                 }
                 logical_idx += 1;
             }
         }
         for (self.core_end..self.n_phys) |il| {
-            try self.buildLayerPrefill(il, il, M, 0, &blocks, null, null);
+            try self.buildLayerPrefillIO(il, il, M, 0, &blocks, null, null, self.d_p_cur, self.d_p_cur);
             logical_idx += 1;
         }
         try self.launchMixPrefill(blocks.items, self.d_p_cur, self.output_res_query, self.d_p_cur, M, 1);
-        try self.launchRmsNorm(self.d_p_cur, self.output_norm, self.d_p_cur, M, dim);
         const dst3: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_taps.?) + 3 * M * dim * 4);
-        try hip.check(self.rt.hipMemcpyAsync(dst3, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
+        try self.launchRmsNorm(self.d_p_cur, self.output_norm, dst3, M, dim);
         {
             var w_arg = self.output;
-            var x_arg = self.d_p_cur;
+            var x_arg = dst3;
             var y_arg = self.d_p_logits;
             var m_arg = M;
             var o_arg = self.n_vocab_unpadded;
@@ -1976,13 +2106,6 @@ pub const Engine = struct {
         }
         for (0..M) |m| {
             const row_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_logits.?) + m * self.n_vocab_unpadded * 4);
-            {
-                var l_arg = row_ptr;
-                var n_arg = self.n_vocab_unpadded;
-                var cap = self.final_logit_softcap;
-                var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&n_arg), @ptrCast(&cap) };
-                try self.rt.launch(self.k.logit_softcap_f32, (self.n_vocab_unpadded + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
-            }
             {
                 var l_arg = row_ptr;
                 var o_arg: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_verify_out_ids.?) + m * 4);

@@ -12,6 +12,11 @@ pub const hipModule_t = ?*anyopaque;
 pub const hipFunction_t = ?*anyopaque;
 pub const hipGraph_t = ?*anyopaque;
 pub const hipGraphExec_t = ?*anyopaque;
+pub const hipGraphNode_t = ?*anyopaque;
+pub const hipGraphNodeType = c_uint;
+pub const hipGraphNodeTypeKernel: hipGraphNodeType = 0;
+pub const hipGraphNodeTypeMemcpy: hipGraphNodeType = 1;
+pub const hipGraphNodeTypeMemset: hipGraphNodeType = 2;
 
 pub const hipMemcpyHostToDevice: c_int = 1;
 pub const hipMemcpyDeviceToHost: c_int = 2;
@@ -57,6 +62,7 @@ pub const HipRuntime = struct {
     hipGraphExecDestroy: *const fn (hipGraphExec_t) callconv(.c) hipError_t,
     hipGraphDestroy: *const fn (hipGraph_t) callconv(.c) hipError_t,
     hipGraphGetNodes: *const fn (hipGraph_t, ?*anyopaque, *usize) callconv(.c) hipError_t,
+    hipGraphNodeGetType: *const fn (hipGraphNode_t, *hipGraphNodeType) callconv(.c) hipError_t,
     hipEventCreate: *const fn (*hipEvent_t) callconv(.c) hipError_t,
     hipEventDestroy: *const fn (hipEvent_t) callconv(.c) hipError_t,
     hipEventRecord: *const fn (hipEvent_t, hipStream_t) callconv(.c) hipError_t,
@@ -95,6 +101,7 @@ pub const HipRuntime = struct {
             .hipGraphExecDestroy = try getFn(*const fn (hipGraphExec_t) callconv(.c) hipError_t, mod, "hipGraphExecDestroy"),
             .hipGraphDestroy = try getFn(*const fn (hipGraph_t) callconv(.c) hipError_t, mod, "hipGraphDestroy"),
             .hipGraphGetNodes = try getFn(*const fn (hipGraph_t, ?*anyopaque, *usize) callconv(.c) hipError_t, mod, "hipGraphGetNodes"),
+            .hipGraphNodeGetType = try getFn(*const fn (hipGraphNode_t, *hipGraphNodeType) callconv(.c) hipError_t, mod, "hipGraphNodeGetType"),
             .hipEventCreate = try getFn(*const fn (*hipEvent_t) callconv(.c) hipError_t, mod, "hipEventCreate"),
             .hipEventDestroy = try getFn(*const fn (hipEvent_t) callconv(.c) hipError_t, mod, "hipEventDestroy"),
             .hipEventRecord = try getFn(*const fn (hipEvent_t, hipStream_t) callconv(.c) hipError_t, mod, "hipEventRecord"),
