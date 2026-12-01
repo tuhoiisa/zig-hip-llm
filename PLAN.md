@@ -69,3 +69,7 @@
 - **Wave32 WMMA Grouped MoE (`moe_grouped_wmma_{iq3_s,iq3_xxs,q5_0,iq4_nl}`):** `M_tile = 32`, `K_tile = 64` (`As_moe[32*72]`, `Bs_moe[64*72]`), vectorized `half4`/`half8` LDS writes, LDS lookup tables (`lds_iq3_grid`), and `uint4` loads (`15.77 ms -> 2.21 ms` on `iq3_s` at `M=512`).
 - **Wave32 WMMA BF16 GEMM (`gemm_bf16_wmma_prefill`) & `M_chunk = 512`:** Replaced scalar `gemm_f32_prefill` for router/loop-control GEMMs (`M >= 16`), upgraded `gemm_f16_wmma_prefill` to `K=32` + `+8` LDS pad, and raised `M_chunk = 512` with aliased scratch buffers (`14,960 MiB` VRAM).
 - **Verified Gates:** `12/12` prefill vs decode parity PASS; `pp512: 1,088.51–1,227.09 tok/s` (+4.8x–5.4x vs `226.73`); `pp2048: 1,042.04–1,161.35 tok/s` (+5.0x–5.6x vs `208.66`); `8K NIAH: 10.2s (803.2 tok/s)` PASS; `128K NIAH: 190.7s (687.3 tok/s, 7.43x faster vs 1,417.1s)` PASS; `bench_spec.zig`: `128/128` parity PASS (`61.11 tok/s` JSON `n_max=2`, `15,186 MiB` VRAM).
+
+### M3: Opt-in `--fp8-prefill` (`v_wmma_f32_16x16x16_fp8_fp8_w32_gfx12`)
+- **FP8 E4M3 Prefill Kernels:** Added `f32_to_fp8_pad`, `dequant_{q4_k,q8_0,q6_k}_fp8`, `gemm_fp8_wmma_prefill`, `gemm_bf16_fp8_wmma_prefill`, and `moe_grouped_fp8_{iq3_s,iq3_xxs,q5_0,iq4_nl}` using hardware `v_cvt_pk_fp8_f32` and `v_wmma_f32_16x16x16_fp8_fp8` (`6.9 KB` MoE LDS).
+- **Verified Gates (`--fp8-prefill`):** `12/12` prefill vs decode greedy parity PASS (`100%` top-1 agreement); `pp512: 1,148.28 tok/s`, `pp2048: 1,095.83 tok/s`, `8K NIAH: 10.1s (814.9 tok/s)` PASS, `14,960 MiB` VRAM.

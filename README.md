@@ -27,6 +27,7 @@ A zero-dependency **Zig + native AMDGPU C (`gfx1200` / RDNA 4)** LLM inference e
 | --- | --- | --- | --- |
 | Single-stream Decode (`c1`) | **64.01 tok/s** (median) | 15,098 MiB | HIP Graph (`1,111` kernel nodes, `0` memcpy), GFX12 DPP + `sudot4` (`Q8_1`), split-KV FlashDecoding |
 | Prefill `pp512` | **1,088.51–1,227.09 tok/s** (median) | 14,960 MiB | Wave32 WMMA (`M_chunk=512`, `K_tile=64` MoE, `12/12` decode parity) |
+| Prefill `pp512` (`--fp8-prefill`) | **1,148.28 tok/s** (median) | 14,960 MiB | Opt-in GFX12 FP8 E4M3 WMMA (`12/12` decode parity, `8K NIAH` PASS `814.9 tok/s`) |
 | Prefill `pp2048` | **1,042.04–1,161.35 tok/s** (median) | 14,960 MiB | Wave32 WMMA + 3-warp GQA-shared FlashAttention |
 | 8K NIAH (`ctx=8192`, 50% depth) | **803.2 tok/s** (10.2s) | 14,960 MiB | **PASS** (exact passkey recall) |
 | 128K NIAH (`ctx=131072`, 50% depth) | **687.3 tok/s** (190.7s) | 14,960 MiB | **PASS** (7.43x faster than baseline `1,417.1s`) |

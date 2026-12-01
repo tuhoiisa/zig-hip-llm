@@ -14,10 +14,18 @@ fn nowNs() u64 {
     return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq)));
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
+
+    var use_fp8 = false;
+    var args_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
+    defer args_it.deinit();
+    _ = args_it.next();
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--fp8-prefill")) use_fp8 = true;
+    }
 
     const model_path = "models/Inkling-2-Mini-APEX-I-MiniPlus-V2.1.gguf";
     const dec_hsaco = "kernels/inkling_decode.hsaco";
@@ -29,8 +37,11 @@ pub fn main() !void {
 
     var eng = try engine.Engine.init(alloc, model_path, dec_hsaco, 262144);
     try eng.initPrefill(pre_hsaco);
+    eng.fp8_prefill = use_fp8;
     const vram_mib = try eng.vramUsedMiB();
-    std.debug.print("Engine + Wave32 Prefill loaded | VRAM used: {d} MiB (cap 15565 MiB)\n", .{vram_mib});
+    std.debug.print("Engine + Wave32 Prefill ({s}) loaded | VRAM used: {d} MiB (cap 15565 MiB)\n", .{
+        if (use_fp8) "FP8" else "FP16", vram_mib,
+    });
 
     // Gate 1: Equivalence on 64-token prompt (decode step-by-step vs Wave32 prefill)
     const test_text = "In modern GPU architecture, memory bandwidth and register pressure determine kernel performance. Let us explain how Wave32 matrix cores work in detail:";

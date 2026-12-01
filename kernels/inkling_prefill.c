@@ -2436,3 +2436,780 @@ void deinterleave3_prefill_f32(const float* __restrict__ mixed,
         out_v[dst] = mixed[base + 2 * dim];
     }
 }
+
+// ============================================================================
+// M3: Opt-in FP8 E4M3 WMMA Prefill Kernels (gfx1200, 205 TFLOPS)
+// ============================================================================
+typedef int int2 __attribute__((ext_vector_type(2)));
+
+static inline uint32_t cvt_pk_fp8_f32_2(float a, float b) {
+    return __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, 0) & 0xFFFFu;
+}
+
+static inline uint32_t cvt_pk_fp8_x4(float f0, float f1, float f2, float f3) {
+    uint32_t p = __builtin_amdgcn_cvt_pk_fp8_f32(f0, f1, 0, 0);
+    return __builtin_amdgcn_cvt_pk_fp8_f32(f2, f3, p, 1);
+}
+
+static inline int2 cvt_pk_fp8_x8(float f0, float f1, float f2, float f3,
+                                 float f4, float f5, float f6, float f7) {
+    return (int2){ (int)cvt_pk_fp8_x4(f0, f1, f2, f3), (int)cvt_pk_fp8_x4(f4, f5, f6, f7) };
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void f32_to_fp8_pad(const float* __restrict__ src, uint8_t* __restrict__ dst,
+                    uint32_t M, uint32_t M_pad, uint32_t K) {
+    uint32_t idx = (__builtin_amdgcn_workgroup_id_x() * 256 + __builtin_amdgcn_workitem_id_x()) * 4;
+    uint32_t total = M_pad * K;
+    if (idx >= total) return;
+    uint32_t r = idx / K;
+    if (r < M) {
+        float4 v = *(const float4*)(src + idx);
+        *(uint32_t*)(dst + idx) = cvt_pk_fp8_x4(v.x, v.y, v.z, v.w);
+    } else {
+        *(uint32_t*)(dst + idx) = 0;
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void dequant_q4_k_fp8(const uint8_t* __restrict__ W, uint8_t* __restrict__ out,
+                      uint32_t N, uint32_t K) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t blk_id = __builtin_amdgcn_workgroup_id_x() * 8 + (tid >> 5);
+    uint32_t lane = tid & 31;
+    uint32_t nb = K >> 8;
+    uint32_t total_blocks = N * nb;
+    if (blk_id >= total_blocks) return;
+
+    const uint8_t* qp = W + (uint64_t)blk_id * 128;
+    const uint8_t* mp = W + (uint64_t)total_blocks * 128 + (uint64_t)blk_id * 16;
+    uint16_t d_u16, dmin_u16;
+    __builtin_memcpy(&d_u16, mp, 2);
+    __builtin_memcpy(&dmin_u16, mp + 2, 2);
+    float d = fp16_to_f32(d_u16);
+    float dmin = fp16_to_f32(dmin_u16);
+    const uint8_t* scales = mp + 4;
+    uint8_t* ob = out + (uint64_t)blk_id * 256;
+
+    for (int is = 0; is < 8; is += 2) {
+        uint8_t sc1, m1, sc2, m2;
+        get_scale_min_k4(is + 0, scales, &sc1, &m1);
+        get_scale_min_k4(is + 1, scales, &sc2, &m2);
+        float d1 = d * (float)sc1, dm1 = dmin * (float)m1;
+        float d2 = d * (float)sc2, dm2 = dmin * (float)m2;
+        uint8_t byte = qp[(is >> 1) * 32 + lane];
+        float v1 = d1 * (float)(byte & 0xF) - dm1;
+        float v2 = d2 * (float)(byte >> 4)  - dm2;
+        ob[is * 32 + lane]       = (uint8_t)(__builtin_amdgcn_cvt_pk_fp8_f32(v1, v1, 0, 0) & 0xFFu);
+        ob[(is + 1) * 32 + lane] = (uint8_t)(__builtin_amdgcn_cvt_pk_fp8_f32(v2, v2, 0, 0) & 0xFFu);
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void dequant_q8_0_fp8(const block_q8_0* __restrict__ W, uint8_t* __restrict__ out,
+                      uint32_t N, uint32_t K) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t blk_id = __builtin_amdgcn_workgroup_id_x() * 8 + (tid >> 5);
+    uint32_t lane = tid & 31;
+    uint32_t nb = K >> 5;
+    if (blk_id >= N * nb) return;
+
+    float d = fp16_to_f32(W[blk_id].d);
+    float v = d * (float)W[blk_id].qs[lane];
+    out[(uint64_t)blk_id * 32 + lane] = (uint8_t)(__builtin_amdgcn_cvt_pk_fp8_f32(v, v, 0, 0) & 0xFFu);
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void dequant_q6_k_fp8(const uint8_t* __restrict__ W, uint8_t* __restrict__ out,
+                      uint32_t N, uint32_t K) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t blk_id = __builtin_amdgcn_workgroup_id_x() * 8 + (tid >> 5);
+    uint32_t lane = tid & 31;
+    uint32_t nb = K >> 8;
+    uint32_t total_blocks = N * nb;
+    if (blk_id >= total_blocks) return;
+
+    const uint8_t* qp = W + (uint64_t)blk_id * 208;
+    const uint16_t* dp = (const uint16_t*)(W + (uint64_t)total_blocks * 208);
+    float d = fp16_to_f32(dp[blk_id]);
+    uint8_t* ob = out + (uint64_t)blk_id * 256;
+    uint32_t is = lane >> 4;
+    for (int n = 0; n < 256; n += 128) {
+        const uint8_t* ql = qp + (n >> 1);
+        const uint8_t* qh = qp + 128 + (n >> 2);
+        const int8_t* sc = (const int8_t*)(qp + 192 + (n >> 4));
+        uint8_t ql0 = ql[lane];
+        uint8_t ql32 = ql[lane + 32];
+        uint8_t qhv = qh[lane];
+        int8_t q1 = (int8_t)((ql0 & 0xF) | (((qhv >> 0) & 3) << 4)) - 32;
+        int8_t q2 = (int8_t)((ql32 & 0xF) | (((qhv >> 2) & 3) << 4)) - 32;
+        int8_t q3 = (int8_t)((ql0 >> 4) | (((qhv >> 4) & 3) << 4)) - 32;
+        int8_t q4 = (int8_t)((ql32 >> 4) | (((qhv >> 6) & 3) << 4)) - 32;
+        float v1 = d * (float)sc[is + 0] * (float)q1;
+        float v2 = d * (float)sc[is + 2] * (float)q2;
+        float v3 = d * (float)sc[is + 4] * (float)q3;
+        float v4 = d * (float)sc[is + 6] * (float)q4;
+        ob[n + lane + 0]  = (uint8_t)(__builtin_amdgcn_cvt_pk_fp8_f32(v1, v1, 0, 0) & 0xFFu);
+        ob[n + lane + 32] = (uint8_t)(__builtin_amdgcn_cvt_pk_fp8_f32(v2, v2, 0, 0) & 0xFFu);
+        ob[n + lane + 64] = (uint8_t)(__builtin_amdgcn_cvt_pk_fp8_f32(v3, v3, 0, 0) & 0xFFu);
+        ob[n + lane + 96] = (uint8_t)(__builtin_amdgcn_cvt_pk_fp8_f32(v4, v4, 0, 0) & 0xFFu);
+    }
+}
+
+static __attribute__((address_space(3), loader_uninitialized)) uint8_t As_fp8[64 * 80];
+static __attribute__((address_space(3), loader_uninitialized)) uint8_t Bs_fp8[64 * 80];
+
+// Grid: (ceil(N/64), ceil(M/64), 1), Block: (128, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(128, 128)))
+void gemm_fp8_wmma_prefill(const uint8_t* __restrict__ A,
+                           const uint8_t* __restrict__ B,
+                           float* __restrict__ C,
+                           uint32_t M, uint32_t N, uint32_t K) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t col_base = __builtin_amdgcn_workgroup_id_x() * 64;
+    uint32_t row_base = __builtin_amdgcn_workgroup_id_y() * 64;
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane_id = tid & 31;
+    uint32_t warp_m = (warp_id >> 1) * 32;
+    uint32_t warp_n = (warp_id & 1) * 32;
+
+    float8 acc00 = {0,0,0,0,0,0,0,0};
+    float8 acc01 = {0,0,0,0,0,0,0,0};
+    float8 acc10 = {0,0,0,0,0,0,0,0};
+    float8 acc11 = {0,0,0,0,0,0,0,0};
+
+    uint32_t load_r = tid >> 2;       // 0..31
+    uint32_t load_c = (tid & 3) * 16; // 0, 16, 32, 48
+
+    for (uint32_t k = 0; k < K; k += 64) {
+        uint4 z = {0,0,0,0};
+        for (uint32_t rp = 0; rp < 2; rp++) {
+            uint32_t lr = load_r + rp * 32;
+            if (row_base + lr < M) {
+                *(__attribute__((address_space(3))) uint4*)(&As_fp8[lr * 80 + load_c]) = *(const uint4*)(A + (uint64_t)(row_base + lr) * K + k + load_c);
+            } else {
+                *(__attribute__((address_space(3))) uint4*)(&As_fp8[lr * 80 + load_c]) = z;
+            }
+            if (col_base + lr < N) {
+                *(__attribute__((address_space(3))) uint4*)(&Bs_fp8[lr * 80 + load_c]) = *(const uint4*)(B + (uint64_t)(col_base + lr) * K + k + load_c);
+            } else {
+                *(__attribute__((address_space(3))) uint4*)(&Bs_fp8[lr * 80 + load_c]) = z;
+            }
+        }
+        LDS_BARRIER();
+
+        uint32_t lane_row = lane_id & 15;
+        uint32_t lane_hi = (lane_id >> 4) * 8;
+        for (uint32_t ks = 0; ks < 64; ks += 16) {
+            int2 a0 = *(const __attribute__((address_space(3))) int2*)(&As_fp8[(warp_m + lane_row) * 80 + ks + lane_hi]);
+            int2 a1 = *(const __attribute__((address_space(3))) int2*)(&As_fp8[(warp_m + 16 + lane_row) * 80 + ks + lane_hi]);
+            int2 b0 = *(const __attribute__((address_space(3))) int2*)(&Bs_fp8[(warp_n + lane_row) * 80 + ks + lane_hi]);
+            int2 b1 = *(const __attribute__((address_space(3))) int2*)(&Bs_fp8[(warp_n + 16 + lane_row) * 80 + ks + lane_hi]);
+            acc00 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, acc00);
+            acc01 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b1, acc01);
+            acc10 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, b0, acc10);
+            acc11 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, b1, acc11);
+        }
+        LDS_BARRIER();
+    }
+
+    uint32_t c_col = lane_id & 15;
+    uint32_t c_row_off = (lane_id >> 4) * 8;
+    for (int i = 0; i < 8; i++) {
+        uint32_t r0 = row_base + warp_m + c_row_off + i;
+        uint32_t c0 = col_base + warp_n + c_col;
+        if (r0 < M && c0 < N) C[(uint64_t)r0 * N + c0] = acc00[i];
+        if (r0 < M && c0 + 16 < N) C[(uint64_t)r0 * N + c0 + 16] = acc01[i];
+        if (r0 + 16 < M && c0 < N) C[(uint64_t)(r0 + 16) * N + c0] = acc10[i];
+        if (r0 + 16 < M && c0 + 16 < N) C[(uint64_t)(r0 + 16) * N + c0 + 16] = acc11[i];
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(128, 128)))
+void gemm_bf16_fp8_wmma_prefill(const float* __restrict__ A, const uint16_t* __restrict__ B,
+                                float* __restrict__ C, uint32_t M, uint32_t N, uint32_t K) {
+    uint32_t col_base = __builtin_amdgcn_workgroup_id_x() * 64;
+    uint32_t row_base = __builtin_amdgcn_workgroup_id_y() * 64;
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane_id = tid & 31;
+    uint32_t lane_row = lane_id & 15;
+    uint32_t lane_hi = (lane_id >> 4) * 8;
+
+    float8 acc00 = {0,0,0,0,0,0,0,0};
+    float8 acc01 = {0,0,0,0,0,0,0,0};
+    float8 acc10 = {0,0,0,0,0,0,0,0};
+    float8 acc11 = {0,0,0,0,0,0,0,0};
+
+    uint32_t r0 = tid >> 2;
+    uint32_t c0 = (tid & 3) * 16;
+
+    for (uint32_t k = 0; k < K; k += 64) {
+        for (uint32_t rp = 0; rp < 2; rp++) {
+            uint32_t lr = r0 + rp * 32;
+            uint32_t gr = row_base + lr;
+            uint32_t gc = col_base + lr;
+            for (uint32_t seg = 0; seg < 2; seg++) {
+                uint32_t cc = c0 + seg * 8;
+                int2 av = {0, 0};
+                if (gr < M && k + cc + 7 < K) {
+                    float4 a0 = *(const float4*)(A + (uint64_t)gr * K + k + cc);
+                    float4 a1 = *(const float4*)(A + (uint64_t)gr * K + k + cc + 4);
+                    av = cvt_pk_fp8_x8(a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w);
+                }
+                *(__attribute__((address_space(3))) int2*)(&As_fp8[lr * 80 + cc]) = av;
+
+                int2 bv = {0, 0};
+                if (gc < N && k + cc + 7 < K) {
+                    const uint16_t* bp = B + (uint64_t)gc * K + k + cc;
+                    bv = cvt_pk_fp8_x8(bf16_to_f32(bp[0]), bf16_to_f32(bp[1]), bf16_to_f32(bp[2]), bf16_to_f32(bp[3]),
+                                       bf16_to_f32(bp[4]), bf16_to_f32(bp[5]), bf16_to_f32(bp[6]), bf16_to_f32(bp[7]));
+                }
+                *(__attribute__((address_space(3))) int2*)(&Bs_fp8[lr * 80 + cc]) = bv;
+            }
+        }
+        LDS_BARRIER();
+
+        uint32_t wm = (warp_id >> 1) * 32;
+        uint32_t wn = (warp_id & 1) * 32;
+        for (uint32_t ks = 0; ks < 64; ks += 16) {
+            int2 a0 = *(const __attribute__((address_space(3))) int2*)(&As_fp8[(wm + lane_row) * 80 + ks + lane_hi]);
+            int2 a1 = *(const __attribute__((address_space(3))) int2*)(&As_fp8[(wm + 16 + lane_row) * 80 + ks + lane_hi]);
+            int2 b0 = *(const __attribute__((address_space(3))) int2*)(&Bs_fp8[(wn + lane_row) * 80 + ks + lane_hi]);
+            int2 b1 = *(const __attribute__((address_space(3))) int2*)(&Bs_fp8[(wn + 16 + lane_row) * 80 + ks + lane_hi]);
+            acc00 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, acc00);
+            acc01 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b1, acc01);
+            acc10 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, b0, acc10);
+            acc11 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, b1, acc11);
+        }
+        LDS_BARRIER();
+    }
+
+    uint32_t wm = (warp_id >> 1) * 32;
+    uint32_t wn = (warp_id & 1) * 32;
+    uint32_t t_base = (lane_id >> 4) * 8;
+    for (int j = 0; j < 8; j++) {
+        uint32_t mr0 = row_base + wm + t_base + j;
+        uint32_t mr1 = mr0 + 16;
+        uint32_t nc0 = col_base + wn + lane_row;
+        uint32_t nc1 = nc0 + 16;
+        if (mr0 < M && nc0 < N) C[(uint64_t)mr0 * N + nc0] = acc00[j];
+        if (mr0 < M && nc1 < N) C[(uint64_t)mr0 * N + nc1] = acc01[j];
+        if (mr1 < M && nc0 < N) C[(uint64_t)mr1 * N + nc0] = acc10[j];
+        if (mr1 < M && nc1 < N) C[(uint64_t)mr1 * N + nc1] = acc11[j];
+    }
+}
+
+static __attribute__((address_space(3), loader_uninitialized)) uint8_t As_moe_fp8[32 * 80];
+static __attribute__((address_space(3), loader_uninitialized)) uint8_t Bs_moe_fp8[64 * 80];
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(128, 128)))
+void moe_grouped_fp8_iq3_s(const uint8_t* __restrict__ W,
+                           const float* __restrict__ x_all,
+                           const uint32_t* __restrict__ exp_counts,
+                           const uint32_t* __restrict__ exp_offsets,
+                           const uint32_t* __restrict__ pair_tok,
+                           const uint32_t* __restrict__ pair_slot,
+                           float* __restrict__ y_all,
+                           uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    for (uint32_t i = tid; i < 512; i += 128) lds_iq3_grid[i] = iq3s_grid[i];
+
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane_id = tid & 31;
+    uint32_t lane_row = lane_id & 15;
+    uint32_t lane_hi = (lane_id >> 4) * 8;
+    uint32_t row_base = __builtin_amdgcn_workgroup_id_x() * 64;
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 8;
+    uint64_t m_plane_off = ((uint64_t)128 * out_dim * nb) * 96;
+
+    uint32_t r_load = tid >> 1;
+    uint32_t h_load = tid & 1;
+    uint32_t t_load = tid >> 3;
+    uint32_t k_load = (tid & 7) * 4;
+
+    for (uint32_t base = 0; base < count; base += 32) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 32) n_tile = 32;
+        if (tid < n_tile) {
+            lds_moe_toks[tid] = pair_tok[off + base + tid];
+            lds_moe_slots[tid] = pair_slot[off + base + tid];
+        }
+        LDS_BARRIER();
+
+        float8 acc0 = {0,0,0,0,0,0,0,0};
+        float8 acc1 = {0,0,0,0,0,0,0,0};
+        uint32_t row = row_base + r_load;
+        int valid_row = (row < out_dim);
+
+        for (uint32_t b = 0; b < nb; b++) {
+            float d = 0.0f;
+            uint32_t qh0 = 0, qh1 = 0, sc32 = 0;
+            const uint8_t* qp = 0;
+            if (valid_row) {
+                uint64_t blk_idx = ((uint64_t)exp_id * out_dim + row) * nb + b;
+                qp = W + blk_idx * 96;
+                const uint8_t* mp = W + m_plane_off + blk_idx * 14;
+                uint16_t d_u16;
+                __builtin_memcpy(&d_u16, mp, 2);
+                d = fp16_to_f32(d_u16);
+                __builtin_memcpy(&qh0, mp + 2, 4);
+                __builtin_memcpy(&qh1, mp + 6, 4);
+                __builtin_memcpy(&sc32, mp + 10, 4);
+            }
+            for (uint32_t ib32 = 0; ib32 < 8; ib32 += 2) {
+                for (uint32_t bk = 0; bk < 2; bk++) {
+                    uint32_t ib = ib32 + bk;
+                    uint32_t k_off = bk * 32;
+                    uint32_t s_off = ((b << 3) + ib) << 5;
+                    if (t_load < n_tile) {
+                        float4 xv = *(const float4*)(x_all + (uint64_t)lds_moe_toks[t_load] * in_dim + s_off + k_load);
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                    } else {
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = 0;
+                    }
+                    if (n_tile > 16) {
+                        uint32_t t1 = t_load + 16;
+                        if (t1 < n_tile) {
+                            float4 xv = *(const float4*)(x_all + (uint64_t)lds_moe_toks[t1] * in_dim + s_off + k_load);
+                            *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                        } else {
+                            *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = 0;
+                        }
+                    }
+
+                    if (valid_row) {
+                        uint32_t sc_byte = (sc32 >> ((ib >> 1) * 8)) & 0xFF;
+                        float db = d * (float)(1 + 2 * ((ib & 1) ? (sc_byte >> 4) : (sc_byte & 0xF)));
+                        uint32_t qh = ((ib < 4 ? qh0 : qh1) >> ((ib & 3) * 8)) & 0xFF;
+                        const uint8_t* qs = qp + ib * 8;
+                        const uint8_t* signs = qp + 64 + ib * 4;
+                        for (int ll = 0; ll < 2; ll++) {
+                            int l = h_load * 2 + ll;
+                            uint32_t g1 = lds_iq3_grid[qs[2*l+0] | (((uint32_t)qh << (8 - 2*l)) & 256)];
+                            uint32_t g2 = lds_iq3_grid[qs[2*l+1] | (((uint32_t)qh << (7 - 2*l)) & 256)];
+                            uint8_t sg = signs[l];
+                            int2 pv = cvt_pk_fp8_x8(
+                                db * (float)((g1 >>  0) & 0xFF) * ((sg &   1) ? -1.0f : 1.0f),
+                                db * (float)((g1 >>  8) & 0xFF) * ((sg &   2) ? -1.0f : 1.0f),
+                                db * (float)((g1 >> 16) & 0xFF) * ((sg &   4) ? -1.0f : 1.0f),
+                                db * (float)((g1 >> 24) & 0xFF) * ((sg &   8) ? -1.0f : 1.0f),
+                                db * (float)((g2 >>  0) & 0xFF) * ((sg &  16) ? -1.0f : 1.0f),
+                                db * (float)((g2 >>  8) & 0xFF) * ((sg &  32) ? -1.0f : 1.0f),
+                                db * (float)((g2 >> 16) & 0xFF) * ((sg &  64) ? -1.0f : 1.0f),
+                                db * (float)((g2 >> 24) & 0xFF) * ((sg & 128) ? -1.0f : 1.0f)
+                            );
+                            *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + ll * 8]) = pv;
+                        }
+                    } else {
+                        int2 z = {0, 0};
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16]) = z;
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + 8]) = z;
+                    }
+                }
+                LDS_BARRIER();
+
+                uint32_t warp_r = warp_id * 16;
+                for (uint32_t ks = 0; ks < 64; ks += 16) {
+                    int2 b0 = *(const __attribute__((address_space(3))) int2*)(&Bs_moe_fp8[(warp_r + lane_row) * 80 + ks + lane_hi]);
+                    int2 a0 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[lane_row * 80 + ks + lane_hi]);
+                    acc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, acc0);
+                    if (n_tile > 16) {
+                        int2 a2 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[(16 + lane_row) * 80 + ks + lane_hi]);
+                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a2, b0, acc1);
+                    }
+                }
+                LDS_BARRIER();
+            }
+        }
+
+        uint32_t c_row = row_base + warp_id * 16 + lane_row;
+        if (c_row < out_dim) {
+            for (int j = 0; j < 8; j++) {
+                uint32_t t = (lane_id >> 4) * 8 + j;
+                if (t < n_tile) y_all[((uint64_t)lds_moe_toks[t] * 8 + lds_moe_slots[t]) * out_dim + c_row] = acc0[j];
+                if (t + 16 < n_tile) y_all[((uint64_t)lds_moe_toks[t + 16] * 8 + lds_moe_slots[t + 16]) * out_dim + c_row] = acc1[j];
+            }
+        }
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(128, 128)))
+void moe_grouped_fp8_iq3_xxs(const uint8_t* __restrict__ W,
+                             const float* __restrict__ x_all,
+                             const uint32_t* __restrict__ exp_counts,
+                             const uint32_t* __restrict__ exp_offsets,
+                             const uint32_t* __restrict__ pair_tok,
+                             const uint32_t* __restrict__ pair_slot,
+                             float* __restrict__ y_all,
+                             uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    for (uint32_t i = tid; i < 256; i += 128) lds_iq3_grid[i] = iq3xxs_grid[i];
+
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane_id = tid & 31;
+    uint32_t lane_row = lane_id & 15;
+    uint32_t lane_hi = (lane_id >> 4) * 8;
+    uint32_t row_base = __builtin_amdgcn_workgroup_id_x() * 64;
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 8;
+    const uint16_t* d_base = (const uint16_t*)(W + ((uint64_t)128 * out_dim * nb) * 96);
+
+    uint32_t r_load = tid >> 1;
+    uint32_t h_load = tid & 1;
+    uint32_t t_load = tid >> 3;
+    uint32_t k_load = (tid & 7) * 4;
+
+    for (uint32_t base = 0; base < count; base += 32) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 32) n_tile = 32;
+        if (tid < n_tile) {
+            lds_moe_toks[tid] = pair_tok[off + base + tid];
+            lds_moe_slots[tid] = pair_slot[off + base + tid];
+        }
+        LDS_BARRIER();
+
+        float8 acc0 = {0,0,0,0,0,0,0,0};
+        float8 acc1 = {0,0,0,0,0,0,0,0};
+        uint32_t row = row_base + r_load;
+        int valid_row = (row < out_dim);
+
+        for (uint32_t b = 0; b < nb; b++) {
+            float d = 0.0f;
+            const uint8_t* qp = 0;
+            if (valid_row) {
+                uint64_t blk_idx = ((uint64_t)exp_id * out_dim + row) * nb + b;
+                d = fp16_to_f32(d_base[blk_idx]);
+                qp = W + blk_idx * 96;
+            }
+            for (uint32_t ib32 = 0; ib32 < 8; ib32 += 2) {
+                for (uint32_t bk = 0; bk < 2; bk++) {
+                    uint32_t ib = ib32 + bk;
+                    uint32_t k_off = bk * 32;
+                    uint32_t s_off = ((b << 3) + ib) << 5;
+                    if (t_load < n_tile) {
+                        float4 xv = *(const float4*)(x_all + (uint64_t)lds_moe_toks[t_load] * in_dim + s_off + k_load);
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                    } else {
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = 0;
+                    }
+                    if (n_tile > 16) {
+                        uint32_t t1 = t_load + 16;
+                        if (t1 < n_tile) {
+                            float4 xv = *(const float4*)(x_all + (uint64_t)lds_moe_toks[t1] * in_dim + s_off + k_load);
+                            *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                        } else {
+                            *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = 0;
+                        }
+                    }
+
+                    if (valid_row) {
+                        const uint8_t* qs = qp + ib * 8;
+                        uint32_t aux32;
+                        __builtin_memcpy(&aux32, qp + 64 + ib * 4, 4);
+                        float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+                        for (int ll = 0; ll < 2; ll++) {
+                            int l = h_load * 2 + ll;
+                            uint8_t sg = ksigns_iq2xs[(aux32 >> (7*l)) & 127];
+                            uint32_t g1 = lds_iq3_grid[qs[2*l+0]];
+                            uint32_t g2 = lds_iq3_grid[qs[2*l+1]];
+                            int2 pv = cvt_pk_fp8_x8(
+                                db * (float)((g1 >>  0) & 0xFF) * ((sg &   1) ? -1.0f : 1.0f),
+                                db * (float)((g1 >>  8) & 0xFF) * ((sg &   2) ? -1.0f : 1.0f),
+                                db * (float)((g1 >> 16) & 0xFF) * ((sg &   4) ? -1.0f : 1.0f),
+                                db * (float)((g1 >> 24) & 0xFF) * ((sg &   8) ? -1.0f : 1.0f),
+                                db * (float)((g2 >>  0) & 0xFF) * ((sg &  16) ? -1.0f : 1.0f),
+                                db * (float)((g2 >>  8) & 0xFF) * ((sg &  32) ? -1.0f : 1.0f),
+                                db * (float)((g2 >> 16) & 0xFF) * ((sg &  64) ? -1.0f : 1.0f),
+                                db * (float)((g2 >> 24) & 0xFF) * ((sg & 128) ? -1.0f : 1.0f)
+                            );
+                            *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + ll * 8]) = pv;
+                        }
+                    } else {
+                        int2 z = {0, 0};
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16]) = z;
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + 8]) = z;
+                    }
+                }
+                LDS_BARRIER();
+
+                uint32_t warp_r = warp_id * 16;
+                for (uint32_t ks = 0; ks < 64; ks += 16) {
+                    int2 b0 = *(const __attribute__((address_space(3))) int2*)(&Bs_moe_fp8[(warp_r + lane_row) * 80 + ks + lane_hi]);
+                    int2 a0 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[lane_row * 80 + ks + lane_hi]);
+                    acc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, acc0);
+                    if (n_tile > 16) {
+                        int2 a2 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[(16 + lane_row) * 80 + ks + lane_hi]);
+                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a2, b0, acc1);
+                    }
+                }
+                LDS_BARRIER();
+            }
+        }
+
+        uint32_t c_row = row_base + warp_id * 16 + lane_row;
+        if (c_row < out_dim) {
+            for (int j = 0; j < 8; j++) {
+                uint32_t t = (lane_id >> 4) * 8 + j;
+                if (t < n_tile) y_all[((uint64_t)lds_moe_toks[t] * 8 + lds_moe_slots[t]) * out_dim + c_row] = acc0[j];
+                if (t + 16 < n_tile) y_all[((uint64_t)lds_moe_toks[t + 16] * 8 + lds_moe_slots[t + 16]) * out_dim + c_row] = acc1[j];
+            }
+        }
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(128, 128)))
+void moe_grouped_fp8_q5_0(const uint8_t* __restrict__ W,
+                          const float* __restrict__ x_all,
+                          const uint32_t* __restrict__ exp_counts,
+                          const uint32_t* __restrict__ exp_offsets,
+                          const uint32_t* __restrict__ pair_tok,
+                          const uint32_t* __restrict__ pair_slot,
+                          float* __restrict__ y_all,
+                          uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane_id = tid & 31;
+    uint32_t lane_row = lane_id & 15;
+    uint32_t lane_hi = (lane_id >> 4) * 8;
+    uint32_t row_base = __builtin_amdgcn_workgroup_id_x() * 64;
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 5;
+    uint64_t m_plane_off = ((uint64_t)128 * out_dim * nb) * 16;
+
+    uint32_t r_load = tid >> 1;
+    uint32_t h_load = tid & 1;
+    uint32_t t_load = tid >> 3;
+    uint32_t k_load = (tid & 7) * 4;
+
+    for (uint32_t base = 0; base < count; base += 32) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 32) n_tile = 32;
+        if (tid < n_tile) {
+            lds_moe_toks[tid] = pair_tok[off + base + tid];
+            lds_moe_slots[tid] = pair_slot[off + base + tid];
+        }
+        LDS_BARRIER();
+
+        float8 acc0 = {0,0,0,0,0,0,0,0};
+        float8 acc1 = {0,0,0,0,0,0,0,0};
+        uint32_t row = row_base + r_load;
+        int valid_row = (row < out_dim);
+
+        for (uint32_t b = 0; b < nb; b += 2) {
+            for (uint32_t bk = 0; bk < 2; bk++) {
+                uint32_t bb = b + bk;
+                uint32_t k_off = bk * 32;
+                if (t_load < n_tile) {
+                    float4 xv = *(const float4*)(x_all + ((uint64_t)lds_moe_toks[t_load] * 8 + lds_moe_slots[t_load]) * in_dim + (bb << 5) + k_load);
+                    *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                } else {
+                    *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = 0;
+                }
+                if (n_tile > 16) {
+                    uint32_t t1 = t_load + 16;
+                    if (t1 < n_tile) {
+                        float4 xv = *(const float4*)(x_all + ((uint64_t)lds_moe_toks[t1] * 8 + lds_moe_slots[t1]) * in_dim + (bb << 5) + k_load);
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                    } else {
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = 0;
+                    }
+                }
+
+                if (valid_row) {
+                    uint64_t blk_idx = ((uint64_t)exp_id * out_dim + row) * nb + bb;
+                    const uint8_t* mp = W + m_plane_off + blk_idx * 6;
+                    uint16_t d_u16;
+                    __builtin_memcpy(&d_u16, mp, 2);
+                    float d = fp16_to_f32(d_u16);
+                    uint32_t qh;
+                    __builtin_memcpy(&qh, mp + 2, 4);
+                    uint4 qw4 = *(const uint4*)(W + blk_idx * 16);
+                    uint32_t qwa[4] = { qw4.x, qw4.y, qw4.z, qw4.w };
+                    uint32_t shift_n = h_load * 4;
+                    uint32_t shift_h = h_load * 16;
+                    for (int h = 0; h < 2; h++) {
+                        uint32_t q0 = qwa[h * 2 + 0];
+                        uint32_t q1 = qwa[h * 2 + 1];
+                        uint32_t sh = shift_h + h * 8;
+                        int2 pv = cvt_pk_fp8_x8(
+                            d * (float)((int)(((q0 >> ( 0 + shift_n)) & 0xF) | (((qh >> (sh + 0)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q0 >> ( 8 + shift_n)) & 0xF) | (((qh >> (sh + 1)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q0 >> (16 + shift_n)) & 0xF) | (((qh >> (sh + 2)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q0 >> (24 + shift_n)) & 0xF) | (((qh >> (sh + 3)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q1 >> ( 0 + shift_n)) & 0xF) | (((qh >> (sh + 4)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q1 >> ( 8 + shift_n)) & 0xF) | (((qh >> (sh + 5)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q1 >> (16 + shift_n)) & 0xF) | (((qh >> (sh + 6)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q1 >> (24 + shift_n)) & 0xF) | (((qh >> (sh + 7)) & 1) << 4)) - 16)
+                        );
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + h * 8]) = pv;
+                    }
+                } else {
+                    int2 z = {0, 0};
+                    *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16]) = z;
+                    *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + 8]) = z;
+                }
+            }
+            LDS_BARRIER();
+
+            uint32_t warp_r = warp_id * 16;
+            for (uint32_t ks = 0; ks < 64; ks += 16) {
+                int2 b0 = *(const __attribute__((address_space(3))) int2*)(&Bs_moe_fp8[(warp_r + lane_row) * 80 + ks + lane_hi]);
+                int2 a0 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[lane_row * 80 + ks + lane_hi]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, acc0);
+                if (n_tile > 16) {
+                    int2 a2 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[(16 + lane_row) * 80 + ks + lane_hi]);
+                    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a2, b0, acc1);
+                }
+            }
+            LDS_BARRIER();
+        }
+
+        uint32_t c_row = row_base + warp_id * 16 + lane_row;
+        if (c_row < out_dim) {
+            for (int j = 0; j < 8; j++) {
+                uint32_t t = (lane_id >> 4) * 8 + j;
+                if (t < n_tile) y_all[((uint64_t)lds_moe_toks[t] * 8 + lds_moe_slots[t]) * out_dim + c_row] = acc0[j];
+                if (t + 16 < n_tile) y_all[((uint64_t)lds_moe_toks[t + 16] * 8 + lds_moe_slots[t + 16]) * out_dim + c_row] = acc1[j];
+            }
+        }
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(128, 128)))
+void moe_grouped_fp8_iq4_nl(const uint8_t* __restrict__ W,
+                            const float* __restrict__ x_all,
+                            const uint32_t* __restrict__ exp_counts,
+                            const uint32_t* __restrict__ exp_offsets,
+                            const uint32_t* __restrict__ pair_tok,
+                            const uint32_t* __restrict__ pair_slot,
+                            float* __restrict__ y_all,
+                            uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane_id = tid & 31;
+    uint32_t lane_row = lane_id & 15;
+    uint32_t lane_hi = (lane_id >> 4) * 8;
+    uint32_t row_base = __builtin_amdgcn_workgroup_id_x() * 64;
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 5;
+    const uint16_t* d_base = (const uint16_t*)(W + ((uint64_t)128 * out_dim * nb) * 16);
+
+    uint32_t r_load = tid >> 1;
+    uint32_t h_load = tid & 1;
+    uint32_t t_load = tid >> 3;
+    uint32_t k_load = (tid & 7) * 4;
+
+    for (uint32_t base = 0; base < count; base += 32) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 32) n_tile = 32;
+        if (tid < n_tile) {
+            lds_moe_toks[tid] = pair_tok[off + base + tid];
+            lds_moe_slots[tid] = pair_slot[off + base + tid];
+        }
+        LDS_BARRIER();
+
+        float8 acc0 = {0,0,0,0,0,0,0,0};
+        float8 acc1 = {0,0,0,0,0,0,0,0};
+        uint32_t row = row_base + r_load;
+        int valid_row = (row < out_dim);
+
+        for (uint32_t b = 0; b < nb; b += 2) {
+            for (uint32_t bk = 0; bk < 2; bk++) {
+                uint32_t bb = b + bk;
+                uint32_t k_off = bk * 32;
+                if (t_load < n_tile) {
+                    float4 xv = *(const float4*)(x_all + ((uint64_t)lds_moe_toks[t_load] * 8 + lds_moe_slots[t_load]) * in_dim + (bb << 5) + k_load);
+                    *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                } else {
+                    *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = 0;
+                }
+                if (n_tile > 16) {
+                    uint32_t t1 = t_load + 16;
+                    if (t1 < n_tile) {
+                        float4 xv = *(const float4*)(x_all + ((uint64_t)lds_moe_toks[t1] * 8 + lds_moe_slots[t1]) * in_dim + (bb << 5) + k_load);
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                    } else {
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = 0;
+                    }
+                }
+
+                if (valid_row) {
+                    uint64_t blk_idx = ((uint64_t)exp_id * out_dim + row) * nb + bb;
+                    float d = fp16_to_f32(d_base[blk_idx]);
+                    uint4 qw4 = *(const uint4*)(W + blk_idx * 16);
+                    uint32_t qwa[4] = { qw4.x, qw4.y, qw4.z, qw4.w };
+                    uint32_t shift_n = h_load * 4;
+                    for (int h = 0; h < 2; h++) {
+                        uint32_t q0 = qwa[h * 2 + 0];
+                        uint32_t q1 = qwa[h * 2 + 1];
+                        int2 pv = cvt_pk_fp8_x8(
+                            d * (float)kvalues_iq4nl[(q0 >> ( 0 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q0 >> ( 8 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q0 >> (16 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q0 >> (24 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q1 >> ( 0 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q1 >> ( 8 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q1 >> (16 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q1 >> (24 + shift_n)) & 0xF]
+                        );
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + h * 8]) = pv;
+                    }
+                } else {
+                    int2 z = {0, 0};
+                    *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16]) = z;
+                    *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + 8]) = z;
+                }
+            }
+            LDS_BARRIER();
+
+            uint32_t warp_r = warp_id * 16;
+            for (uint32_t ks = 0; ks < 64; ks += 16) {
+                int2 b0 = *(const __attribute__((address_space(3))) int2*)(&Bs_moe_fp8[(warp_r + lane_row) * 80 + ks + lane_hi]);
+                int2 a0 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[lane_row * 80 + ks + lane_hi]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, acc0);
+                if (n_tile > 16) {
+                    int2 a2 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[(16 + lane_row) * 80 + ks + lane_hi]);
+                    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a2, b0, acc1);
+                }
+            }
+            LDS_BARRIER();
+        }
+
+        uint32_t c_row = row_base + warp_id * 16 + lane_row;
+        if (c_row < out_dim) {
+            for (int j = 0; j < 8; j++) {
+                uint32_t t = (lane_id >> 4) * 8 + j;
+                if (t < n_tile) y_all[((uint64_t)lds_moe_toks[t] * 8 + lds_moe_slots[t]) * out_dim + c_row] = acc0[j];
+                if (t + 16 < n_tile) y_all[((uint64_t)lds_moe_toks[t + 16] * 8 + lds_moe_slots[t + 16]) * out_dim + c_row] = acc1[j];
+            }
+        }
+    }
+}

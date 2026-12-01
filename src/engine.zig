@@ -261,6 +261,16 @@ pub const PrefillKernels = struct {
     ctrl_prep_prefill_f32: hip.hipFunction_t,
     loop_control_prefill_f32: hip.hipFunction_t,
     deinterleave3_prefill_f32: hip.hipFunction_t,
+    f32_to_fp8_pad: hip.hipFunction_t,
+    dequant_q4_k_fp8: hip.hipFunction_t,
+    dequant_q8_0_fp8: hip.hipFunction_t,
+    dequant_q6_k_fp8: hip.hipFunction_t,
+    gemm_fp8_wmma_prefill: hip.hipFunction_t,
+    gemm_bf16_fp8_wmma_prefill: hip.hipFunction_t,
+    moe_grouped_fp8_iq3_s: hip.hipFunction_t,
+    moe_grouped_fp8_iq3_xxs: hip.hipFunction_t,
+    moe_grouped_fp8_q5_0: hip.hipFunction_t,
+    moe_grouped_fp8_iq4_nl: hip.hipFunction_t,
 
     pub fn load(rt: *const hip.HipRuntime, path: [*:0]const u8) !PrefillKernels {
         var hmod: hip.hipModule_t = null;
@@ -298,6 +308,16 @@ pub const PrefillKernels = struct {
             .ctrl_prep_prefill_f32 = try Kernels.getF(rt, hmod, "ctrl_prep_prefill_f32"),
             .loop_control_prefill_f32 = try Kernels.getF(rt, hmod, "loop_control_prefill_f32"),
             .deinterleave3_prefill_f32 = try Kernels.getF(rt, hmod, "deinterleave3_prefill_f32"),
+            .f32_to_fp8_pad = try Kernels.getF(rt, hmod, "f32_to_fp8_pad"),
+            .dequant_q4_k_fp8 = try Kernels.getF(rt, hmod, "dequant_q4_k_fp8"),
+            .dequant_q8_0_fp8 = try Kernels.getF(rt, hmod, "dequant_q8_0_fp8"),
+            .dequant_q6_k_fp8 = try Kernels.getF(rt, hmod, "dequant_q6_k_fp8"),
+            .gemm_fp8_wmma_prefill = try Kernels.getF(rt, hmod, "gemm_fp8_wmma_prefill"),
+            .gemm_bf16_fp8_wmma_prefill = try Kernels.getF(rt, hmod, "gemm_bf16_fp8_wmma_prefill"),
+            .moe_grouped_fp8_iq3_s = try Kernels.getF(rt, hmod, "moe_grouped_fp8_iq3_s"),
+            .moe_grouped_fp8_iq3_xxs = try Kernels.getF(rt, hmod, "moe_grouped_fp8_iq3_xxs"),
+            .moe_grouped_fp8_q5_0 = try Kernels.getF(rt, hmod, "moe_grouped_fp8_q5_0"),
+            .moe_grouped_fp8_iq4_nl = try Kernels.getF(rt, hmod, "moe_grouped_fp8_iq4_nl"),
         };
     }
 };
@@ -306,6 +326,7 @@ pub const Engine = struct {
     rt: hip.HipRuntime,
     k: Kernels,
     pk: ?PrefillKernels = null,
+    fp8_prefill: bool = false,
     stream: hip.hipStream_t,
     alloc: std.mem.Allocator,
 
@@ -1417,13 +1438,15 @@ pub const Engine = struct {
             var k_arg = in_dim;
             var args = [_]?*anyopaque{ @ptrCast(&a_arg), @ptrCast(&b_arg), @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&n_arg), @ptrCast(&k_arg) };
             if (M >= 16) {
-                try self.rt.launch(pk.gemm_bf16_wmma_prefill, (out_dim + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, 0, self.stream, &args);
+                const f = if (self.fp8_prefill) pk.gemm_bf16_fp8_wmma_prefill else pk.gemm_bf16_wmma_prefill;
+                try self.rt.launch(f, (out_dim + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, 0, self.stream, &args);
             } else {
                 try self.rt.launch(pk.gemm_f32_prefill, out_dim, M, 1, 64, 1, 1, 0, self.stream, &args);
             }
             return;
         }
-        // Dequantize W -> d_w_f16
+        const use_fp8 = self.fp8_prefill and M >= 16;
+        // Dequantize W -> d_w_f16 (FP16 or FP8)
         {
             var w_arg = w;
             var o_arg = self.d_w_f16;
@@ -1432,13 +1455,13 @@ pub const Engine = struct {
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&o_arg), @ptrCast(&n_arg), @ptrCast(&k_arg) };
             if (wtype == .Q4_K) {
                 const nb = in_dim >> 8;
-                try self.rt.launch(pk.dequant_q4_k_f16, (out_dim * nb + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                try self.rt.launch(if (use_fp8) pk.dequant_q4_k_fp8 else pk.dequant_q4_k_f16, (out_dim * nb + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
             } else if (wtype == .Q6_K) {
                 const nb = in_dim >> 8;
-                try self.rt.launch(pk.dequant_q6_k_f16, (out_dim * nb + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                try self.rt.launch(if (use_fp8) pk.dequant_q6_k_fp8 else pk.dequant_q6_k_f16, (out_dim * nb + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
             } else if (wtype == .Q8_0) {
                 const nb = in_dim >> 5;
-                try self.rt.launch(pk.dequant_q8_0_f16, (out_dim * nb + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                try self.rt.launch(if (use_fp8) pk.dequant_q8_0_fp8 else pk.dequant_q8_0_f16, (out_dim * nb + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
             } else return error.UnsupportedPrefillGemmType;
         }
         // Convert x -> d_a_f16 padded to multiple of 64
@@ -1450,7 +1473,11 @@ pub const Engine = struct {
             var mp_arg = M_pad;
             var k_arg = in_dim;
             var args = [_]?*anyopaque{ @ptrCast(&s_arg), @ptrCast(&d_arg), @ptrCast(&m_arg), @ptrCast(&mp_arg), @ptrCast(&k_arg) };
-            try self.rt.launch(pk.f32_to_f16_pad, (M_pad * in_dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            if (use_fp8) {
+                try self.rt.launch(pk.f32_to_fp8_pad, (M_pad * in_dim / 4 + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            } else {
+                try self.rt.launch(pk.f32_to_f16_pad, (M_pad * in_dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
         }
         // Wave32 WMMA GEMM
         {
@@ -1461,7 +1488,7 @@ pub const Engine = struct {
             var n_arg = out_dim;
             var k_arg = in_dim;
             var args = [_]?*anyopaque{ @ptrCast(&a_arg), @ptrCast(&b_arg), @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&n_arg), @ptrCast(&k_arg) };
-            try self.rt.launch(pk.gemm_f16_wmma_prefill, (out_dim + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, 0, self.stream, &args);
+            try self.rt.launch(if (use_fp8) pk.gemm_fp8_wmma_prefill else pk.gemm_f16_wmma_prefill, (out_dim + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, 0, self.stream, &args);
         }
     }
 
@@ -1956,7 +1983,10 @@ pub const Engine = struct {
             var i_arg = dim;
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&cnt_arg), @ptrCast(&off_arg), @ptrCast(&pt_arg), @ptrCast(&ps_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
             if (M >= 16) {
-                const ffn_gu_func = if (lw.ffn_gate_up_type == .IQ3_S) pk.moe_grouped_wmma_iq3_s else pk.moe_grouped_wmma_iq3_xxs;
+                const ffn_gu_func = if (self.fp8_prefill)
+                    (if (lw.ffn_gate_up_type == .IQ3_S) pk.moe_grouped_fp8_iq3_s else pk.moe_grouped_fp8_iq3_xxs)
+                else
+                    (if (lw.ffn_gate_up_type == .IQ3_S) pk.moe_grouped_wmma_iq3_s else pk.moe_grouped_wmma_iq3_xxs);
                 try self.rt.launch(ffn_gu_func, (o_arg + 63) / 64, N_EXPERT, 1, 128, 1, 1, 0, self.stream, &args);
             } else {
                 const ffn_gu_func = if (lw.ffn_gate_up_type == .IQ3_S) self.k.moe_grouped_m4_iq3_s else self.k.moe_grouped_m4_iq3_xxs;
@@ -1984,7 +2014,10 @@ pub const Engine = struct {
             var i_arg = self.n_ff_exp;
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&cnt_arg), @ptrCast(&off_arg), @ptrCast(&pt_arg), @ptrCast(&ps_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
             if (M >= 16) {
-                const ffn_dn_func = if (lw.ffn_down_type == .Q5_0) pk.moe_grouped_wmma_q5_0 else pk.moe_grouped_wmma_iq4_nl;
+                const ffn_dn_func = if (self.fp8_prefill)
+                    (if (lw.ffn_down_type == .Q5_0) pk.moe_grouped_fp8_q5_0 else pk.moe_grouped_fp8_iq4_nl)
+                else
+                    (if (lw.ffn_down_type == .Q5_0) pk.moe_grouped_wmma_q5_0 else pk.moe_grouped_wmma_iq4_nl);
                 try self.rt.launch(ffn_dn_func, (dim + 63) / 64, N_EXPERT, 1, 128, 1, 1, 0, self.stream, &args);
             } else {
                 const ffn_dn_func = if (lw.ffn_down_type == .Q5_0) self.k.moe_grouped_m4_q5_0 else self.k.moe_grouped_m4_iq4_nl;

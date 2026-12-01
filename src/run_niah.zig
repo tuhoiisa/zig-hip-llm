@@ -79,9 +79,18 @@ pub fn main(init: std.process.Init) !void {
     var target_ctx: usize = 8192;
     var depth_pct: usize = 50;
     var passkey: []const u8 = "839247";
-    if (args_it.next()) |a1| target_ctx = try std.fmt.parseInt(usize, a1, 10);
-    if (args_it.next()) |a2| depth_pct = try std.fmt.parseInt(usize, a2, 10);
-    if (args_it.next()) |a3| passkey = a3;
+    var use_fp8 = false;
+    var pos_idx: usize = 0;
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--fp8-prefill")) {
+            use_fp8 = true;
+        } else {
+            if (pos_idx == 0) target_ctx = try std.fmt.parseInt(usize, arg, 10)
+            else if (pos_idx == 1) depth_pct = try std.fmt.parseInt(usize, arg, 10)
+            else if (pos_idx == 2) passkey = arg;
+            pos_idx += 1;
+        }
+    }
 
     const model_path = "models/Inkling-2-Mini-APEX-I-MiniPlus-V2.1.gguf";
     const dec_hsaco = "kernels/inkling_decode.hsaco";
@@ -93,8 +102,11 @@ pub fn main(init: std.process.Init) !void {
 
     var eng = try engine.Engine.init(alloc, model_path, dec_hsaco, 262144);
     try eng.initPrefill(pre_hsaco);
+    eng.fp8_prefill = use_fp8;
     const vram_mib = try eng.vramUsedMiB();
-    std.debug.print("Loaded | VRAM: {d} MiB (cap 15565 MiB)\n", .{vram_mib});
+    std.debug.print("Loaded ({s}) | VRAM: {d} MiB (cap 15565 MiB)\n", .{
+        if (use_fp8) "FP8" else "FP16", vram_mib,
+    });
 
     const ok = try runNiahTest(alloc, &eng, &tok, target_ctx, depth_pct, passkey);
     if (!ok) std.process.exit(1);
