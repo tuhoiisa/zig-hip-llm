@@ -88,16 +88,26 @@ pub const Kernels = struct {
     moe_grouped_m4_q5_0: hip.hipFunction_t,
     moe_grouped_m4_iq4_nl: hip.hipFunction_t,
     rmsnorm_f32: hip.hipFunction_t,
+    rmsnorm3_f32: hip.hipFunction_t,
+    rmsnorm3_m4_f32: hip.hipFunction_t,
     clip_l2_f32: hip.hipFunction_t,
     mix_attn_f32: hip.hipFunction_t,
     mix_attn_fused_f32: hip.hipFunction_t,
     shortconv_decode_f32: hip.hipFunction_t,
+    shortconv_kv_decode_f32: hip.hipFunction_t,
     moe_router_topk_f32: hip.hipFunction_t,
+    qkv_r_post_f32: hip.hipFunction_t,
+    qkv_r_post_m4_f32: hip.hipFunction_t,
     situ_mul_f32: hip.hipFunction_t,
     moe_reduce_f32: hip.hipFunction_t,
+    moe_reduce_shortconv_f32: hip.hipFunction_t,
     vec_add_f32: hip.hipFunction_t,
     vec_mul_sigmoid_f32: hip.hipFunction_t,
     loop_control_f32: hip.hipFunction_t,
+    ctrl_down_norm_f32: hip.hipFunction_t,
+    loop_control_apply_f32: hip.hipFunction_t,
+    ctrl_down_norm_m4_f32: hip.hipFunction_t,
+    loop_control_apply_m4_f32: hip.hipFunction_t,
     logit_softcap_f32: hip.hipFunction_t,
     kv_store_f16: hip.hipFunction_t,
     attn_rel_decode_f32: hip.hipFunction_t,
@@ -129,16 +139,26 @@ pub const Kernels = struct {
             .moe_gemv_q5_0_batch = try getF(rt, hmod, "moe_gemv_q5_0_batch"),
             .moe_gemv_iq4_nl_batch = try getF(rt, hmod, "moe_gemv_iq4_nl_batch"),
             .rmsnorm_f32 = try getF(rt, hmod, "rmsnorm_f32"),
+            .rmsnorm3_f32 = try getF(rt, hmod, "rmsnorm3_f32"),
+            .rmsnorm3_m4_f32 = try getF(rt, hmod, "rmsnorm3_m4_f32"),
             .clip_l2_f32 = try getF(rt, hmod, "clip_l2_f32"),
             .mix_attn_f32 = try getF(rt, hmod, "mix_attn_f32"),
             .mix_attn_fused_f32 = try getF(rt, hmod, "mix_attn_fused_f32"),
             .shortconv_decode_f32 = try getF(rt, hmod, "shortconv_decode_f32"),
+            .shortconv_kv_decode_f32 = try getF(rt, hmod, "shortconv_kv_decode_f32"),
             .moe_router_topk_f32 = try getF(rt, hmod, "moe_router_topk_f32"),
+            .qkv_r_post_f32 = try getF(rt, hmod, "qkv_r_post_f32"),
+            .qkv_r_post_m4_f32 = try getF(rt, hmod, "qkv_r_post_m4_f32"),
             .situ_mul_f32 = try getF(rt, hmod, "situ_mul_f32"),
             .moe_reduce_f32 = try getF(rt, hmod, "moe_reduce_f32"),
+            .moe_reduce_shortconv_f32 = try getF(rt, hmod, "moe_reduce_shortconv_f32"),
             .vec_add_f32 = try getF(rt, hmod, "vec_add_f32"),
             .vec_mul_sigmoid_f32 = try getF(rt, hmod, "vec_mul_sigmoid_f32"),
             .loop_control_f32 = try getF(rt, hmod, "loop_control_f32"),
+            .ctrl_down_norm_f32 = try getF(rt, hmod, "ctrl_down_norm_f32"),
+            .loop_control_apply_f32 = try getF(rt, hmod, "loop_control_apply_f32"),
+            .ctrl_down_norm_m4_f32 = try getF(rt, hmod, "ctrl_down_norm_m4_f32"),
+            .loop_control_apply_m4_f32 = try getF(rt, hmod, "loop_control_apply_m4_f32"),
             .logit_softcap_f32 = try getF(rt, hmod, "logit_softcap_f32"),
             .kv_store_f16 = try getF(rt, hmod, "kv_store_f16"),
             .attn_rel_decode_f32 = try getF(rt, hmod, "attn_rel_decode_f32"),
@@ -595,23 +615,29 @@ pub const Engine = struct {
 
     fn launchControl(self: *Engine, cur: ?*anyopaque, msg: ?*anyopaque, lp: *const LoopWeights, ctrl: usize, out: ?*anyopaque) !void {
         const dim = self.n_embd;
-        // rmsnorm(cur) -> d_ctrl_cat[0..dim], rmsnorm(msg) -> d_ctrl_cat[dim..2*dim]
-        try self.launchRmsNorm(cur, null, self.d_ctrl_cat, 1, dim);
-        const cat_hi: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_ctrl_cat.?) + dim * 4);
-        try self.launchRmsNorm(msg, null, cat_hi, 1, dim);
-
-        try self.launchGemv(lp.ctrl_down[ctrl], lp.ctrl_down_type[ctrl], self.d_ctrl_cat, self.d_ctrl_gate, self.loop_rank, 2 * dim);
-        try self.launchGemv(lp.ctrl_gain[ctrl], lp.ctrl_gain_type[ctrl], self.d_ctrl_gate, self.d_ctrl_gain, dim, self.loop_rank);
-        try self.launchGemv(lp.ctrl_forget[ctrl], lp.ctrl_forget_type[ctrl], self.d_ctrl_gate, self.d_ctrl_forget, dim, self.loop_rank);
-
-        var c_arg = cur;
-        var m_arg = msg;
-        var g_arg = self.d_ctrl_gain;
-        var f_arg = self.d_ctrl_forget;
-        var o_arg = out;
-        var n_arg = dim;
-        var args = [_]?*anyopaque{ @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&g_arg), @ptrCast(&f_arg), @ptrCast(&o_arg), @ptrCast(&n_arg) };
-        try self.rt.launch(self.k.loop_control_f32, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        // Fused rmsnorm(cur) + rmsnorm(msg) + ctrl_down (64 x 4608) -> d_ctrl_gate[64]
+        {
+            var w_arg = lp.ctrl_down[ctrl];
+            var c_arg = cur;
+            var m_arg = msg;
+            var g_arg = self.d_ctrl_gate;
+            var d_arg = dim;
+            var eps_arg = self.rms_eps;
+            var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&g_arg), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+            try self.rt.launch(self.k.ctrl_down_norm_f32, self.loop_rank, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        // Fused ctrl_gain + ctrl_forget + loop_control_f32 -> out
+        {
+            var wg_arg = lp.ctrl_gain[ctrl];
+            var wf_arg = lp.ctrl_forget[ctrl];
+            var g_arg = self.d_ctrl_gate;
+            var c_arg = cur;
+            var m_arg = msg;
+            var o_arg = out;
+            var d_arg = dim;
+            var args = [_]?*anyopaque{ @ptrCast(&wg_arg), @ptrCast(&wf_arg), @ptrCast(&g_arg), @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&o_arg), @ptrCast(&d_arg) };
+            try self.rt.launch(self.k.loop_control_apply_f32, (dim + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
     }
 
     fn launchShortConv(self: *Engine, cur: ?*anyopaque, weight: ?*anyopaque, dyn: ?*anyopaque, hist: ?*anyopaque, res_add: ?*anyopaque, out: ?*anyopaque, n_channels: u32, n_heads: u32) !void {
@@ -674,21 +700,29 @@ pub const Engine = struct {
         }
 
         if (swa) {
-            try self.launchRmsNorm(inp_q, lw.attn_norm, self.d_inp_q, 1, dim);
-            inp_q = self.d_inp_q;
             if (lp != null) {
-                try self.launchRmsNorm(inp_k, lw.attn_norm, self.d_inp_k, 1, dim);
-                try self.launchRmsNorm(inp_v, lw.attn_norm, self.d_inp_v, 1, dim);
+                var x0 = inp_q; var w0 = lw.attn_norm; var y0 = self.d_inp_q;
+                var x1 = inp_k; var w1 = lw.attn_norm; var y1 = self.d_inp_k;
+                var x2 = inp_v; var w2 = lw.attn_norm; var y2 = self.d_inp_v;
+                var d_arg = dim; var eps_arg = self.rms_eps;
+                var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+                try self.rt.launch(self.k.rmsnorm3_f32, 3, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                inp_q = self.d_inp_q;
                 inp_k = self.d_inp_k;
                 inp_v = self.d_inp_v;
             } else {
+                try self.launchRmsNorm(inp_q, lw.attn_norm, self.d_inp_q, 1, dim);
+                inp_q = self.d_inp_q;
                 inp_k = self.d_inp_q;
                 inp_v = self.d_inp_q;
             }
         } else {
-            try self.launchRmsNorm(inp_q, lw.attn_q_inp_norm, self.d_inp_q, 1, dim);
-            try self.launchRmsNorm(inp_k, lw.attn_k_inp_norm, self.d_inp_k, 1, dim);
-            try self.launchRmsNorm(inp_v, lw.attn_v_inp_norm, self.d_inp_v, 1, dim);
+            var x0 = inp_q; var w0 = lw.attn_q_inp_norm; var y0 = self.d_inp_q;
+            var x1 = inp_k; var w1 = lw.attn_k_inp_norm; var y1 = self.d_inp_k;
+            var x2 = inp_v; var w2 = lw.attn_v_inp_norm; var y2 = self.d_inp_v;
+            var d_arg = dim; var eps_arg = self.rms_eps;
+            var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+            try self.rt.launch(self.k.rmsnorm3_f32, 3, 1, 1, 256, 1, 1, 0, self.stream, &args);
             inp_q = self.d_inp_q;
             inp_k = self.d_inp_k;
             inp_v = self.d_inp_v;
@@ -708,41 +742,41 @@ pub const Engine = struct {
         const hist_ao: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + 2 * kv_dim * 3 * 4);
         const hist_fo: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + (2 * kv_dim + dim) * 3 * 4);
 
-        try self.launchShortConv(self.d_k, lw.attn_k_conv, if (swa) null else self.d_k_dyn, hist_k, null, self.d_k_conv, kv_dim, self.n_head_kv);
-        try self.launchShortConv(self.d_v, lw.attn_v_conv, if (swa) null else self.d_v_dyn, hist_v, null, self.d_v_conv, kv_dim, self.n_head_kv);
+        {
+            var ck_arg = self.d_k; var wk_arg = lw.attn_k_conv; var dk_arg: ?*anyopaque = if (swa) null else self.d_k_dyn; var hk_arg = hist_k; var ok_arg = self.d_k_conv;
+            var cv_arg = self.d_v; var wv_arg = lw.attn_v_conv; var dv_arg: ?*anyopaque = if (swa) null else self.d_v_dyn; var hv_arg = hist_v; var ov_arg = self.d_v_conv;
+            var kv_arg = kv_dim; var nh_arg = self.n_head_kv;
+            var args = [_]?*anyopaque{ @ptrCast(&ck_arg), @ptrCast(&wk_arg), @ptrCast(&dk_arg), @ptrCast(&hk_arg), @ptrCast(&ok_arg), @ptrCast(&cv_arg), @ptrCast(&wv_arg), @ptrCast(&dv_arg), @ptrCast(&hv_arg), @ptrCast(&ov_arg), @ptrCast(&kv_arg), @ptrCast(&nh_arg) };
+            try self.rt.launch(self.k.shortconv_kv_decode_f32, 2 * ((kv_dim + 255) / 256), 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
 
         try self.launchGemv(lw.attn_rel, lw.attn_rel_type, inp_q, self.d_r, self.n_head * self.n_rel, dim);
         try self.launchGemv(lw.attn_sink_proj, lw.attn_sink_proj_type, inp_q, self.d_sinks, self.n_head, dim);
 
-        // Clip Q, K, R (with fused tau_ptr for full-attn!) and RMSNorm V
+        // Fused Clip Q, K, R (with tau_ptr for full-attn) and RMSNorm V
         const tau_ptr: ?*anyopaque = if (swa) null else self.d_tau;
         {
             var q_arg = self.d_q;
             var qc_arg = lw.attn_q_clip;
-            var d_arg = self.head_dim;
-            var th_arg = self.qk_clip;
-            var tp_arg = tau_ptr;
-            var args = [_]?*anyopaque{ @ptrCast(&q_arg), @ptrCast(&qc_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&tp_arg) };
-            try self.rt.launch(self.k.clip_l2_f32, self.n_head, 1, 1, 256, 1, 1, 0, self.stream, &args);
-        }
-        {
             var k_arg = self.d_k_conv;
-            var null_p: ?*anyopaque = null;
-            var d_arg = self.head_dim;
-            var th_arg = self.qk_clip;
-            var tp_arg: ?*anyopaque = null;
-            var args = [_]?*anyopaque{ @ptrCast(&k_arg), @ptrCast(&null_p), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&tp_arg) };
-            try self.rt.launch(self.k.clip_l2_f32, self.n_head_kv, 1, 1, 256, 1, 1, 0, self.stream, &args);
-        }
-        try self.launchRmsNorm(self.d_v_conv, null, self.d_v_conv, self.n_head_kv, self.head_dim);
-        {
+            var v_arg = self.d_v_conv;
             var r_arg = self.d_r;
             var rc_arg = lw.attn_rel_clip;
-            var d_arg = self.n_rel;
-            var th_arg = self.rel_clip;
             var tp_arg = tau_ptr;
-            var args = [_]?*anyopaque{ @ptrCast(&r_arg), @ptrCast(&rc_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&tp_arg) };
-            try self.rt.launch(self.k.clip_l2_f32, self.n_head, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            var nh_arg = self.n_head;
+            var nhkv_arg = self.n_head_kv;
+            var hd_arg = self.head_dim;
+            var nr_arg = self.n_rel;
+            var qkc_arg = self.qk_clip;
+            var rc_thr_arg = self.rel_clip;
+            var eps_arg = self.rms_eps;
+            var args = [_]?*anyopaque{
+                @ptrCast(&q_arg), @ptrCast(&qc_arg), @ptrCast(&k_arg), @ptrCast(&v_arg),
+                @ptrCast(&r_arg), @ptrCast(&rc_arg), @ptrCast(&tp_arg),
+                @ptrCast(&nh_arg), @ptrCast(&nhkv_arg), @ptrCast(&hd_arg), @ptrCast(&nr_arg),
+                @ptrCast(&qkc_arg), @ptrCast(&rc_thr_arg), @ptrCast(&eps_arg),
+            };
+            try self.rt.launch(self.k.qkv_r_post_f32, 2 * self.n_head + 2 * self.n_head_kv, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
 
         // KV store (FP16 for SWA, Q4_0 for Full-Attention)
@@ -872,16 +906,18 @@ pub const Engine = struct {
             try self.rt.launch(ffn_dn_func, (dim + 3) / 4, TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
         }
 
-        // MoE Reduce + Post-Conv + Residual
+        // Fused MoE Reduce + Post-Conv + Residual
         {
             var eo_arg = self.d_exp_down;
             var ew_arg = self.d_exp_weights;
-            var o_arg = self.d_ffn_proj;
+            var w_arg = lw.ffn_post_conv;
+            var h_arg = hist_fo;
+            var r_arg = self.d_ffn_inp;
+            var o_arg = self.d_cur;
             var d_arg = dim;
-            var args = [_]?*anyopaque{ @ptrCast(&eo_arg), @ptrCast(&ew_arg), @ptrCast(&o_arg), @ptrCast(&d_arg) };
-            try self.rt.launch(self.k.moe_reduce_f32, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            var args = [_]?*anyopaque{ @ptrCast(&eo_arg), @ptrCast(&ew_arg), @ptrCast(&w_arg), @ptrCast(&h_arg), @ptrCast(&r_arg), @ptrCast(&o_arg), @ptrCast(&d_arg) };
+            try self.rt.launch(self.k.moe_reduce_shortconv_f32, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
-        try self.launchShortConv(self.d_ffn_proj, lw.ffn_post_conv, null, hist_fo, self.d_ffn_inp, self.d_cur, dim, 1);
     }
 
     fn captureDecodeGraph(self: *Engine) !void {
@@ -1159,6 +1195,34 @@ pub const Engine = struct {
         const pk = &self.pk.?;
         const dim = self.n_embd;
         const c_u32: u32 = @intCast(ctrl);
+        if (M <= 4 and lp.ctrl_down_type[ctrl] == .F32 and lp.ctrl_gain_type[ctrl] == .F32 and lp.ctrl_forget_type[ctrl] == .F32) {
+            {
+                var w_arg = lp.ctrl_down[ctrl];
+                var c_arg = cur;
+                var m_arg = msg;
+                var g_arg = self.d_p_ctrl_gate;
+                var ms_arg = msg_stride;
+                var ctrl_arg = c_u32;
+                var d_arg = dim;
+                var eps_arg = self.rms_eps;
+                var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&g_arg), @ptrCast(&ms_arg), @ptrCast(&ctrl_arg), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+                try self.rt.launch(self.k.ctrl_down_norm_m4_f32, self.loop_rank, M, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var wg_arg = lp.ctrl_gain[ctrl];
+                var wf_arg = lp.ctrl_forget[ctrl];
+                var g_arg = self.d_p_ctrl_gate;
+                var c_arg = cur;
+                var m_arg = msg;
+                var o_arg = out;
+                var ms_arg = msg_stride;
+                var ctrl_arg = c_u32;
+                var d_arg = dim;
+                var args = [_]?*anyopaque{ @ptrCast(&wg_arg), @ptrCast(&wf_arg), @ptrCast(&g_arg), @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&o_arg), @ptrCast(&ms_arg), @ptrCast(&ctrl_arg), @ptrCast(&d_arg) };
+                try self.rt.launch(self.k.loop_control_apply_m4_f32, (dim + 31) / 32, M, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            return;
+        }
         {
             var c_arg = cur;
             var m_arg = msg;
@@ -1255,6 +1319,16 @@ pub const Engine = struct {
                 inp_k = self.d_p_inp_q;
                 inp_v = self.d_p_inp_q;
             }
+        } else if (M <= 4) {
+            var x0 = inp_q; var w0 = lw.attn_q_inp_norm; var y0 = self.d_p_inp_q;
+            var x1 = inp_k; var w1 = lw.attn_k_inp_norm; var y1 = self.d_p_inp_k;
+            var x2 = inp_v; var w2 = lw.attn_v_inp_norm; var y2 = self.d_p_inp_v;
+            var d_arg = dim; var eps_arg = self.rms_eps;
+            var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+            try self.rt.launch(self.k.rmsnorm3_m4_f32, 3, M, 1, 256, 1, 1, 0, self.stream, &args);
+            inp_q = self.d_p_inp_q;
+            inp_k = self.d_p_inp_k;
+            inp_v = self.d_p_inp_v;
         } else {
             try self.launchRmsNorm(inp_q, lw.attn_q_inp_norm, self.d_p_inp_q, M, dim);
             try self.launchRmsNorm(inp_k, lw.attn_k_inp_norm, self.d_p_inp_k, M, dim);
@@ -1321,45 +1395,72 @@ pub const Engine = struct {
         // Clip Q, K, R + RMSNorm V
         const apply_tau: u32 = if (swa) 0 else 1;
         const inv_f: f32 = 1.0 / self.log_scale_floor;
-        {
-            var x_arg = self.d_p_q;
-            var s_arg = lw.attn_q_clip;
-            var nh_arg = self.n_head;
-            var d_arg = self.head_dim;
-            var th_arg = self.qk_clip;
+        if (M <= 4) {
+            var q_arg = self.d_p_q;
+            var qc_arg = lw.attn_q_clip;
+            var k_arg = self.d_p_k_conv;
+            var v_arg = self.d_p_v_conv;
+            var r_arg = self.d_p_r;
+            var rc_arg = lw.attn_rel_clip;
             var at_arg = apply_tau;
             var ps_arg = self.d_pos;
             var if_arg = inv_f;
             var al_arg = self.log_scale_alpha;
-            var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&s_arg), @ptrCast(&nh_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&at_arg), @ptrCast(&ps_arg), @ptrCast(&if_arg), @ptrCast(&al_arg) };
-            try self.rt.launch(pk.clip_l2_prefill_f32, self.n_head, M, 1, 256, 1, 1, 0, self.stream, &args);
-        }
-        {
-            var x_arg = self.d_p_k_conv;
-            var s_arg: ?*anyopaque = null;
-            var nh_arg = self.n_head_kv;
-            var d_arg = self.head_dim;
-            var th_arg = self.qk_clip;
-            var at_arg: u32 = 0;
-            var ps_arg = self.d_pos;
-            var if_arg = inv_f;
-            var al_arg = self.log_scale_alpha;
-            var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&s_arg), @ptrCast(&nh_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&at_arg), @ptrCast(&ps_arg), @ptrCast(&if_arg), @ptrCast(&al_arg) };
-            try self.rt.launch(pk.clip_l2_prefill_f32, self.n_head_kv, M, 1, 256, 1, 1, 0, self.stream, &args);
-        }
-        try self.launchRmsNorm(self.d_p_v_conv, null, self.d_p_v_conv, M * self.n_head_kv, self.head_dim);
-        {
-            var x_arg = self.d_p_r;
-            var s_arg = lw.attn_rel_clip;
             var nh_arg = self.n_head;
-            var d_arg = self.n_rel;
-            var th_arg = self.rel_clip;
-            var at_arg = apply_tau;
-            var ps_arg = self.d_pos;
-            var if_arg = inv_f;
-            var al_arg = self.log_scale_alpha;
-            var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&s_arg), @ptrCast(&nh_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&at_arg), @ptrCast(&ps_arg), @ptrCast(&if_arg), @ptrCast(&al_arg) };
-            try self.rt.launch(pk.clip_l2_prefill_f32, self.n_head, M, 1, 256, 1, 1, 0, self.stream, &args);
+            var nhkv_arg = self.n_head_kv;
+            var hd_arg = self.head_dim;
+            var nr_arg = self.n_rel;
+            var qkc_arg = self.qk_clip;
+            var rc_thr_arg = self.rel_clip;
+            var eps_arg = self.rms_eps;
+            var args = [_]?*anyopaque{
+                @ptrCast(&q_arg), @ptrCast(&qc_arg), @ptrCast(&k_arg), @ptrCast(&v_arg),
+                @ptrCast(&r_arg), @ptrCast(&rc_arg), @ptrCast(&at_arg), @ptrCast(&ps_arg),
+                @ptrCast(&if_arg), @ptrCast(&al_arg), @ptrCast(&nh_arg), @ptrCast(&nhkv_arg),
+                @ptrCast(&hd_arg), @ptrCast(&nr_arg), @ptrCast(&qkc_arg), @ptrCast(&rc_thr_arg), @ptrCast(&eps_arg),
+            };
+            try self.rt.launch(self.k.qkv_r_post_m4_f32, 2 * self.n_head + 2 * self.n_head_kv, M, 1, 256, 1, 1, 0, self.stream, &args);
+        } else {
+            {
+                var x_arg = self.d_p_q;
+                var s_arg = lw.attn_q_clip;
+                var nh_arg = self.n_head;
+                var d_arg = self.head_dim;
+                var th_arg = self.qk_clip;
+                var at_arg = apply_tau;
+                var ps_arg = self.d_pos;
+                var if_arg = inv_f;
+                var al_arg = self.log_scale_alpha;
+                var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&s_arg), @ptrCast(&nh_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&at_arg), @ptrCast(&ps_arg), @ptrCast(&if_arg), @ptrCast(&al_arg) };
+                try self.rt.launch(pk.clip_l2_prefill_f32, self.n_head, M, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var x_arg = self.d_p_k_conv;
+                var s_arg: ?*anyopaque = null;
+                var nh_arg = self.n_head_kv;
+                var d_arg = self.head_dim;
+                var th_arg = self.qk_clip;
+                var at_arg: u32 = 0;
+                var ps_arg = self.d_pos;
+                var if_arg = inv_f;
+                var al_arg = self.log_scale_alpha;
+                var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&s_arg), @ptrCast(&nh_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&at_arg), @ptrCast(&ps_arg), @ptrCast(&if_arg), @ptrCast(&al_arg) };
+                try self.rt.launch(pk.clip_l2_prefill_f32, self.n_head_kv, M, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            try self.launchRmsNorm(self.d_p_v_conv, null, self.d_p_v_conv, M * self.n_head_kv, self.head_dim);
+            {
+                var x_arg = self.d_p_r;
+                var s_arg = lw.attn_rel_clip;
+                var nh_arg = self.n_head;
+                var d_arg = self.n_rel;
+                var th_arg = self.rel_clip;
+                var at_arg = apply_tau;
+                var ps_arg = self.d_pos;
+                var if_arg = inv_f;
+                var al_arg = self.log_scale_alpha;
+                var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&s_arg), @ptrCast(&nh_arg), @ptrCast(&d_arg), @ptrCast(&th_arg), @ptrCast(&at_arg), @ptrCast(&ps_arg), @ptrCast(&if_arg), @ptrCast(&al_arg) };
+                try self.rt.launch(pk.clip_l2_prefill_f32, self.n_head, M, 1, 256, 1, 1, 0, self.stream, &args);
+            }
         }
 
         // Batched KV Store

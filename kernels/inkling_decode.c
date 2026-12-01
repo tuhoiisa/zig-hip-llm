@@ -712,6 +712,76 @@ void rmsnorm_f32(const float* __restrict__ x, const float* __restrict__ w, float
     }
 }
 
+// Fused 3-way RMSNorm: Grid (3, 1, 1), Block (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rmsnorm3_f32(const float* __restrict__ x0, const float* __restrict__ w0, float* __restrict__ y0,
+                  const float* __restrict__ x1, const float* __restrict__ w1, float* __restrict__ y1,
+                  const float* __restrict__ x2, const float* __restrict__ w2, float* __restrict__ y2,
+                  uint32_t dim, float eps) {
+    uint32_t wg = __builtin_amdgcn_workgroup_id_x();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+
+    const float* xr = (wg == 0) ? x0 : ((wg == 1) ? x1 : x2);
+    const float* wr = (wg == 0) ? w0 : ((wg == 1) ? w1 : w2);
+    float* yr = (wg == 0) ? y0 : ((wg == 1) ? y1 : y2);
+
+    float ss = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 256) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    ss = wave64_sum(ss);
+    if (lane == 0) lds_red[warp] = ss;
+    LDS_BARRIER();
+    if (tid == 0) {
+        lds_red[0] = lds_red[0] + lds_red[1] + lds_red[2] + lds_red[3];
+    }
+    LDS_BARRIER();
+    float scale = 1.0f / __builtin_sqrtf(lds_red[0] / (float)dim + eps);
+    for (uint32_t i = tid; i < dim; i += 256) {
+        yr[i] = xr[i] * scale * wr[i];
+    }
+}
+
+// Batched 3-way RMSNorm for M <= 4: Grid (3, M, 1), Block (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rmsnorm3_m4_f32(const float* __restrict__ x0, const float* __restrict__ w0, float* __restrict__ y0,
+                     const float* __restrict__ x1, const float* __restrict__ w1, float* __restrict__ y1,
+                     const float* __restrict__ x2, const float* __restrict__ w2, float* __restrict__ y2,
+                     uint32_t dim, float eps) {
+    uint32_t wg = __builtin_amdgcn_workgroup_id_x();
+    uint32_t t = __builtin_amdgcn_workgroup_id_y();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+
+    uint64_t off = (uint64_t)t * dim;
+    const float* xr = ((wg == 0) ? x0 : ((wg == 1) ? x1 : x2)) + off;
+    const float* wr = (wg == 0) ? w0 : ((wg == 1) ? w1 : w2);
+    float* yr = ((wg == 0) ? y0 : ((wg == 1) ? y1 : y2)) + off;
+
+    float ss = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 256) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    ss = wave64_sum(ss);
+    if (lane == 0) lds_red[warp] = ss;
+    LDS_BARRIER();
+    if (tid == 0) {
+        lds_red[0] = lds_red[0] + lds_red[1] + lds_red[2] + lds_red[3];
+    }
+    LDS_BARRIER();
+    float scale = 1.0f / __builtin_sqrtf(lds_red[0] / (float)dim + eps);
+    for (uint32_t i = tid; i < dim; i += 256) {
+        yr[i] = xr[i] * scale * wr[i];
+    }
+}
+
 // Clip: optional per-element scale, then L2-norm clamp per row of `dim`
 // Grid: (n_rows, 1, 1), Block: (256, 1, 1)
 __attribute__((amdgpu_kernel))
@@ -945,6 +1015,81 @@ void shortconv_decode_f32(const float* __restrict__ cur, const float* __restrict
     out[c] = res_add ? (res_add[c] + res) : res;
 }
 
+// Fused K + V shortconv decode: Grid (2 * ceil(kv_dim / 256), 1, 1), Block (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void shortconv_kv_decode_f32(const float* __restrict__ cur_k, const float* __restrict__ wk, const float* __restrict__ dyn_k,
+                             float* __restrict__ hist_k, float* __restrict__ out_k,
+                             const float* __restrict__ cur_v, const float* __restrict__ wv, const float* __restrict__ dyn_v,
+                             float* __restrict__ hist_v, float* __restrict__ out_v,
+                             uint32_t kv_dim, uint32_t n_heads) {
+    uint32_t wgs_per_kv = (kv_dim + 255) >> 8;
+    uint32_t wg = __builtin_amdgcn_workgroup_id_x();
+    int is_v = (wg >= wgs_per_kv);
+    uint32_t local_wg = is_v ? (wg - wgs_per_kv) : wg;
+    uint32_t c = local_wg * 256 + __builtin_amdgcn_workitem_id_x();
+    if (c >= kv_dim) return;
+
+    const float* cur = is_v ? cur_v : cur_k;
+    const float* weight = is_v ? wv : wk;
+    const float* dynamic = is_v ? dyn_v : dyn_k;
+    float* history = is_v ? hist_v : hist_k;
+    float* out = is_v ? out_v : out_k;
+
+    float h0 = history[c * 3 + 0];
+    float h1 = history[c * 3 + 1];
+    float h2 = history[c * 3 + 2];
+    float h3 = cur[c];
+
+    history[c * 3 + 0] = h1;
+    history[c * 3 + 1] = h2;
+    history[c * 3 + 2] = h3;
+
+    float conv = weight[c * 4 + 0] * h0 + weight[c * 4 + 1] * h1 +
+                 weight[c * 4 + 2] * h2 + weight[c * 4 + 3] * h3;
+
+    float res;
+    if (dynamic) {
+        uint32_t head_dim = kv_dim / n_heads;
+        uint32_t h = c / head_dim;
+        conv += dynamic[h * 4 + 0] * h3 + dynamic[h * 4 + 1] * h2 +
+                dynamic[h * 4 + 2] * h1 + dynamic[h * 4 + 3] * h0;
+        res = (h3 + conv) * (1.0f / 3.0f);
+    } else {
+        res = (h3 + conv) * 0.4472135955f;
+    }
+    out[c] = res;
+}
+
+// Fused MoE weighted reduction + FFN post shortconv + residual add
+// Grid: (ceil(dim / 256), 1, 1), Block: (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void moe_reduce_shortconv_f32(const float* __restrict__ exp_outs, const float* __restrict__ exp_weights,
+                              const float* __restrict__ weight, float* __restrict__ history,
+                              const float* __restrict__ res_add, float* __restrict__ out, uint32_t dim) {
+    uint32_t c = __builtin_amdgcn_workgroup_id_x() * 256 + __builtin_amdgcn_workitem_id_x();
+    if (c >= dim) return;
+
+    float h3 = 0.0f;
+    for (int k = 0; k < 8; k++) {
+        h3 += exp_weights[k] * exp_outs[(uint64_t)k * dim + c];
+    }
+
+    float h0 = history[c * 3 + 0];
+    float h1 = history[c * 3 + 1];
+    float h2 = history[c * 3 + 2];
+
+    history[c * 3 + 0] = h1;
+    history[c * 3 + 1] = h2;
+    history[c * 3 + 2] = h3;
+
+    float conv = weight[c * 4 + 0] * h0 + weight[c * 4 + 1] * h1 +
+                 weight[c * 4 + 2] * h2 + weight[c * 4 + 3] * h3;
+    float res = (h3 + conv) * 0.4472135955f;
+    out[c] = res_add[c] + res;
+}
+
 // MoE Router Top-K (n_expert = 128, top_k = 8) on GPU in 1 Wave64!
 // logits[128], bias[128], out_ids[8], out_weights[8]
 static __attribute__((address_space(3), loader_uninitialized)) float lds_s[128];
@@ -989,6 +1134,144 @@ void moe_router_topk_f32(const float* __restrict__ logits, const float* __restri
         for (int k = 0; k < 8; k++) {
             out_weights[k] *= inv;
         }
+    }
+}
+
+// Fused Q/K/R clip_l2 + V rmsnorm
+// Grid: (n_head + 2*n_head_kv + n_head, 1, 1) = (64, 1, 1), Block: (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qkv_r_post_f32(float* __restrict__ Q, const float* __restrict__ qc,
+                    float* __restrict__ K, float* __restrict__ V,
+                    float* __restrict__ R, const float* __restrict__ rc,
+                    const float* __restrict__ tau_ptr,
+                    uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim, uint32_t n_rel,
+                    float qk_clip, float rel_clip, float eps) {
+    uint32_t wg = __builtin_amdgcn_workgroup_id_x();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+
+    float* xr;
+    const float* scale_vec = 0;
+    uint32_t dim;
+    uint32_t row;
+    int is_v = 0;
+    float threshold = 0.0f;
+    float tau_mul = 1.0f;
+
+    if (wg < n_head) {
+        row = wg; xr = Q + (uint64_t)row * head_dim; scale_vec = qc; dim = head_dim;
+        threshold = qk_clip; if (tau_ptr) tau_mul = *tau_ptr;
+    } else if (wg < n_head + n_head_kv) {
+        row = wg - n_head; xr = K + (uint64_t)row * head_dim; dim = head_dim;
+        threshold = qk_clip;
+    } else if (wg < n_head + 2 * n_head_kv) {
+        row = wg - n_head - n_head_kv; xr = V + (uint64_t)row * head_dim; dim = head_dim;
+        is_v = 1;
+    } else {
+        row = wg - n_head - 2 * n_head_kv; xr = R + (uint64_t)row * n_rel; scale_vec = rc; dim = n_rel;
+        threshold = rel_clip; if (tau_ptr) tau_mul = *tau_ptr;
+    }
+
+    float ss = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 256) {
+        float v = xr[i];
+        if (scale_vec) {
+            v *= scale_vec[row * dim + i];
+            xr[i] = v;
+        }
+        ss += v * v;
+    }
+    ss = wave64_sum(ss);
+    if (lane == 0) lds_red[warp] = ss;
+    LDS_BARRIER();
+    if (tid == 0) {
+        lds_red[0] = lds_red[0] + lds_red[1] + lds_red[2] + lds_red[3];
+    }
+    LDS_BARRIER();
+
+    float factor;
+    if (is_v) {
+        factor = 1.0f / __builtin_sqrtf(lds_red[0] / (float)dim + eps);
+    } else {
+        float norm = __builtin_sqrtf(lds_red[0]);
+        factor = (norm > threshold ? (threshold / norm) : 1.0f) * tau_mul;
+    }
+    for (uint32_t i = tid; i < dim; i += 256) {
+        xr[i] *= factor;
+    }
+}
+
+// Batched Q/K/R clip_l2 + V rmsnorm for M <= 4: Grid (2*n_head + 2*n_head_kv, M, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qkv_r_post_m4_f32(float* __restrict__ Q, const float* __restrict__ qc,
+                       float* __restrict__ K, float* __restrict__ V,
+                       float* __restrict__ R, const float* __restrict__ rc,
+                       uint32_t apply_tau, const uint32_t* __restrict__ pos_ptr, float inv_floor, float alpha,
+                       uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim, uint32_t n_rel,
+                       float qk_clip, float rel_clip, float eps) {
+    uint32_t wg = __builtin_amdgcn_workgroup_id_x();
+    uint32_t t = __builtin_amdgcn_workgroup_id_y();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+
+    float* xr;
+    const float* scale_vec = 0;
+    uint32_t dim;
+    uint32_t row;
+    int is_v = 0;
+    int do_tau = 0;
+    float threshold = 0.0f;
+
+    if (wg < n_head) {
+        row = wg; xr = Q + ((uint64_t)t * n_head + row) * head_dim; scale_vec = qc; dim = head_dim;
+        threshold = qk_clip; do_tau = (int)apply_tau;
+    } else if (wg < n_head + n_head_kv) {
+        row = wg - n_head; xr = K + ((uint64_t)t * n_head_kv + row) * head_dim; dim = head_dim;
+        threshold = qk_clip;
+    } else if (wg < n_head + 2 * n_head_kv) {
+        row = wg - n_head - n_head_kv; xr = V + ((uint64_t)t * n_head_kv + row) * head_dim; dim = head_dim;
+        is_v = 1;
+    } else {
+        row = wg - n_head - 2 * n_head_kv; xr = R + ((uint64_t)t * n_head + row) * n_rel; scale_vec = rc; dim = n_rel;
+        threshold = rel_clip; do_tau = (int)apply_tau;
+    }
+
+    float ss = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 256) {
+        float v = xr[i];
+        if (scale_vec) {
+            v *= scale_vec[(uint64_t)row * dim + i];
+            xr[i] = v;
+        }
+        ss += v * v;
+    }
+    ss = wave64_sum(ss);
+    if (lane == 0) lds_red[warp] = ss;
+    LDS_BARRIER();
+    if (tid == 0) {
+        lds_red[0] = lds_red[0] + lds_red[1] + lds_red[2] + lds_red[3];
+    }
+    LDS_BARRIER();
+
+    float factor;
+    if (is_v) {
+        factor = 1.0f / __builtin_sqrtf(lds_red[0] / (float)dim + eps);
+    } else {
+        float norm = __builtin_sqrtf(lds_red[0]);
+        float tau_mul = 1.0f;
+        if (do_tau) {
+            float u = ((float)(pos_ptr[0] + t) + 1.0f) * inv_floor;
+            if (u < 1.0f) u = 1.0f;
+            tau_mul = 1.0f + alpha * __builtin_logf(u);
+        }
+        factor = (norm > threshold ? (threshold / norm) : 1.0f) * tau_mul;
+    }
+    for (uint32_t i = tid; i < dim; i += 256) {
+        xr[i] *= factor;
     }
 }
 
@@ -1056,6 +1339,172 @@ void loop_control_f32(const float* __restrict__ cur, const float* __restrict__ m
         float g = fast_tanhf(gain_in[i]);
         float f = fast_tanhf(forget_in[i]);
         out[i] = cur[i] - f * cur[i] + g * msg[i];
+    }
+}
+
+static __attribute__((address_space(3), loader_uninitialized)) float lds_ctrl_red2[4];
+
+// Fused rmsnorm(cur) + rmsnorm(msg) + gemv_f32(ctrl_down): 64 WGs x 256 threads
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void ctrl_down_norm_f32(const float* __restrict__ W_down, const float* __restrict__ cur, const float* __restrict__ msg,
+                        float* __restrict__ out_gate, uint32_t dim, float eps) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x();
+
+    float ss_c = 0.0f, ss_m = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 256) {
+        float vc = cur[i];
+        float vm = msg[i];
+        ss_c += vc * vc;
+        ss_m += vm * vm;
+    }
+    ss_c = wave64_sum(ss_c);
+    ss_m = wave64_sum(ss_m);
+    if (lane == 0) {
+        lds_red[warp] = ss_c;
+        lds_ctrl_red2[warp] = ss_m;
+    }
+    LDS_BARRIER();
+    if (tid == 0) {
+        lds_red[0] = 1.0f / __builtin_sqrtf((lds_red[0] + lds_red[1] + lds_red[2] + lds_red[3]) / (float)dim + eps);
+        lds_ctrl_red2[0] = 1.0f / __builtin_sqrtf((lds_ctrl_red2[0] + lds_ctrl_red2[1] + lds_ctrl_red2[2] + lds_ctrl_red2[3]) / (float)dim + eps);
+    }
+    LDS_BARRIER();
+    float sc = lds_red[0];
+    float sm = lds_ctrl_red2[0];
+
+    const float* w_row = W_down + (uint64_t)row * (2 * dim);
+    float acc = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 256) {
+        acc += (cur[i] * sc) * w_row[i] + (msg[i] * sm) * w_row[dim + i];
+    }
+    acc = wave64_sum(acc);
+    if (lane == 0) lds_red[warp] = acc;
+    LDS_BARRIER();
+    if (tid == 0) {
+        out_gate[row] = lds_red[0] + lds_red[1] + lds_red[2] + lds_red[3];
+    }
+}
+
+// Fused gemv_f32(ctrl_gain) + gemv_f32(ctrl_forget) + loop_control_f32 (rank=64, 8 threads/row, 32 rows/WG)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void loop_control_apply_f32(const float* __restrict__ W_gain, const float* __restrict__ W_forget,
+                            const float* __restrict__ gate, const float* __restrict__ cur, const float* __restrict__ msg,
+                            float* __restrict__ out, uint32_t dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t sub_lane = tid & 7;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 32 + (tid >> 3);
+    if (row >= dim) return;
+
+    const float4* gp = (const float4*)(gate + sub_lane * 8);
+    float4 g0 = gp[0], g1 = gp[1];
+
+    const float4* wgp = (const float4*)(W_gain + (uint64_t)row * 64 + sub_lane * 8);
+    float4 wg0 = wgp[0], wg1 = wgp[1];
+    float sg = wg0.x * g0.x + wg0.y * g0.y + wg0.z * g0.z + wg0.w * g0.w
+             + wg1.x * g1.x + wg1.y * g1.y + wg1.z * g1.z + wg1.w * g1.w;
+
+    const float4* wfp = (const float4*)(W_forget + (uint64_t)row * 64 + sub_lane * 8);
+    float4 wf0 = wfp[0], wf1 = wfp[1];
+    float sf = wf0.x * g0.x + wf0.y * g0.y + wf0.z * g0.z + wf0.w * g0.w
+             + wf1.x * g1.x + wf1.y * g1.y + wf1.z * g1.z + wf1.w * g1.w;
+
+    sg = subwave8_sum(sg);
+    sf = subwave8_sum(sf);
+    if (sub_lane == 0) {
+        float g = fast_tanhf(sg);
+        float f = fast_tanhf(sf);
+        float c = cur[row];
+        out[row] = c - f * c + g * msg[row];
+    }
+}
+
+// Batched ctrl_down_norm for M <= 4: Grid (64, M, 1), Block (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void ctrl_down_norm_m4_f32(const float* __restrict__ W_down, const float* __restrict__ cur, const float* __restrict__ msg,
+                           float* __restrict__ out_gate, uint32_t msg_stride, uint32_t ctrl, uint32_t dim, float eps) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x();
+    uint32_t t = __builtin_amdgcn_workgroup_id_y();
+
+    const float* cur_t = cur + (uint64_t)t * dim;
+    const float* msg_t = msg + ((uint64_t)t * msg_stride + ctrl) * dim;
+
+    float ss_c = 0.0f, ss_m = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 256) {
+        float vc = cur_t[i];
+        float vm = msg_t[i];
+        ss_c += vc * vc;
+        ss_m += vm * vm;
+    }
+    ss_c = wave64_sum(ss_c);
+    ss_m = wave64_sum(ss_m);
+    if (lane == 0) {
+        lds_red[warp] = ss_c;
+        lds_ctrl_red2[warp] = ss_m;
+    }
+    LDS_BARRIER();
+    if (tid == 0) {
+        lds_red[0] = 1.0f / __builtin_sqrtf((lds_red[0] + lds_red[1] + lds_red[2] + lds_red[3]) / (float)dim + eps);
+        lds_ctrl_red2[0] = 1.0f / __builtin_sqrtf((lds_ctrl_red2[0] + lds_ctrl_red2[1] + lds_ctrl_red2[2] + lds_ctrl_red2[3]) / (float)dim + eps);
+    }
+    LDS_BARRIER();
+    float sc = lds_red[0];
+    float sm = lds_ctrl_red2[0];
+
+    const float* w_row = W_down + (uint64_t)row * (2 * dim);
+    float acc = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 256) {
+        acc += (cur_t[i] * sc) * w_row[i] + (msg_t[i] * sm) * w_row[dim + i];
+    }
+    acc = wave64_sum(acc);
+    if (lane == 0) lds_red[warp] = acc;
+    LDS_BARRIER();
+    if (tid == 0) {
+        out_gate[(uint64_t)t * 64 + row] = lds_red[0] + lds_red[1] + lds_red[2] + lds_red[3];
+    }
+}
+
+// Batched loop_control_apply for M <= 4: Grid (ceil(dim / 32), M, 1), Block (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void loop_control_apply_m4_f32(const float* __restrict__ W_gain, const float* __restrict__ W_forget,
+                               const float* __restrict__ gate, const float* __restrict__ cur, const float* __restrict__ msg,
+                               float* __restrict__ out, uint32_t msg_stride, uint32_t ctrl, uint32_t dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t sub_lane = tid & 7;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 32 + (tid >> 3);
+    uint32_t t = __builtin_amdgcn_workgroup_id_y();
+    if (row >= dim) return;
+
+    const float4* gp = (const float4*)(gate + (uint64_t)t * 64 + sub_lane * 8);
+    float4 g0 = gp[0], g1 = gp[1];
+
+    const float4* wgp = (const float4*)(W_gain + (uint64_t)row * 64 + sub_lane * 8);
+    float4 wg0 = wgp[0], wg1 = wgp[1];
+    float sg = wg0.x * g0.x + wg0.y * g0.y + wg0.z * g0.z + wg0.w * g0.w
+             + wg1.x * g1.x + wg1.y * g1.y + wg1.z * g1.z + wg1.w * g1.w;
+
+    const float4* wfp = (const float4*)(W_forget + (uint64_t)row * 64 + sub_lane * 8);
+    float4 wf0 = wfp[0], wf1 = wfp[1];
+    float sf = wf0.x * g0.x + wf0.y * g0.y + wf0.z * g0.z + wf0.w * g0.w
+             + wf1.x * g1.x + wf1.y * g1.y + wf1.z * g1.z + wf1.w * g1.w;
+
+    sg = subwave8_sum(sg);
+    sf = subwave8_sum(sf);
+    if (sub_lane == 0) {
+        float g = fast_tanhf(sg);
+        float f = fast_tanhf(sf);
+        float c = cur[(uint64_t)t * dim + row];
+        float m = msg[((uint64_t)t * msg_stride + ctrl) * dim + row];
+        out[(uint64_t)t * dim + row] = c - f * c + g * m;
     }
 }
 

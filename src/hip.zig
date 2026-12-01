@@ -56,6 +56,7 @@ pub const HipRuntime = struct {
     hipGraphLaunch: *const fn (hipGraphExec_t, hipStream_t) callconv(.c) hipError_t,
     hipGraphExecDestroy: *const fn (hipGraphExec_t) callconv(.c) hipError_t,
     hipGraphDestroy: *const fn (hipGraph_t) callconv(.c) hipError_t,
+    hipGraphGetNodes: *const fn (hipGraph_t, ?*anyopaque, *usize) callconv(.c) hipError_t,
     hipEventCreate: *const fn (*hipEvent_t) callconv(.c) hipError_t,
     hipEventDestroy: *const fn (hipEvent_t) callconv(.c) hipError_t,
     hipEventRecord: *const fn (hipEvent_t, hipStream_t) callconv(.c) hipError_t,
@@ -93,6 +94,7 @@ pub const HipRuntime = struct {
             .hipGraphLaunch = try getFn(*const fn (hipGraphExec_t, hipStream_t) callconv(.c) hipError_t, mod, "hipGraphLaunch"),
             .hipGraphExecDestroy = try getFn(*const fn (hipGraphExec_t) callconv(.c) hipError_t, mod, "hipGraphExecDestroy"),
             .hipGraphDestroy = try getFn(*const fn (hipGraph_t) callconv(.c) hipError_t, mod, "hipGraphDestroy"),
+            .hipGraphGetNodes = try getFn(*const fn (hipGraph_t, ?*anyopaque, *usize) callconv(.c) hipError_t, mod, "hipGraphGetNodes"),
             .hipEventCreate = try getFn(*const fn (*hipEvent_t) callconv(.c) hipError_t, mod, "hipEventCreate"),
             .hipEventDestroy = try getFn(*const fn (hipEvent_t) callconv(.c) hipError_t, mod, "hipEventDestroy"),
             .hipEventRecord = try getFn(*const fn (hipEvent_t, hipStream_t) callconv(.c) hipError_t, mod, "hipEventRecord"),
@@ -119,6 +121,8 @@ pub const HipRuntime = struct {
         try check(self.hipMemcpy(dst.ptr, src, dst.len, hipMemcpyDeviceToHost));
     }
 
+    pub var audit_counts: ?*std.AutoHashMap(usize, usize) = null;
+
     pub fn launch(
         self: *const HipRuntime,
         func: hipFunction_t,
@@ -132,6 +136,11 @@ pub const HipRuntime = struct {
         stream: hipStream_t,
         args: []?*anyopaque,
     ) !void {
+        if (audit_counts) |map| {
+            const key = @intFromPtr(func);
+            const gop = map.getOrPut(key) catch unreachable;
+            if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
+        }
         try check(self.hipModuleLaunchKernel(func, gx, gy, gz, bx, by, bz, shared_bytes, stream, args.ptr, null));
     }
 };
