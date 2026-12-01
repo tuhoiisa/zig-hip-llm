@@ -1,9 +1,13 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const is_windows = (builtin.os.tag == .windows);
 const win = std.os.windows;
 
 extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) ?win.HMODULE;
 extern "kernel32" fn GetProcAddress(hModule: win.HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn FreeLibrary(hLibModule: win.HMODULE) callconv(.winapi) win.BOOL;
+
+const ModHandle = if (is_windows) win.HMODULE else std.DynLib;
 
 pub const hipError_t = c_int;
 pub const hipStream_t = ?*anyopaque;
@@ -27,9 +31,13 @@ pub const hipHostMallocMapped: c_uint = 2;
 pub const hipHostRegisterPortable: c_uint = 1;
 pub const hipHostRegisterMapped: c_uint = 2;
 
-fn getFn(comptime T: type, mod: win.HMODULE, name: [*:0]const u8) !T {
-    const ptr = GetProcAddress(mod, name) orelse return error.MissingSymbol;
-    return @ptrCast(@alignCast(ptr));
+fn getFn(comptime T: type, mod: *ModHandle, name: [*:0]const u8) !T {
+    if (is_windows) {
+        const ptr = GetProcAddress(mod.*, name) orelse return error.MissingSymbol;
+        return @ptrCast(@alignCast(ptr));
+    } else {
+        return mod.lookup(T, std.mem.span(name)) orelse return error.MissingSymbol;
+    }
 }
 
 pub fn check(err: hipError_t) !void {
@@ -40,7 +48,7 @@ pub fn check(err: hipError_t) !void {
 }
 
 pub const HipRuntime = struct {
-    mod: win.HMODULE,
+    mod: ModHandle,
     hipSetDevice: *const fn (c_int) callconv(.c) hipError_t,
     hipDeviceSynchronize: *const fn () callconv(.c) hipError_t,
     hipMemGetInfo: *const fn (*usize, *usize) callconv(.c) hipError_t,
@@ -78,51 +86,64 @@ pub const HipRuntime = struct {
     hipEventElapsedTime: *const fn (*f32, hipEvent_t, hipEvent_t) callconv(.c) hipError_t,
 
     pub fn init() !HipRuntime {
-        const mod = LoadLibraryA("C:\\Windows\\System32\\amdhip64_7.dll") orelse return error.HipDllNotFound;
-        errdefer _ = FreeLibrary(mod);
+        var mod: ModHandle = if (is_windows)
+            (LoadLibraryA("C:\\Windows\\System32\\amdhip64_7.dll") orelse return error.HipDllNotFound)
+        else
+            (std.DynLib.open("libamdhip64.so") catch std.DynLib.open("libamdhip64.so.6") catch return error.HipDllNotFound);
+        errdefer {
+            if (is_windows) {
+                _ = FreeLibrary(mod);
+            } else {
+                mod.close();
+            }
+        }
 
         return .{
             .mod = mod,
-            .hipSetDevice = try getFn(*const fn (c_int) callconv(.c) hipError_t, mod, "hipSetDevice"),
-            .hipDeviceSynchronize = try getFn(*const fn () callconv(.c) hipError_t, mod, "hipDeviceSynchronize"),
-            .hipMemGetInfo = try getFn(*const fn (*usize, *usize) callconv(.c) hipError_t, mod, "hipMemGetInfo"),
-            .hipMalloc = try getFn(*const fn (*?*anyopaque, usize) callconv(.c) hipError_t, mod, "hipMalloc"),
-            .hipFree = try getFn(*const fn (?*anyopaque) callconv(.c) hipError_t, mod, "hipFree"),
-            .hipHostMalloc = try getFn(*const fn (*?*anyopaque, usize, c_uint) callconv(.c) hipError_t, mod, "hipHostMalloc"),
-            .hipHostFree = try getFn(*const fn (?*anyopaque) callconv(.c) hipError_t, mod, "hipHostFree"),
-            .hipHostRegister = try getFn(*const fn (?*anyopaque, usize, c_uint) callconv(.c) hipError_t, mod, "hipHostRegister"),
-            .hipHostUnregister = try getFn(*const fn (?*anyopaque) callconv(.c) hipError_t, mod, "hipHostUnregister"),
-            .hipHostGetDevicePointer = try getFn(*const fn (*?*anyopaque, ?*anyopaque, c_uint) callconv(.c) hipError_t, mod, "hipHostGetDevicePointer"),
-            .hipMemset = try getFn(*const fn (?*anyopaque, c_int, usize) callconv(.c) hipError_t, mod, "hipMemset"),
-            .hipMemsetAsync = try getFn(*const fn (?*anyopaque, c_int, usize, hipStream_t) callconv(.c) hipError_t, mod, "hipMemsetAsync"),
-            .hipMemcpy = try getFn(*const fn (?*anyopaque, ?*const anyopaque, usize, c_int) callconv(.c) hipError_t, mod, "hipMemcpy"),
-            .hipMemcpyAsync = try getFn(*const fn (?*anyopaque, ?*const anyopaque, usize, c_int, hipStream_t) callconv(.c) hipError_t, mod, "hipMemcpyAsync"),
-            .hipModuleLoad = try getFn(*const fn (*hipModule_t, [*:0]const u8) callconv(.c) hipError_t, mod, "hipModuleLoad"),
-            .hipModuleLoadData = try getFn(*const fn (*hipModule_t, *const anyopaque) callconv(.c) hipError_t, mod, "hipModuleLoadData"),
-            .hipModuleUnload = try getFn(*const fn (hipModule_t) callconv(.c) hipError_t, mod, "hipModuleUnload"),
-            .hipModuleGetFunction = try getFn(*const fn (*hipFunction_t, hipModule_t, [*:0]const u8) callconv(.c) hipError_t, mod, "hipModuleGetFunction"),
-            .hipModuleLaunchKernel = try getFn(*const fn (hipFunction_t, u32, u32, u32, u32, u32, u32, u32, hipStream_t, ?[*]?*anyopaque, ?[*]?*anyopaque) callconv(.c) hipError_t, mod, "hipModuleLaunchKernel"),
-            .hipStreamCreate = try getFn(*const fn (*hipStream_t) callconv(.c) hipError_t, mod, "hipStreamCreate"),
-            .hipStreamDestroy = try getFn(*const fn (hipStream_t) callconv(.c) hipError_t, mod, "hipStreamDestroy"),
-            .hipStreamSynchronize = try getFn(*const fn (hipStream_t) callconv(.c) hipError_t, mod, "hipStreamSynchronize"),
-            .hipStreamBeginCapture = try getFn(*const fn (hipStream_t, c_int) callconv(.c) hipError_t, mod, "hipStreamBeginCapture"),
-            .hipStreamEndCapture = try getFn(*const fn (hipStream_t, *hipGraph_t) callconv(.c) hipError_t, mod, "hipStreamEndCapture"),
-            .hipGraphInstantiate = try getFn(*const fn (*hipGraphExec_t, hipGraph_t, ?*anyopaque, ?[*]u8, usize) callconv(.c) hipError_t, mod, "hipGraphInstantiate"),
-            .hipGraphLaunch = try getFn(*const fn (hipGraphExec_t, hipStream_t) callconv(.c) hipError_t, mod, "hipGraphLaunch"),
-            .hipGraphExecDestroy = try getFn(*const fn (hipGraphExec_t) callconv(.c) hipError_t, mod, "hipGraphExecDestroy"),
-            .hipGraphDestroy = try getFn(*const fn (hipGraph_t) callconv(.c) hipError_t, mod, "hipGraphDestroy"),
-            .hipGraphGetNodes = try getFn(*const fn (hipGraph_t, ?*anyopaque, *usize) callconv(.c) hipError_t, mod, "hipGraphGetNodes"),
-            .hipGraphNodeGetType = try getFn(*const fn (hipGraphNode_t, *hipGraphNodeType) callconv(.c) hipError_t, mod, "hipGraphNodeGetType"),
-            .hipEventCreate = try getFn(*const fn (*hipEvent_t) callconv(.c) hipError_t, mod, "hipEventCreate"),
-            .hipEventDestroy = try getFn(*const fn (hipEvent_t) callconv(.c) hipError_t, mod, "hipEventDestroy"),
-            .hipEventRecord = try getFn(*const fn (hipEvent_t, hipStream_t) callconv(.c) hipError_t, mod, "hipEventRecord"),
-            .hipEventSynchronize = try getFn(*const fn (hipEvent_t) callconv(.c) hipError_t, mod, "hipEventSynchronize"),
-            .hipEventElapsedTime = try getFn(*const fn (*f32, hipEvent_t, hipEvent_t) callconv(.c) hipError_t, mod, "hipEventElapsedTime"),
+            .hipSetDevice = try getFn(*const fn (c_int) callconv(.c) hipError_t, &mod, "hipSetDevice"),
+            .hipDeviceSynchronize = try getFn(*const fn () callconv(.c) hipError_t, &mod, "hipDeviceSynchronize"),
+            .hipMemGetInfo = try getFn(*const fn (*usize, *usize) callconv(.c) hipError_t, &mod, "hipMemGetInfo"),
+            .hipMalloc = try getFn(*const fn (*?*anyopaque, usize) callconv(.c) hipError_t, &mod, "hipMalloc"),
+            .hipFree = try getFn(*const fn (?*anyopaque) callconv(.c) hipError_t, &mod, "hipFree"),
+            .hipHostMalloc = try getFn(*const fn (*?*anyopaque, usize, c_uint) callconv(.c) hipError_t, &mod, "hipHostMalloc"),
+            .hipHostFree = try getFn(*const fn (?*anyopaque) callconv(.c) hipError_t, &mod, "hipHostFree"),
+            .hipHostRegister = try getFn(*const fn (?*anyopaque, usize, c_uint) callconv(.c) hipError_t, &mod, "hipHostRegister"),
+            .hipHostUnregister = try getFn(*const fn (?*anyopaque) callconv(.c) hipError_t, &mod, "hipHostUnregister"),
+            .hipHostGetDevicePointer = try getFn(*const fn (*?*anyopaque, ?*anyopaque, c_uint) callconv(.c) hipError_t, &mod, "hipHostGetDevicePointer"),
+            .hipMemset = try getFn(*const fn (?*anyopaque, c_int, usize) callconv(.c) hipError_t, &mod, "hipMemset"),
+            .hipMemsetAsync = try getFn(*const fn (?*anyopaque, c_int, usize, hipStream_t) callconv(.c) hipError_t, &mod, "hipMemsetAsync"),
+            .hipMemcpy = try getFn(*const fn (?*anyopaque, ?*const anyopaque, usize, c_int) callconv(.c) hipError_t, &mod, "hipMemcpy"),
+            .hipMemcpyAsync = try getFn(*const fn (?*anyopaque, ?*const anyopaque, usize, c_int, hipStream_t) callconv(.c) hipError_t, &mod, "hipMemcpyAsync"),
+            .hipModuleLoad = try getFn(*const fn (*hipModule_t, [*:0]const u8) callconv(.c) hipError_t, &mod, "hipModuleLoad"),
+            .hipModuleLoadData = try getFn(*const fn (*hipModule_t, *const anyopaque) callconv(.c) hipError_t, &mod, "hipModuleLoadData"),
+            .hipModuleUnload = try getFn(*const fn (hipModule_t) callconv(.c) hipError_t, &mod, "hipModuleUnload"),
+            .hipModuleGetFunction = try getFn(*const fn (*hipFunction_t, hipModule_t, [*:0]const u8) callconv(.c) hipError_t, &mod, "hipModuleGetFunction"),
+            .hipModuleLaunchKernel = try getFn(*const fn (hipFunction_t, u32, u32, u32, u32, u32, u32, u32, hipStream_t, ?[*]?*anyopaque, ?[*]?*anyopaque) callconv(.c) hipError_t, &mod, "hipModuleLaunchKernel"),
+            .hipStreamCreate = try getFn(*const fn (*hipStream_t) callconv(.c) hipError_t, &mod, "hipStreamCreate"),
+            .hipStreamDestroy = try getFn(*const fn (hipStream_t) callconv(.c) hipError_t, &mod, "hipStreamDestroy"),
+            .hipStreamSynchronize = try getFn(*const fn (hipStream_t) callconv(.c) hipError_t, &mod, "hipStreamSynchronize"),
+            .hipStreamBeginCapture = try getFn(*const fn (hipStream_t, c_int) callconv(.c) hipError_t, &mod, "hipStreamBeginCapture"),
+            .hipStreamEndCapture = try getFn(*const fn (hipStream_t, *hipGraph_t) callconv(.c) hipError_t, &mod, "hipStreamEndCapture"),
+            .hipGraphInstantiate = try getFn(*const fn (*hipGraphExec_t, hipGraph_t, ?*anyopaque, ?[*]u8, usize) callconv(.c) hipError_t, &mod, "hipGraphInstantiate"),
+            .hipGraphLaunch = try getFn(*const fn (hipGraphExec_t, hipStream_t) callconv(.c) hipError_t, &mod, "hipGraphLaunch"),
+            .hipGraphExecDestroy = try getFn(*const fn (hipGraphExec_t) callconv(.c) hipError_t, &mod, "hipGraphExecDestroy"),
+            .hipGraphDestroy = try getFn(*const fn (hipGraph_t) callconv(.c) hipError_t, &mod, "hipGraphDestroy"),
+            .hipGraphGetNodes = try getFn(*const fn (hipGraph_t, ?*anyopaque, *usize) callconv(.c) hipError_t, &mod, "hipGraphGetNodes"),
+            .hipGraphNodeGetType = try getFn(*const fn (hipGraphNode_t, *hipGraphNodeType) callconv(.c) hipError_t, &mod, "hipGraphNodeGetType"),
+            .hipEventCreate = try getFn(*const fn (*hipEvent_t) callconv(.c) hipError_t, &mod, "hipEventCreate"),
+            .hipEventDestroy = try getFn(*const fn (hipEvent_t) callconv(.c) hipError_t, &mod, "hipEventDestroy"),
+            .hipEventRecord = try getFn(*const fn (hipEvent_t, hipStream_t) callconv(.c) hipError_t, &mod, "hipEventRecord"),
+            .hipEventSynchronize = try getFn(*const fn (hipEvent_t) callconv(.c) hipError_t, &mod, "hipEventSynchronize"),
+            .hipEventElapsedTime = try getFn(*const fn (*f32, hipEvent_t, hipEvent_t) callconv(.c) hipError_t, &mod, "hipEventElapsedTime"),
         };
     }
 
     pub fn deinit(self: *HipRuntime) void {
-        _ = FreeLibrary(self.mod);
+        if (is_windows) {
+            _ = FreeLibrary(self.mod);
+        } else {
+            self.mod.close();
+        }
     }
 
     pub fn alloc(self: *const HipRuntime, bytes: usize) !?*anyopaque {

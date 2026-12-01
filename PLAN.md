@@ -77,3 +77,10 @@
 ### M4: `q4rot` FWHT-128 KV Rotation & 0-VRAM Suffix Decoding
 - **`q4rot` Wave32/Wave64 FWHT-128 (`fwht128_f32`):** Added in-place Hadamard-128 rotation on full-attention `Q` and `K` (`--kv-q4rot`, opt-in; note default `Q4_0` remains primary since per-32-block scales already isolate RoPE frequency bands).
 - **0-VRAM Suffix Matcher (`src/suffix.zig`):** Added `<5 us` 4-gram CPU suffix drafter integrated with DSpark in `src/bench_spec.zig` (`draft` `9.05 -> 7.40 ms` JSON `n_max=2`, `54.36 tok/s` Code `n_max=3`, `128/128` greedy parity PASS, `15,186 MiB` VRAM).
+
+### M5: DFlash2 Q8_0 (Skipped)
+- `dflash2-Inkling-2-Mini-Q8_0.gguf` weights are not present in `models/`; deferred until weights are available.
+
+### M6: Linux ROCm KFD Portability
+- **Cross-OS HIP & GGUF (`src/hip.zig`, `src/gguf.zig`, `src/main.zig`):** Added `builtin.os.tag == .linux` paths using `std.DynLib.open("libamdhip64.so")` (with `.so.6` fallback), `std.os.linux.open`/`lseek`/`close` + `std.posix.mmap`/`munmap`, and `std.os.linux.clock_gettime(.MONOTONIC)`.
+- **Verified:** `zig build-exe -target x86_64-linux-gnu -O ReleaseFast src/main.zig` **PASS**; Windows native `c1` decode `65.38 tok/s` (median-of-7, `14,783 MiB` VRAM) **PASS**.

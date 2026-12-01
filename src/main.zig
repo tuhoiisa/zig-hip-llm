@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const gguf = @import("gguf.zig");
 const tokenizer = @import("tokenizer.zig");
 const engine = @import("engine.zig");
@@ -7,11 +8,17 @@ extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(
 extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) std.os.windows.BOOL;
 
 fn nowNs() u64 {
-    var cnt: i64 = 0;
-    var freq: i64 = 0;
-    _ = QueryPerformanceCounter(&cnt);
-    _ = QueryPerformanceFrequency(&freq);
-    return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq)));
+    if (builtin.os.tag == .windows) {
+        var cnt: i64 = 0;
+        var freq: i64 = 0;
+        _ = QueryPerformanceCounter(&cnt);
+        _ = QueryPerformanceFrequency(&freq);
+        return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq)));
+    } else {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @intCast(@as(i128, ts.sec) * 1_000_000_000 + ts.nsec);
+    }
 }
 
 pub fn main() !void {

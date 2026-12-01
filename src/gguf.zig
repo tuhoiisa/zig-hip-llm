@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const is_windows = (builtin.os.tag == .windows);
 const win = std.os.windows;
 
 extern "kernel32" fn CreateFileA(
@@ -150,8 +152,8 @@ pub const MetadataValue = union(enum) {
 };
 
 pub const GgufFile = struct {
-    file_handle: win.HANDLE,
-    map_handle: win.HANDLE,
+    file_handle: if (is_windows) win.HANDLE else std.posix.fd_t,
+    map_handle: if (is_windows) win.HANDLE else void,
     base: [*]const u8,
     size: usize,
     version: u32,
@@ -163,26 +165,56 @@ pub const GgufFile = struct {
     allocator: std.mem.Allocator,
 
     pub fn open(allocator: std.mem.Allocator, path: [*:0]const u8) !GgufFile {
-        const GENERIC_READ: u32 = 0x80000000;
-        const FILE_SHARE_READ: u32 = 0x00000001;
-        const OPEN_EXISTING: u32 = 3;
-        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-        const PAGE_READONLY: u32 = 0x02;
-        const FILE_MAP_READ: u32 = 0x0004;
+        var file_handle: if (is_windows) win.HANDLE else std.posix.fd_t = undefined;
+        var map_handle: if (is_windows) win.HANDLE else void = undefined;
+        var file_size: usize = 0;
+        var base: [*]const u8 = undefined;
 
-        const fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
-        if (fh == win.INVALID_HANDLE_VALUE) return error.FileOpenFailed;
-        errdefer _ = CloseHandle(fh);
+        if (is_windows) {
+            const GENERIC_READ: u32 = 0x80000000;
+            const FILE_SHARE_READ: u32 = 0x00000001;
+            const OPEN_EXISTING: u32 = 3;
+            const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+            const PAGE_READONLY: u32 = 0x02;
+            const FILE_MAP_READ: u32 = 0x0004;
 
-        var file_size_i64: i64 = 0;
-        if (GetFileSizeEx(fh, &file_size_i64) == .FALSE) return error.GetFileSizeFailed;
-        const file_size: usize = @intCast(file_size_i64);
+            const fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+            if (fh == win.INVALID_HANDLE_VALUE) return error.FileOpenFailed;
+            errdefer _ = CloseHandle(fh);
 
-        const mh = CreateFileMappingA(fh, null, PAGE_READONLY, 0, 0, null) orelse return error.CreateMappingFailed;
-        errdefer _ = CloseHandle(mh);
+            var file_size_i64: i64 = 0;
+            if (GetFileSizeEx(fh, &file_size_i64) == .FALSE) return error.GetFileSizeFailed;
+            file_size = @intCast(file_size_i64);
 
-        const base = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0) orelse return error.MapViewFailed;
-        errdefer _ = UnmapViewOfFile(base);
+            const mh = CreateFileMappingA(fh, null, PAGE_READONLY, 0, 0, null) orelse return error.CreateMappingFailed;
+            errdefer _ = CloseHandle(mh);
+
+            base = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0) orelse return error.MapViewFailed;
+            file_handle = fh;
+            map_handle = mh;
+        } else {
+            const rc = std.os.linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+            if (@as(isize, @bitCast(rc)) < 0) return error.FileOpenFailed;
+            const fd: std.posix.fd_t = @intCast(rc);
+            errdefer _ = std.os.linux.close(fd);
+            const sz_rc = std.os.linux.lseek(fd, 0, std.os.linux.SEEK.END);
+            if (@as(isize, @bitCast(sz_rc)) < 0) return error.GetFileSizeFailed;
+            file_size = @intCast(sz_rc);
+            const mapped = std.posix.mmap(null, file_size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0) catch return error.MapViewFailed;
+            file_handle = fd;
+            map_handle = {};
+            base = mapped.ptr;
+        }
+        errdefer {
+            if (is_windows) {
+                _ = UnmapViewOfFile(base);
+                _ = CloseHandle(map_handle);
+                _ = CloseHandle(file_handle);
+            } else {
+                std.posix.munmap(@alignCast(base[0..file_size]));
+                _ = std.os.linux.close(file_handle);
+            }
+        }
 
         const data = base[0..file_size];
         var pos: usize = 0;
@@ -240,8 +272,8 @@ pub const GgufFile = struct {
         const data_offset: u64 = if (rem == 0) pos else pos + (alignment - rem);
 
         return .{
-            .file_handle = fh,
-            .map_handle = mh,
+            .file_handle = file_handle,
+            .map_handle = map_handle,
             .base = base,
             .size = file_size,
             .version = version,
@@ -258,9 +290,14 @@ pub const GgufFile = struct {
         self.tensor_map.deinit();
         self.kv_map.deinit();
         self.allocator.free(self.tensors);
-        _ = UnmapViewOfFile(self.base);
-        _ = CloseHandle(self.map_handle);
-        _ = CloseHandle(self.file_handle);
+        if (is_windows) {
+            _ = UnmapViewOfFile(self.base);
+            _ = CloseHandle(self.map_handle);
+            _ = CloseHandle(self.file_handle);
+        } else {
+            std.posix.munmap(@alignCast(self.base[0..self.size]));
+            _ = std.os.linux.close(self.file_handle);
+        }
     }
 
     pub fn tensorData(self: *const GgufFile, t: TensorInfo) []const u8 {

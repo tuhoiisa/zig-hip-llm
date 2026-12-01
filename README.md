@@ -25,7 +25,7 @@ A zero-dependency **Zig + native AMDGPU C (`gfx1200` / RDNA 4)** LLM inference e
 
 | Benchmark | Result | VRAM | Gate / Notes |
 | --- | --- | --- | --- |
-| Single-stream Decode (`c1`) | **64.01 tok/s** (median) | 15,098 MiB | HIP Graph (`1,111` kernel nodes, `0` memcpy), GFX12 DPP + `sudot4` (`Q8_1`), split-KV FlashDecoding |
+| Single-stream Decode (`c1`) | **65.38 tok/s** (median) | 14,783 MiB | HIP Graph (`927` kernel nodes, `0` memcpy), pinned `token_embd`, BF16 ctrl/router, SoA `uint4` |
 | Prefill `pp512` | **1,088.51–1,227.09 tok/s** (median) | 14,960 MiB | Wave32 WMMA (`M_chunk=512`, `K_tile=64` MoE, `12/12` decode parity) |
 | Prefill `pp512` (`--fp8-prefill`) | **1,148.28 tok/s** (median) | 14,960 MiB | Opt-in GFX12 FP8 E4M3 WMMA (`12/12` decode parity, `8K NIAH` PASS `814.9 tok/s`) |
 | Prefill `pp2048` | **1,042.04–1,161.35 tok/s** (median) | 14,960 MiB | Wave32 WMMA + 3-warp GQA-shared FlashAttention |
@@ -37,7 +37,7 @@ A zero-dependency **Zig + native AMDGPU C (`gfx1200` / RDNA 4)** LLM inference e
 
 ## Build & Run
 
-Requires Zig 0.17.1+ and AMD Adrenalin / ROCm HIP runtime (`amdhip64_7.dll` in `System32`).
+Requires Zig 0.17.1+ and AMD Adrenalin / ROCm HIP runtime (`amdhip64_7.dll` in `System32` on Windows, or `libamdhip64.so` on Linux ROCm).
 
 1. Place `Inkling-2-Mini-APEX-I-MiniPlus-V2.1.gguf` in `models/`.
 2. Compile the Wave64 decode and Wave32 prefill `.hsaco` kernel modules:
