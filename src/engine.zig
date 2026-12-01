@@ -560,7 +560,8 @@ pub const Engine = struct {
         var o_arg = out_dim;
         var i_arg = in_dim;
         var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-        const gx = (out_dim + 3) / 4;
+        const rows_per_wg: u32 = if (wtype == .Q4_K or wtype == .Q6_K) 32 else 4;
+        const gx = (out_dim + rows_per_wg - 1) / rows_per_wg;
         try self.rt.launch(func, gx, 1, 1, 256, 1, 1, 0, self.stream, &args);
     }
 
@@ -844,7 +845,7 @@ pub const Engine = struct {
             var o_arg: u32 = 2 * self.n_ff_exp;
             var i_arg = dim;
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&id_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-            try self.rt.launch(ffn_gu_func, (o_arg + 3) / 4, TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
+            try self.rt.launch(ffn_gu_func, (o_arg + 31) / 32, TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
         }
 
         // Situ activation
@@ -1078,7 +1079,7 @@ pub const Engine = struct {
             var o_arg = out_dim;
             var i_arg = in_dim;
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&y_arg), @ptrCast(&m_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-            try self.rt.launch(f, (out_dim + 3) / 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            try self.rt.launch(f, (out_dim + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
             return;
         }
         if (wtype == .F32) {
@@ -1495,9 +1496,9 @@ pub const Engine = struct {
             try self.rt.launch(pk.moe_group_experts_prefill, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
 
-        // Grouped MoE Gate+Up, Situ, Down, Reduce
+        // Grouped MoE Gate+Up, Situ, Down, Reduce (Wave64 subwave8/4 M<=4 kernels)
         {
-            const ffn_gu_func = if (lw.ffn_gate_up_type == .IQ3_S) pk.moe_grouped_iq3_s_prefill else pk.moe_grouped_iq3_xxs_prefill;
+            const ffn_gu_func = if (lw.ffn_gate_up_type == .IQ3_S) self.k.moe_grouped_m4_iq3_s else self.k.moe_grouped_m4_iq3_xxs;
             var w_arg = lw.ffn_gate_up_exps;
             var x_arg = self.d_p_cur;
             var cnt_arg = self.d_p_exp_counts;
@@ -1508,7 +1509,7 @@ pub const Engine = struct {
             var o_arg: u32 = 2 * self.n_ff_exp;
             var i_arg = dim;
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&cnt_arg), @ptrCast(&off_arg), @ptrCast(&pt_arg), @ptrCast(&ps_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-            try self.rt.launch(ffn_gu_func, (o_arg + 7) / 8, N_EXPERT, 1, 256, 1, 1, 0, self.stream, &args);
+            try self.rt.launch(ffn_gu_func, (o_arg + 31) / 32, N_EXPERT, 1, 256, 1, 1, 0, self.stream, &args);
         }
         {
             var gu_arg = self.d_p_exp_gate_up;
@@ -1520,7 +1521,7 @@ pub const Engine = struct {
             try self.rt.launch(self.k.situ_mul_f32, (self.n_ff_exp + 255) / 256, M * TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
         }
         {
-            const ffn_dn_func = if (lw.ffn_down_type == .Q5_0) pk.moe_grouped_q5_0_prefill else pk.moe_grouped_iq4_nl_prefill;
+            const ffn_dn_func = if (lw.ffn_down_type == .Q5_0) self.k.moe_grouped_m4_q5_0 else self.k.moe_grouped_m4_iq4_nl;
             var w_arg = lw.ffn_down_exps;
             var x_arg = self.d_p_exp_act;
             var cnt_arg = self.d_p_exp_counts;
@@ -1531,7 +1532,7 @@ pub const Engine = struct {
             var o_arg = dim;
             var i_arg = self.n_ff_exp;
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&cnt_arg), @ptrCast(&off_arg), @ptrCast(&pt_arg), @ptrCast(&ps_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-            try self.rt.launch(ffn_dn_func, (dim + 7) / 8, N_EXPERT, 1, 256, 1, 1, 0, self.stream, &args);
+            try self.rt.launch(ffn_dn_func, (dim + 63) / 64, N_EXPERT, 1, 256, 1, 1, 0, self.stream, &args);
         }
         {
             var eo_arg = self.d_p_exp_down;

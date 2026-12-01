@@ -12,6 +12,7 @@ fn benchKernel(
     top_k: u32,
     is_moe: bool,
     repeats_per_token: u32,
+    rows_per_wg: u32,
 ) !void {
     const nb = in_dim / elems_per_block;
     const w_bytes: usize = @as(usize, if (is_moe) 128 else 1) * out_dim * nb * bytes_per_block;
@@ -42,7 +43,7 @@ fn benchKernel(
 
     var o_arg = out_dim;
     var i_arg = in_dim;
-    const gx = (out_dim + 3) / 4;
+    const gx = (out_dim + rows_per_wg - 1) / rows_per_wg;
 
     // Warmup
     for (0..3) |_| {
@@ -92,12 +93,12 @@ pub fn main() !void {
     defer _ = rt.hipModuleUnload(hmod);
 
     std.debug.print("Per-kernel GEMV profile on RX 9060 XT (ceiling = 283.5 GB/s):\n", .{});
-    try benchKernel(&rt, hmod, "gemv_q6_k", 210, 256, 200058, 2304, 1, false, 1);
-    try benchKernel(&rt, hmod, "gemv_q4_k", 144, 256, 3072, 2304, 1, false, 48);
-    try benchKernel(&rt, hmod, "gemv_q4_k", 144, 256, 2304, 3072, 1, false, 48);
-    try benchKernel(&rt, hmod, "gemv_q8_0", 34, 32, 3072, 2304, 1, false, 48);
-    try benchKernel(&rt, hmod, "moe_gemv_iq3_s", 110, 256, 2304, 2304, 8, true, 24);
-    try benchKernel(&rt, hmod, "moe_gemv_iq3_xxs", 98, 256, 2304, 2304, 8, true, 24);
-    try benchKernel(&rt, hmod, "moe_gemv_q5_0", 22, 32, 2304, 1152, 8, true, 24);
-    try benchKernel(&rt, hmod, "moe_gemv_iq4_nl", 18, 32, 2304, 1152, 8, true, 24);
+    try benchKernel(&rt, hmod, "gemv_q6_k", 210, 256, 200058, 2304, 1, false, 1, 32);
+    try benchKernel(&rt, hmod, "gemv_q4_k", 144, 256, 3072, 2304, 1, false, 48, 32);
+    try benchKernel(&rt, hmod, "gemv_q4_k", 144, 256, 2304, 3072, 1, false, 48, 32);
+    try benchKernel(&rt, hmod, "gemv_q8_0", 34, 32, 3072, 2304, 1, false, 48, 4);
+    try benchKernel(&rt, hmod, "moe_gemv_iq3_s", 110, 256, 2304, 2304, 8, true, 24, 32);
+    try benchKernel(&rt, hmod, "moe_gemv_iq3_xxs", 98, 256, 2304, 2304, 8, true, 24, 32);
+    try benchKernel(&rt, hmod, "moe_gemv_q5_0", 22, 32, 2304, 1152, 8, true, 24, 4);
+    try benchKernel(&rt, hmod, "moe_gemv_iq4_nl", 18, 32, 2304, 1152, 8, true, 24, 4);
 }

@@ -25,14 +25,14 @@ A zero-dependency **Zig + native AMDGPU C (`gfx1200` / RDNA 4)** LLM inference e
 
 | Benchmark | Result | VRAM | Gate / Notes |
 | --- | --- | --- | --- |
-| Single-stream Decode (`c1`) | **50.82 tok/s** (median) | 15,098 MiB | HIP Graph replay, 256K `Q4_0` KV |
+| Single-stream Decode (`c1`) | **51.36 tok/s** (median) | 15,098 MiB | HIP Graph replay, `subwave8` GEMVs, 256K `Q4_0` KV |
 | Prefill `pp512` | **226.73 tok/s** (median) | 15,207 MiB | Wave32 WMMA + grouped MoE (`12/12` decode parity) |
 | Prefill `pp2048` | **208.66 tok/s** (median) | 15,207 MiB | Wave32 WMMA + tiled FlashAttention-2 |
 | 8K NIAH (`ctx=8192`, 50% depth) | **199.4 tok/s** (41.1s) | 15,207 MiB | **PASS** (exact passkey recall) |
 | 128K NIAH (`ctx=131072`, 50% depth) | **92.5 tok/s** (1417.1s) | 15,207 MiB | **PASS** (exact passkey recall) |
 | 256K NIAH (`ctx=256000`, ~98% depth) | **55.8 tok/s** (4587.4s) | 15,207 MiB | **PASS** (exact passkey recall) |
-| DSpark Q4_0 Speculative (JSON, `n_max=2`) | **49.01 tok/s** (`69.8%` accept) | 15,448 MiB | **PASS** (`128/128` parity, 256K target KV) |
-| DSpark Q4_0 Speculative (Code, `n_max=2`) | **41.64 tok/s** (`50.8%` accept) | 15,448 MiB | **PASS** (`128/128` parity, 256K target KV) |
+| DSpark Q4_0 Speculative (JSON, `n_max=3`) | **53.81 tok/s** (`49.7%` accept) | 15,448 MiB | **PASS** (`128/128` parity, 256K target KV) |
+| DSpark Q4_0 Speculative (Code, `n_max=2`) | **48.33 tok/s** (`52.4%` accept) | 15,448 MiB | **PASS** (`128/128` parity, 256K target KV) |
 
 ## Build & Run
 
@@ -68,7 +68,7 @@ zig run -O ReleaseFast src/run_niah.zig -- 8192 50 839247
 
 ## Third-Party Notices
 
-The `IQ3_S`, `IQ3_XXS`, and `IQ4_NL` quantization lookup tables and block layouts in `kernels/inkling_decode.c` and `kernels/inkling_prefill.c` are derived from `ggml` / `llama.cpp` (MIT License).
+The `IQ3_S`, `IQ3_XXS`, and `IQ4_NL` quantization lookup tables and block layouts in `kernels/inkling_decode.c` and `kernels/inkling_prefill.c` are derived from `ggml` / `llama.cpp` (MIT License). RDNA 4 (`gfx1200`) kernel optimization analysis also references `llama-cpp-rdna-boosts` (MIT License).
 
 ## License
 
