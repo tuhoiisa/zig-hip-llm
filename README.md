@@ -26,10 +26,10 @@ A zero-dependency **Zig + native AMDGPU C (`gfx1200` / RDNA 4)** LLM inference e
 | Benchmark | Result | VRAM | Gate / Notes |
 | --- | --- | --- | --- |
 | Single-stream Decode (`c1`) | **64.01 tok/s** (median) | 15,098 MiB | HIP Graph (`1,111` kernel nodes, `0` memcpy), GFX12 DPP + `sudot4` (`Q8_1`), split-KV FlashDecoding |
-| Prefill `pp512` | **226.73 tok/s** (median) | 15,207 MiB | Wave32 WMMA + grouped MoE (`12/12` decode parity) |
-| Prefill `pp2048` | **208.66 tok/s** (median) | 15,207 MiB | Wave32 WMMA + tiled FlashAttention-2 |
-| 8K NIAH (`ctx=8192`, 50% depth) | **232.8 tok/s** (35.2s) | 15,221 MiB | **PASS** (exact passkey recall) |
-| 128K NIAH (`ctx=131072`, 50% depth) | **92.5 tok/s** (1417.1s) | 15,207 MiB | **PASS** (exact passkey recall) |
+| Prefill `pp512` | **1,088.51–1,227.09 tok/s** (median) | 14,960 MiB | Wave32 WMMA (`M_chunk=512`, `K_tile=64` MoE, `12/12` decode parity) |
+| Prefill `pp2048` | **1,042.04–1,161.35 tok/s** (median) | 14,960 MiB | Wave32 WMMA + 3-warp GQA-shared FlashAttention |
+| 8K NIAH (`ctx=8192`, 50% depth) | **803.2 tok/s** (10.2s) | 14,960 MiB | **PASS** (exact passkey recall) |
+| 128K NIAH (`ctx=131072`, 50% depth) | **687.3 tok/s** (190.7s) | 14,960 MiB | **PASS** (7.43x faster than baseline `1,417.1s`) |
 | 256K NIAH (`ctx=256000`, ~98% depth) | **55.8 tok/s** (4587.4s) | 15,207 MiB | **PASS** (exact passkey recall) |
 | DSpark Q4_0 Speculative (JSON, `n_max=3`) | **57.28 tok/s** (`54.9%` accept) | 15,448 MiB | **PASS** (`128/128` parity, `34.86 ms` verify) |
 | DSpark Q4_0 Speculative (Code, `n_max=2`) | **53.07 tok/s** (`56.7%` accept) | 15,448 MiB | **PASS** (`128/128` parity, `1,352` verify graph nodes, `0` memcpy) |

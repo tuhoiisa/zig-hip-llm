@@ -236,11 +236,14 @@ pub const PrefillKernels = struct {
     dequant_q6_k_f16: hip.hipFunction_t,
     gemm_f16_wmma_prefill: hip.hipFunction_t,
     gemm_f32_prefill: hip.hipFunction_t,
+    gemm_bf16_wmma_prefill: hip.hipFunction_t,
     shortconv_prefill_f32: hip.hipFunction_t,
     kv_store_prefill_f16: hip.hipFunction_t,
     kv_store_prefill_q4_0: hip.hipFunction_t,
     attn_rel_prefill_f16: hip.hipFunction_t,
     attn_rel_prefill_q4_0: hip.hipFunction_t,
+    attn_rel_prefill_wmma_f16: hip.hipFunction_t,
+    attn_rel_prefill_wmma_q4_0: hip.hipFunction_t,
     embed_lookup_prefill_q4_k: hip.hipFunction_t,
     clip_l2_prefill_f32: hip.hipFunction_t,
     mix_attn_prefill_f32: hip.hipFunction_t,
@@ -251,6 +254,10 @@ pub const PrefillKernels = struct {
     moe_grouped_iq3_xxs_prefill: hip.hipFunction_t,
     moe_grouped_q5_0_prefill: hip.hipFunction_t,
     moe_grouped_iq4_nl_prefill: hip.hipFunction_t,
+    moe_grouped_wmma_iq3_s: hip.hipFunction_t,
+    moe_grouped_wmma_iq3_xxs: hip.hipFunction_t,
+    moe_grouped_wmma_q5_0: hip.hipFunction_t,
+    moe_grouped_wmma_iq4_nl: hip.hipFunction_t,
     ctrl_prep_prefill_f32: hip.hipFunction_t,
     loop_control_prefill_f32: hip.hipFunction_t,
     deinterleave3_prefill_f32: hip.hipFunction_t,
@@ -266,11 +273,14 @@ pub const PrefillKernels = struct {
             .dequant_q6_k_f16 = try Kernels.getF(rt, hmod, "dequant_q6_k_f16"),
             .gemm_f16_wmma_prefill = try Kernels.getF(rt, hmod, "gemm_f16_wmma_prefill"),
             .gemm_f32_prefill = try Kernels.getF(rt, hmod, "gemm_f32_prefill"),
+            .gemm_bf16_wmma_prefill = try Kernels.getF(rt, hmod, "gemm_bf16_wmma_prefill"),
             .shortconv_prefill_f32 = try Kernels.getF(rt, hmod, "shortconv_prefill_f32"),
             .kv_store_prefill_f16 = try Kernels.getF(rt, hmod, "kv_store_prefill_f16"),
             .kv_store_prefill_q4_0 = try Kernels.getF(rt, hmod, "kv_store_prefill_q4_0"),
             .attn_rel_prefill_f16 = try Kernels.getF(rt, hmod, "attn_rel_prefill_f16"),
             .attn_rel_prefill_q4_0 = try Kernels.getF(rt, hmod, "attn_rel_prefill_q4_0"),
+            .attn_rel_prefill_wmma_f16 = try Kernels.getF(rt, hmod, "attn_rel_prefill_wmma_f16"),
+            .attn_rel_prefill_wmma_q4_0 = try Kernels.getF(rt, hmod, "attn_rel_prefill_wmma_q4_0"),
             .embed_lookup_prefill_q4_k = try Kernels.getF(rt, hmod, "embed_lookup_prefill_q4_k"),
             .clip_l2_prefill_f32 = try Kernels.getF(rt, hmod, "clip_l2_prefill_f32"),
             .mix_attn_prefill_f32 = try Kernels.getF(rt, hmod, "mix_attn_prefill_f32"),
@@ -281,6 +291,10 @@ pub const PrefillKernels = struct {
             .moe_grouped_iq3_xxs_prefill = try Kernels.getF(rt, hmod, "moe_grouped_iq3_xxs_prefill"),
             .moe_grouped_q5_0_prefill = try Kernels.getF(rt, hmod, "moe_grouped_q5_0_prefill"),
             .moe_grouped_iq4_nl_prefill = try Kernels.getF(rt, hmod, "moe_grouped_iq4_nl_prefill"),
+            .moe_grouped_wmma_iq3_s = try Kernels.getF(rt, hmod, "moe_grouped_wmma_iq3_s"),
+            .moe_grouped_wmma_iq3_xxs = try Kernels.getF(rt, hmod, "moe_grouped_wmma_iq3_xxs"),
+            .moe_grouped_wmma_q5_0 = try Kernels.getF(rt, hmod, "moe_grouped_wmma_q5_0"),
+            .moe_grouped_wmma_iq4_nl = try Kernels.getF(rt, hmod, "moe_grouped_wmma_iq4_nl"),
             .ctrl_prep_prefill_f32 = try Kernels.getF(rt, hmod, "ctrl_prep_prefill_f32"),
             .loop_control_prefill_f32 = try Kernels.getF(rt, hmod, "loop_control_prefill_f32"),
             .deinterleave3_prefill_f32 = try Kernels.getF(rt, hmod, "deinterleave3_prefill_f32"),
@@ -1326,23 +1340,16 @@ pub const Engine = struct {
         const dim = self.n_embd;
         const kv_dim = self.n_head_kv * self.head_dim;
         const q_dim = self.n_head * self.head_dim;
-        const C: usize = 128;
+        const C: usize = 512;
 
-        self.d_w_f16 = try self.rt.alloc(q_dim * dim * 2); // 3072 * 2304 * 2 B = 13.5 MiB
-        self.d_a_f16 = try self.rt.alloc(C * q_dim * 2);
         self.d_p_tok_ids = try self.rt.alloc(C * 4);
         self.d_p_cur = try self.rt.alloc(C * dim * 4);
         self.d_p_prelude = try self.rt.alloc(C * dim * 4);
         for (0..8) |i| self.d_p_normed_blocks[i] = try self.rt.alloc(C * dim * 4);
-        self.d_p_mixed = try self.rt.alloc(C * 4 * dim * 4);
         self.d_p_msg = try self.rt.alloc(C * 4 * dim * 4);
         self.d_p_inp_q = try self.rt.alloc(C * dim * 4);
         self.d_p_inp_k = try self.rt.alloc(C * dim * 4);
         self.d_p_inp_v = try self.rt.alloc(C * dim * 4);
-        self.d_p_ctrl_cat = try self.rt.alloc(C * 2 * dim * 4);
-        self.d_p_ctrl_gate = try self.rt.alloc(C * self.loop_rank * 4);
-        self.d_p_ctrl_gain = try self.rt.alloc(C * dim * 4);
-        self.d_p_ctrl_forget = try self.rt.alloc(C * dim * 4);
         self.d_p_q = try self.rt.alloc(C * q_dim * 4);
         self.d_p_k = try self.rt.alloc(C * kv_dim * 4);
         self.d_p_v = try self.rt.alloc(C * kv_dim * 4);
@@ -1365,7 +1372,14 @@ pub const Engine = struct {
         self.d_p_exp_weights = try self.rt.alloc(C * TOP_K * 4);
         self.d_p_exp_gate_up = try self.rt.alloc(C * TOP_K * 2 * self.n_ff_exp * 4);
         self.d_p_exp_act = try self.rt.alloc(C * TOP_K * self.n_ff_exp * 4);
-        self.d_p_exp_down = try self.rt.alloc(C * TOP_K * dim * 4);
+        self.d_p_exp_down = self.d_p_exp_gate_up;
+        self.d_p_mixed = self.d_p_exp_gate_up;
+        self.d_w_f16 = self.d_p_exp_act;
+        self.d_p_ctrl_cat = @ptrFromInt(@intFromPtr(self.d_p_exp_gate_up.?) + C * dim * 4);
+        self.d_p_ctrl_gate = @ptrFromInt(@intFromPtr(self.d_p_exp_gate_up.?) + C * 3 * dim * 4);
+        self.d_p_ctrl_gain = @ptrFromInt(@intFromPtr(self.d_p_exp_gate_up.?) + C * 3 * dim * 4 + C * self.loop_rank * 4);
+        self.d_p_ctrl_forget = @ptrFromInt(@intFromPtr(self.d_p_exp_gate_up.?) + C * 4 * dim * 4 + C * self.loop_rank * 4);
+        self.d_a_f16 = try self.rt.alloc(C * q_dim * 2);
         self.d_p_ffn_proj = try self.rt.alloc(C * dim * 4);
         self.d_p_taps = try self.rt.alloc(4 * 8 * dim * 4);
         self.d_p_logits = try self.rt.alloc(4 * self.n_vocab_unpadded * 4);
@@ -1402,7 +1416,11 @@ pub const Engine = struct {
             var n_arg = out_dim;
             var k_arg = in_dim;
             var args = [_]?*anyopaque{ @ptrCast(&a_arg), @ptrCast(&b_arg), @ptrCast(&c_arg), @ptrCast(&m_arg), @ptrCast(&n_arg), @ptrCast(&k_arg) };
-            try self.rt.launch(pk.gemm_f32_prefill, out_dim, M, 1, 64, 1, 1, 0, self.stream, &args);
+            if (M >= 16) {
+                try self.rt.launch(pk.gemm_bf16_wmma_prefill, (out_dim + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, 0, self.stream, &args);
+            } else {
+                try self.rt.launch(pk.gemm_f32_prefill, out_dim, M, 1, 64, 1, 1, 0, self.stream, &args);
+            }
             return;
         }
         // Dequantize W -> d_w_f16
@@ -1818,7 +1836,17 @@ pub const Engine = struct {
             var ne_arg: u32 = if (swa) self.n_swa else self.n_rel_extent;
             var sc_arg: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
             var m_arg = M;
-            if (swa) {
+            if (M >= 16) {
+                var args = [_]?*anyopaque{
+                    @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
+                    @ptrCast(&rb_arg),  @ptrCast(&s_arg),  @ptrCast(&o_arg),  @ptrCast(&ps_arg),
+                    @ptrCast(&nh_arg),  @ptrCast(&nhkv_arg), @ptrCast(&hd_arg), @ptrCast(&c_arg),
+                    @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg),
+                    @ptrCast(&m_arg),
+                };
+                const fn_wmma = if (swa) pk.attn_rel_prefill_wmma_f16 else pk.attn_rel_prefill_wmma_q4_0;
+                try self.rt.launch(fn_wmma, self.n_head_kv, (M + 15) / 16, 1, 96, 1, 1, 0, self.stream, &args);
+            } else if (swa) {
                 var args = [_]?*anyopaque{
                     @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
                     @ptrCast(&rb_arg),  @ptrCast(&s_arg),  @ptrCast(&o_arg),  @ptrCast(&ps_arg),
@@ -1915,9 +1943,8 @@ pub const Engine = struct {
             try self.rt.launch(pk.moe_group_experts_prefill, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
 
-        // Grouped MoE Gate+Up, Situ, Down, Reduce (Wave64 subwave8/4 M<=4 kernels)
+        // Grouped MoE Gate+Up, Situ, Down, Reduce (Wave32 WMMA for M>=16, Wave64 m4 for M<16)
         {
-            const ffn_gu_func = if (lw.ffn_gate_up_type == .IQ3_S) self.k.moe_grouped_m4_iq3_s else self.k.moe_grouped_m4_iq3_xxs;
             var w_arg = lw.ffn_gate_up_exps;
             var x_arg = self.d_p_cur;
             var cnt_arg = self.d_p_exp_counts;
@@ -1928,7 +1955,13 @@ pub const Engine = struct {
             var o_arg: u32 = 2 * self.n_ff_exp;
             var i_arg = dim;
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&cnt_arg), @ptrCast(&off_arg), @ptrCast(&pt_arg), @ptrCast(&ps_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-            try self.rt.launch(ffn_gu_func, (o_arg + 31) / 32, N_EXPERT, 1, 256, 1, 1, 0, self.stream, &args);
+            if (M >= 16) {
+                const ffn_gu_func = if (lw.ffn_gate_up_type == .IQ3_S) pk.moe_grouped_wmma_iq3_s else pk.moe_grouped_wmma_iq3_xxs;
+                try self.rt.launch(ffn_gu_func, (o_arg + 63) / 64, N_EXPERT, 1, 128, 1, 1, 0, self.stream, &args);
+            } else {
+                const ffn_gu_func = if (lw.ffn_gate_up_type == .IQ3_S) self.k.moe_grouped_m4_iq3_s else self.k.moe_grouped_m4_iq3_xxs;
+                try self.rt.launch(ffn_gu_func, (o_arg + 31) / 32, N_EXPERT, 1, 256, 1, 1, 0, self.stream, &args);
+            }
         }
         {
             var gu_arg = self.d_p_exp_gate_up;
@@ -1940,7 +1973,6 @@ pub const Engine = struct {
             try self.rt.launch(self.k.situ_mul_f32, (self.n_ff_exp + 255) / 256, M * TOP_K, 1, 256, 1, 1, 0, self.stream, &args);
         }
         {
-            const ffn_dn_func = if (lw.ffn_down_type == .Q5_0) self.k.moe_grouped_m4_q5_0 else self.k.moe_grouped_m4_iq4_nl;
             var w_arg = lw.ffn_down_exps;
             var x_arg = self.d_p_exp_act;
             var cnt_arg = self.d_p_exp_counts;
@@ -1951,7 +1983,13 @@ pub const Engine = struct {
             var o_arg = dim;
             var i_arg = self.n_ff_exp;
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&cnt_arg), @ptrCast(&off_arg), @ptrCast(&pt_arg), @ptrCast(&ps_arg), @ptrCast(&y_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-            try self.rt.launch(ffn_dn_func, (dim + 63) / 64, N_EXPERT, 1, 256, 1, 1, 0, self.stream, &args);
+            if (M >= 16) {
+                const ffn_dn_func = if (lw.ffn_down_type == .Q5_0) pk.moe_grouped_wmma_q5_0 else pk.moe_grouped_wmma_iq4_nl;
+                try self.rt.launch(ffn_dn_func, (dim + 63) / 64, N_EXPERT, 1, 128, 1, 1, 0, self.stream, &args);
+            } else {
+                const ffn_dn_func = if (lw.ffn_down_type == .Q5_0) self.k.moe_grouped_m4_q5_0 else self.k.moe_grouped_m4_iq4_nl;
+                try self.rt.launch(ffn_dn_func, (dim + 63) / 64, N_EXPERT, 1, 256, 1, 1, 0, self.stream, &args);
+            }
         }
         {
             var eo_arg = self.d_p_exp_down;
@@ -1985,7 +2023,7 @@ pub const Engine = struct {
         var last_next_tok: u32 = 0;
 
         while (pos < tokens.len) {
-            const M: u32 = @intCast(@min(128, tokens.len - pos));
+            const M: u32 = @intCast(@min(512, tokens.len - pos));
             const chunk = tokens[pos .. pos + M];
             try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos, 4, hip.hipMemcpyHostToDevice, self.stream));
             try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, chunk.ptr, M * 4, hip.hipMemcpyHostToDevice, self.stream));
