@@ -73,3 +73,7 @@
 ### M3: Opt-in `--fp8-prefill` (`v_wmma_f32_16x16x16_fp8_fp8_w32_gfx12`)
 - **FP8 E4M3 Prefill Kernels:** Added `f32_to_fp8_pad`, `dequant_{q4_k,q8_0,q6_k}_fp8`, `gemm_fp8_wmma_prefill`, `gemm_bf16_fp8_wmma_prefill`, and `moe_grouped_fp8_{iq3_s,iq3_xxs,q5_0,iq4_nl}` using hardware `v_cvt_pk_fp8_f32` and `v_wmma_f32_16x16x16_fp8_fp8` (`6.9 KB` MoE LDS).
 - **Verified Gates (`--fp8-prefill`):** `12/12` prefill vs decode greedy parity PASS (`100%` top-1 agreement); `pp512: 1,148.28 tok/s`, `pp2048: 1,095.83 tok/s`, `8K NIAH: 10.1s (814.9 tok/s)` PASS, `14,960 MiB` VRAM.
+
+### M4: `q4rot` FWHT-128 KV Rotation & 0-VRAM Suffix Decoding
+- **`q4rot` Wave32/Wave64 FWHT-128 (`fwht128_f32`):** Added in-place Hadamard-128 rotation on full-attention `Q` and `K` (`--kv-q4rot`, opt-in; note default `Q4_0` remains primary since per-32-block scales already isolate RoPE frequency bands).
+- **0-VRAM Suffix Matcher (`src/suffix.zig`):** Added `<5 us` 4-gram CPU suffix drafter integrated with DSpark in `src/bench_spec.zig` (`draft` `9.05 -> 7.40 ms` JSON `n_max=2`, `54.36 tok/s` Code `n_max=3`, `128/128` greedy parity PASS, `15,186 MiB` VRAM).

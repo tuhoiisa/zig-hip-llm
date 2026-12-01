@@ -3,6 +3,7 @@ const gguf = @import("gguf.zig");
 const tokenizer = @import("tokenizer.zig");
 const engine = @import("engine.zig");
 const dspark = @import("dspark.zig");
+const suffix = @import("suffix.zig");
 
 extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) std.os.windows.BOOL;
 extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) std.os.windows.BOOL;
@@ -74,6 +75,10 @@ fn runSpec(
     }
 
     const spec_tokens = try alloc.alloc(u32, gen_len);
+    var sfx = suffix.SuffixMatcher.init(alloc);
+    defer sfx.deinit();
+    for (prompt_ids) |pid| try sfx.push(pid);
+    try sfx.push(last_out_tok);
     var generated: usize = 0;
     var anchor: u32 = last_out_tok;
     spec_tokens[generated] = anchor;
@@ -92,7 +97,9 @@ fn runSpec(
     while (generated < gen_len) {
         const td0 = nowNs();
         var drafts: [7]u32 = undefined;
-        try draft.draftBlock(anchor, cur_pos, n_max, true, drafts[0..n_max]);
+        if (sfx.draft(drafts[0..n_max]) == 0) {
+            try draft.draftBlock(anchor, cur_pos, n_max, true, drafts[0..n_max]);
+        }
         ns_draft += nowNs() - td0;
 
         var block_in: [8]u32 = undefined;
@@ -114,12 +121,14 @@ fn runSpec(
         steps += 1;
 
         for (0..n_accept) |i| {
+            try sfx.push(drafts[i]);
             if (generated < gen_len) {
                 spec_tokens[generated] = drafts[i];
                 generated += 1;
             }
         }
         const bonus = verify_out[n_accept];
+        try sfx.push(bonus);
         if (generated < gen_len) {
             spec_tokens[generated] = bonus;
             generated += 1;

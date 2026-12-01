@@ -80,10 +80,13 @@ pub fn main(init: std.process.Init) !void {
     var depth_pct: usize = 50;
     var passkey: []const u8 = "839247";
     var use_fp8 = false;
+    var use_q4rot = false;
     var pos_idx: usize = 0;
     while (args_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--fp8-prefill")) {
             use_fp8 = true;
+        } else if (std.mem.eql(u8, arg, "--kv-q4rot")) {
+            use_q4rot = true;
         } else {
             if (pos_idx == 0) target_ctx = try std.fmt.parseInt(usize, arg, 10)
             else if (pos_idx == 1) depth_pct = try std.fmt.parseInt(usize, arg, 10)
@@ -103,6 +106,7 @@ pub fn main(init: std.process.Init) !void {
     var eng = try engine.Engine.init(alloc, model_path, dec_hsaco, 262144);
     try eng.initPrefill(pre_hsaco);
     eng.fp8_prefill = use_fp8;
+    eng.kv_q4rot = use_q4rot;
     const vram_mib = try eng.vramUsedMiB();
     std.debug.print("Loaded ({s}) | VRAM: {d} MiB (cap 15565 MiB)\n", .{
         if (use_fp8) "FP8" else "FP16", vram_mib,

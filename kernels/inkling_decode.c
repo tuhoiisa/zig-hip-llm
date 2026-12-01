@@ -3408,3 +3408,41 @@ void moe_grouped_m4_iq4_nl(const uint8_t* __restrict__ W, const float* __restric
     }
 }
 
+// M4.1: Wave64 (2x subwave32) In-place FWHT-128 Rotation for q4rot KV cache
+// Grid: (ceil(n_vecs / 2), 1, 1), Block: (64, 1, 1)
+static inline float bpermute_sub32(uint32_t tid_base, uint32_t target_lane, float val) {
+    union { float f; int i; } u;
+    u.f = val;
+    u.i = __builtin_amdgcn_ds_bpermute((int)((tid_base | target_lane) << 2), u.i);
+    return u.f;
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(64, 64)))
+void fwht128_f32(float* __restrict__ X, uint32_t n_vecs) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t vid = __builtin_amdgcn_workgroup_id_x() * 2 + (tid >> 5);
+    if (vid >= n_vecs) return;
+    uint32_t tid_base = tid & 32;
+    uint32_t lane = tid & 31;
+    float* xp = X + (uint64_t)vid * 128 + lane * 4;
+    float4 v = *(const float4*)xp;
+    float a0 = v.x + v.y, a1 = v.x - v.y;
+    float a2 = v.z + v.w, a3 = v.z - v.w;
+    float b0 = a0 + a2, b2 = a0 - a2;
+    float b1 = a1 + a3, b3 = a1 - a3;
+    for (uint32_t s = 1; s <= 16; s <<= 1) {
+        float p0 = bpermute_sub32(tid_base, lane ^ s, b0);
+        float p1 = bpermute_sub32(tid_base, lane ^ s, b1);
+        float p2 = bpermute_sub32(tid_base, lane ^ s, b2);
+        float p3 = bpermute_sub32(tid_base, lane ^ s, b3);
+        if (lane & s) {
+            b0 = p0 - b0; b1 = p1 - b1; b2 = p2 - b2; b3 = p3 - b3;
+        } else {
+            b0 = b0 + p0; b1 = b1 + p1; b2 = b2 + p2; b3 = b3 + p3;
+        }
+    }
+    const float inv_sqrt128 = 0.08838834764831844f;
+    *(float4*)xp = (float4){ b0 * inv_sqrt128, b1 * inv_sqrt128, b2 * inv_sqrt128, b3 * inv_sqrt128 };
+}
+

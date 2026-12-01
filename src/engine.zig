@@ -133,6 +133,7 @@ pub const Kernels = struct {
     compute_tau_f32: hip.hipFunction_t,
     inc_pos_u32: hip.hipFunction_t,
     vec_scale_dev_f32: hip.hipFunction_t,
+    fwht128_f32: hip.hipFunction_t,
 
     pub fn load(rt: *const hip.HipRuntime, path: [*:0]const u8) !Kernels {
         var hmod: hip.hipModule_t = null;
@@ -206,6 +207,7 @@ pub const Kernels = struct {
             .moe_grouped_m4_iq3_xxs = try getF(rt, hmod, "moe_grouped_m4_iq3_xxs"),
             .moe_grouped_m4_q5_0 = try getF(rt, hmod, "moe_grouped_m4_q5_0"),
             .moe_grouped_m4_iq4_nl = try getF(rt, hmod, "moe_grouped_m4_iq4_nl"),
+            .fwht128_f32 = try getF(rt, hmod, "fwht128_f32"),
         };
     }
 
@@ -271,6 +273,7 @@ pub const PrefillKernels = struct {
     moe_grouped_fp8_iq3_xxs: hip.hipFunction_t,
     moe_grouped_fp8_q5_0: hip.hipFunction_t,
     moe_grouped_fp8_iq4_nl: hip.hipFunction_t,
+    fwht128_f32: hip.hipFunction_t,
 
     pub fn load(rt: *const hip.HipRuntime, path: [*:0]const u8) !PrefillKernels {
         var hmod: hip.hipModule_t = null;
@@ -318,6 +321,7 @@ pub const PrefillKernels = struct {
             .moe_grouped_fp8_iq3_xxs = try Kernels.getF(rt, hmod, "moe_grouped_fp8_iq3_xxs"),
             .moe_grouped_fp8_q5_0 = try Kernels.getF(rt, hmod, "moe_grouped_fp8_q5_0"),
             .moe_grouped_fp8_iq4_nl = try Kernels.getF(rt, hmod, "moe_grouped_fp8_iq4_nl"),
+            .fwht128_f32 = try Kernels.getF(rt, hmod, "fwht128_f32"),
         };
     }
 };
@@ -327,6 +331,7 @@ pub const Engine = struct {
     k: Kernels,
     pk: ?PrefillKernels = null,
     fp8_prefill: bool = false,
+    kv_q4rot: bool = false,
     stream: hip.hipStream_t,
     alloc: std.mem.Allocator,
 
@@ -1075,6 +1080,16 @@ pub const Engine = struct {
         }
 
         if (!swa) {
+            if (self.kv_q4rot) {
+                var q_arg = self.d_q;
+                var nq_arg = self.n_head;
+                var q_args = [_]?*anyopaque{ @ptrCast(&q_arg), @ptrCast(&nq_arg) };
+                try self.rt.launch(self.k.fwht128_f32, (self.n_head + 1) / 2, 1, 1, 64, 1, 1, 0, self.stream, &q_args);
+                var k_rot = self.d_k_conv;
+                var nk_arg = self.n_head_kv;
+                var k_args = [_]?*anyopaque{ @ptrCast(&k_rot), @ptrCast(&nk_arg) };
+                try self.rt.launch(self.k.fwht128_f32, (self.n_head_kv + 1) / 2, 1, 1, 64, 1, 1, 0, self.stream, &k_args);
+            }
             var k_arg = self.d_k_conv;
             var v_arg = self.d_v_conv;
             var kc_arg = self.k_caches[slot];
@@ -1827,6 +1842,16 @@ pub const Engine = struct {
 
         // Batched KV Store
         const cap: u32 = if (swa) self.n_swa else self.full_ctx_cap;
+        if (!swa and self.kv_q4rot) {
+            var q_arg = self.d_p_q;
+            var nq_arg = M * self.n_head;
+            var q_args = [_]?*anyopaque{ @ptrCast(&q_arg), @ptrCast(&nq_arg) };
+            try self.rt.launch(pk.fwht128_f32, nq_arg, 1, 1, 32, 1, 1, 0, self.stream, &q_args);
+            var k_rot = self.d_p_k_conv;
+            var nk_arg = M * self.n_head_kv;
+            var k_args = [_]?*anyopaque{ @ptrCast(&k_rot), @ptrCast(&nk_arg) };
+            try self.rt.launch(pk.fwht128_f32, nk_arg, 1, 1, 32, 1, 1, 0, self.stream, &k_args);
+        }
         {
             var k_arg = self.d_p_k_conv;
             var v_arg = self.d_p_v_conv;
