@@ -300,6 +300,100 @@ void gemm_q8_0_m(const block_q8_0* __restrict__ W, const float* __restrict__ X,
     }
 }
 
+// 9b. Quantize FP32 [M, in_dim] -> Q8_1 SoA (X_q: uint32_t[M*nb*8], X_d: float[M*nb])
+// Grid: (ceil(nb / 8), M, 1), Block: (256, 1, 1) -> 8 blocks of 32 floats per WG
+static __attribute__((address_space(3), loader_uninitialized)) int8_t lds_q8_buf[256];
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void quantize_q8_1_m(const float* __restrict__ X,
+                     uint32_t* __restrict__ X_q,
+                     float* __restrict__ X_d,
+                     uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t m = __builtin_amdgcn_workgroup_id_y();
+    uint32_t nb = in_dim >> 5;
+    uint32_t b = __builtin_amdgcn_workgroup_id_x() * 8 + (tid >> 5);
+    uint32_t l = tid & 31;
+    if (b >= nb) return;
+
+    float v = X[(uint64_t)m * in_dim + (b << 5) + l];
+    float av = v < 0.0f ? -v : v;
+    // Wave32 max reduction via ds_bpermute within the 64-lane wave
+    uint32_t base32 = tid & 32u;
+    for (uint32_t s = 1; s <= 16; s <<= 1) {
+        union { float f; int i; } u;
+        u.f = av;
+        u.i = __builtin_amdgcn_ds_bpermute((int)((base32 | (l ^ s)) << 2), u.i);
+        if (u.f > av) av = u.f;
+    }
+    float d = av / 127.0f;
+    float id = (av > 0.0f) ? (127.0f / av) : 0.0f;
+    int32_t qi = (int32_t)__builtin_rintf(v * id);
+    if (qi > 127) qi = 127;
+    if (qi < -127) qi = -127;
+    lds_q8_buf[tid] = (int8_t)qi;
+    LDS_BARRIER();
+    if (l < 8) {
+        uint32_t off = (tid & ~31u) + l * 4;
+        uint32_t p = ((uint32_t)(uint8_t)lds_q8_buf[off + 0])
+                   | (((uint32_t)(uint8_t)lds_q8_buf[off + 1]) << 8)
+                   | (((uint32_t)(uint8_t)lds_q8_buf[off + 2]) << 16)
+                   | (((uint32_t)(uint8_t)lds_q8_buf[off + 3]) << 24);
+        X_q[((uint64_t)m * nb + b) * 8 + l] = p;
+    }
+    if (l == 0) {
+        X_d[(uint64_t)m * nb + b] = d;
+    }
+}
+
+// 9c. SoA Q8_0 x Q8_1 GEMM using GFX12 v_dot4_i32_iu8 (sudot4) for M <= 8
+// W layout: qp = W (total_blocks * 32B, uint4 aligned), dp = W + total_blocks * 32B (uint16_t)
+// Grid: (ceil(out_dim / 64), 1, 1), Block: (256, 1, 1) -> subwave4 (64 rows/WG)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemm_q8_0_q8_1_m(const uint8_t* __restrict__ W,
+                      const uint32_t* __restrict__ X_q,
+                      const float* __restrict__ X_d,
+                      float* __restrict__ Y,
+                      uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 64 + (tid >> 2);
+    if (row >= out_dim) return;
+    uint32_t sub = tid & 3;
+    uint32_t nb = in_dim >> 5;
+    uint64_t total_blocks = (uint64_t)out_dim * nb;
+    const uint4* qp = (const uint4*)(W + ((uint64_t)row * nb) * 32);
+    const uint16_t* dp = (const uint16_t*)(W + total_blocks * 32) + (uint64_t)row * nb;
+
+    float acc[8] = {0,0,0,0,0,0,0,0};
+    for (uint32_t b = sub; b < nb; b += 4) {
+        float wd = fp16_to_f32(dp[b]);
+        uint4 w0 = qp[(uint64_t)b * 2 + 0];
+        uint4 w1 = qp[(uint64_t)b * 2 + 1];
+        for (uint32_t m = 0; m < M; m++) {
+            float xd = X_d[(uint64_t)m * nb + b];
+            const uint4* xq4 = (const uint4*)(X_q + ((uint64_t)m * nb + b) * 8);
+            uint4 x0 = xq4[0];
+            uint4 x1 = xq4[1];
+            int32_t idot = 0;
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.x, 1, (int32_t)x0.x, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.y, 1, (int32_t)x0.y, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.z, 1, (int32_t)x0.z, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.w, 1, (int32_t)x0.w, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.x, 1, (int32_t)x1.x, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.y, 1, (int32_t)x1.y, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.z, 1, (int32_t)x1.z, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.w, 1, (int32_t)x1.w, idot, 0);
+            acc[m] += (wd * xd) * (float)idot;
+        }
+    }
+    for (uint32_t m = 0; m < M; m++) {
+        float res = subwave4_sum(acc[m]);
+        if (sub == 0) Y[(uint64_t)m * out_dim + row] = res;
+    }
+}
+
 // 10. Top-16 selector per row over vocab_size (200058)
 // Grid: (n_rows, 1, 1), Block: (256, 1, 1)
 static __attribute__((address_space(3), loader_uninitialized)) float lds_tk_val[256];
@@ -313,12 +407,33 @@ void topk16_f32(const float* __restrict__ logits, uint32_t* __restrict__ out_ids
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
     const float* lr = logits + (uint64_t)r * vocab_size;
 
-    // 1-pass per-thread top-16 with threshold filter
+    // 1-pass per-thread top-16 with threshold filter (float4 coalesced loads)
     float tv[16];
     uint32_t ti[16];
     for (int k = 0; k < 16; k++) { tv[k] = -1e30f; ti[k] = 0; }
     float thresh = -1e30f;
-    for (uint32_t i = tid; i < vocab_size; i += 256) {
+    uint32_t vec_n = vocab_size >> 2;
+    const float4* lr4 = (const float4*)lr;
+    for (uint32_t vi = tid; vi < vec_n; vi += 256) {
+        float4 v4 = lr4[vi];
+        float vals[4] = { v4.x, v4.y, v4.z, v4.w };
+        for (int j = 0; j < 4; j++) {
+            float v = vals[j];
+            if (v > thresh) {
+                uint32_t idx = (vi << 2) + (uint32_t)j;
+                int pos = 15;
+                while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && idx < ti[pos - 1]))) {
+                    tv[pos] = tv[pos - 1];
+                    ti[pos] = ti[pos - 1];
+                    pos--;
+                }
+                tv[pos] = v;
+                ti[pos] = idx;
+                thresh = tv[15];
+            }
+        }
+    }
+    for (uint32_t i = (vec_n << 2) + tid; i < vocab_size; i += 256) {
         float v = lr[i];
         if (v > thresh) {
             int pos = 15;

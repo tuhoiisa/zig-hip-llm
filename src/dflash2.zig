@@ -14,6 +14,8 @@ pub const DFlash2Kernels = struct {
     swiglu_f32: hip.hipFunction_t,
     add_res_f32: hip.hipFunction_t,
     gemm_q8_0_m: hip.hipFunction_t,
+    quantize_q8_1_m: hip.hipFunction_t,
+    gemm_q8_0_q8_1_m: hip.hipFunction_t,
     topk16_f32: hip.hipFunction_t,
     selector_score_f32: hip.hipFunction_t,
     dflash2_gemm_q6_k_m8: hip.hipFunction_t,
@@ -32,6 +34,8 @@ pub const DFlash2Kernels = struct {
             .swiglu_f32 = try engine.Kernels.getF(rt, hmod, "swiglu_f32"),
             .add_res_f32 = try engine.Kernels.getF(rt, hmod, "add_res_f32"),
             .gemm_q8_0_m = try engine.Kernels.getF(rt, hmod, "gemm_q8_0_m"),
+            .quantize_q8_1_m = try engine.Kernels.getF(rt, hmod, "quantize_q8_1_m"),
+            .gemm_q8_0_q8_1_m = try engine.Kernels.getF(rt, hmod, "gemm_q8_0_q8_1_m"),
             .topk16_f32 = try engine.Kernels.getF(rt, hmod, "topk16_f32"),
             .selector_score_f32 = try engine.Kernels.getF(rt, hmod, "selector_score_f32"),
             .dflash2_gemm_q6_k_m8 = try engine.Kernels.getF(rt, hmod, "dflash2_gemm_q6_k_m8"),
@@ -110,8 +114,27 @@ pub const DFlash2Draft = struct {
     d_unary: ?*anyopaque,
     d_gate_sel: ?*anyopaque,
     d_scores: ?*anyopaque,
+    d_xq: ?*anyopaque,
+    d_xd: ?*anyopaque,
     draft_graph: hip.hipGraph_t = null,
     draft_graph_exec: hip.hipGraphExec_t = null,
+
+    fn uploadQ8SoA(alloc: std.mem.Allocator, rt: *const hip.HipRuntime, gf: *const gguf.GgufFile, name: []const u8) !?*anyopaque {
+        const idx = gf.tensor_map.get(name) orelse return error.MissingTensor;
+        const data = gf.tensorData(gf.tensors[idx]);
+        const n_blocks = data.len / 34;
+        const soa = try alloc.alloc(u8, data.len);
+        defer alloc.free(soa);
+        const qs_dst = soa[0 .. n_blocks * 32];
+        const d_dst = soa[n_blocks * 32 .. data.len];
+        for (0..n_blocks) |b| {
+            @memcpy(d_dst[b * 2 .. b * 2 + 2], data[b * 34 .. b * 34 + 2]);
+            @memcpy(qs_dst[b * 32 .. b * 32 + 32], data[b * 34 + 2 .. b * 34 + 34]);
+        }
+        const ptr = try rt.alloc(data.len);
+        try rt.upload(ptr, soa);
+        return ptr;
+    }
 
     fn uploadRaw(rt: *const hip.HipRuntime, gf: *const gguf.GgufFile, name: []const u8) !?*anyopaque {
         const idx = gf.tensor_map.get(name) orelse return error.MissingTensor;
@@ -144,19 +167,19 @@ pub const DFlash2Draft = struct {
             layers[l] = .{
                 .attn_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_norm.weight", .{l})),
                 .attn_conv_base = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_conv_base", .{l})),
-                .attn_conv_proj = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_conv_proj.weight", .{l})),
-                .wq = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q.weight", .{l})),
-                .wk = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k.weight", .{l})),
-                .wv = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v.weight", .{l})),
-                .wo = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_output.weight", .{l})),
+                .attn_conv_proj = try uploadQ8SoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_conv_proj.weight", .{l})),
+                .wq = try uploadQ8SoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q.weight", .{l})),
+                .wk = try uploadQ8SoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k.weight", .{l})),
+                .wv = try uploadQ8SoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v.weight", .{l})),
+                .wo = try uploadQ8SoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_output.weight", .{l})),
                 .q_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_norm.weight", .{l})),
                 .k_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_norm.weight", .{l})),
                 .ffn_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_norm.weight", .{l})),
                 .ffn_conv_base = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_conv_base", .{l})),
-                .ffn_conv_proj = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_conv_proj.weight", .{l})),
-                .ffn_gate = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate.weight", .{l})),
-                .ffn_up = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_up.weight", .{l})),
-                .ffn_down = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down.weight", .{l})),
+                .ffn_conv_proj = try uploadQ8SoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_conv_proj.weight", .{l})),
+                .ffn_gate = try uploadQ8SoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate.weight", .{l})),
+                .ffn_up = try uploadQ8SoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_up.weight", .{l})),
+                .ffn_down = try uploadQ8SoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down.weight", .{l})),
             };
         }
 
@@ -177,10 +200,10 @@ pub const DFlash2Draft = struct {
             .dk = dk,
             .alloc = alloc,
             .tok_embd_norm = try uploadRaw(rt, &gf, "token_embd_norm.weight"),
-            .fc_w = try uploadRaw(rt, &gf, "fc.weight"),
+            .fc_w = try uploadQ8SoA(alloc, rt, &gf, "fc.weight"),
             .enc_out_norm = try uploadRaw(rt, &gf, "enc.output_norm.weight"),
             .out_norm = try uploadRaw(rt, &gf, "output_norm.weight"),
-            .sel_hidden = try uploadRaw(rt, &gf, "selector_hidden.weight"),
+            .sel_hidden = try uploadQ8SoA(alloc, rt, &gf, "selector_hidden.weight"),
             .sel_pred = try uploadPinnedMapped(rt, &gf, "selector_predecessor.weight"),
             .sel_succ = try uploadPinnedMapped(rt, &gf, "selector_successor.weight"),
             .layers = layers,
@@ -205,18 +228,31 @@ pub const DFlash2Draft = struct {
             .d_unary = try rt.alloc(7 * 16 * 4),
             .d_gate_sel = try rt.alloc(7 * 256 * 4),
             .d_scores = try rt.alloc(7 * 16 * 16 * 4),
+            .d_xq = try rt.alloc(max_m * 4 * dim),
+            .d_xd = try rt.alloc(max_m * (4 * dim / 32) * 4),
         };
     }
 
-    fn launchGemmQ8(self: *DFlash2Draft, w: ?*anyopaque, x: ?*anyopaque, y: ?*anyopaque, m: u32, out_dim: u32, in_dim: u32) !void {
-        var w_arg = w;
+    fn launchQuantizeQ8_1(self: *DFlash2Draft, x: ?*anyopaque, m: u32, in_dim: u32) !void {
+        const nb = in_dim >> 5;
         var x_arg = x;
+        var q_arg = self.d_xq;
+        var d_arg = self.d_xd;
+        var i_arg = in_dim;
+        var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&q_arg), @ptrCast(&d_arg), @ptrCast(&i_arg) };
+        try self.eng.rt.launch(self.dk.quantize_q8_1_m, (nb + 7) / 8, m, 1, 256, 1, 1, 0, self.eng.stream, &args);
+    }
+
+    fn launchGemmQ8SoA(self: *DFlash2Draft, w: ?*anyopaque, y: ?*anyopaque, m: u32, out_dim: u32, in_dim: u32) !void {
+        var w_arg = w;
+        var q_arg = self.d_xq;
+        var d_arg = self.d_xd;
         var y_arg = y;
         var m_arg = m;
         var o_arg = out_dim;
         var i_arg = in_dim;
-        var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&y_arg), @ptrCast(&m_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-        try self.eng.rt.launch(self.dk.gemm_q8_0_m, (out_dim + 63) / 64, 1, 1, 256, 1, 1, 0, self.eng.stream, &args);
+        var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&q_arg), @ptrCast(&d_arg), @ptrCast(&y_arg), @ptrCast(&m_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
+        try self.eng.rt.launch(self.dk.gemm_q8_0_q8_1_m, (out_dim + 63) / 64, 1, 1, 256, 1, 1, 0, self.eng.stream, &args);
     }
 
     fn launchRmsNorm(self: *DFlash2Draft, x: ?*anyopaque, w: ?*anyopaque, out: ?*anyopaque, m: u32, dim: u32) !void {
@@ -267,13 +303,15 @@ pub const DFlash2Draft = struct {
             var args = [_]?*anyopaque{ @ptrCast(&t_arg), @ptrCast(&o_arg), @ptrCast(&n_arg), @ptrCast(&ts_arg), @ptrCast(&d_arg) };
             try rt.launch(self.dk.pack_taps_f32, (self.dim + 255) / 256, n_tokens, 1, 256, 1, 1, 0, stream, &args);
         }
-        try self.launchGemmQ8(self.fc_w, self.d_ctx_in, self.d_ctx_g, n_tokens, self.dim, 4 * self.dim);
+        try self.launchQuantizeQ8_1(self.d_ctx_in, n_tokens, 4 * self.dim);
+        try self.launchGemmQ8SoA(self.fc_w, self.d_ctx_g, n_tokens, self.dim, 4 * self.dim);
         try self.launchRmsNorm(self.d_ctx_g, self.enc_out_norm, self.d_ctx_g, n_tokens, self.dim);
 
+        try self.launchQuantizeQ8_1(self.d_ctx_g, n_tokens, self.dim);
         for (0..self.n_layer) |l| {
             const lw = &self.layers[l];
-            try self.launchGemmQ8(lw.wk, self.d_ctx_g, self.d_k, n_tokens, 1024, self.dim);
-            try self.launchGemmQ8(lw.wv, self.d_ctx_g, self.d_v, n_tokens, 1024, self.dim);
+            try self.launchGemmQ8SoA(lw.wk, self.d_k, n_tokens, 1024, self.dim);
+            try self.launchGemmQ8SoA(lw.wv, self.d_v, n_tokens, 1024, self.dim);
             try self.launchQkRope(self.d_k, lw.k_norm, self.n_head_kv, n_tokens);
             var k_arg = self.d_k;
             var v_arg = self.d_v;
@@ -316,11 +354,13 @@ pub const DFlash2Draft = struct {
         for (0..self.n_layer) |l| {
             const lw = &self.layers[l];
             try self.launchRmsNorm(self.d_x, lw.attn_norm, self.d_norm, M, self.dim);
-            try self.launchGemmQ8(lw.attn_conv_proj, self.d_norm, self.d_dyn, M, 576, self.dim);
+            try self.launchQuantizeQ8_1(self.d_norm, M, self.dim);
+            try self.launchGemmQ8SoA(lw.attn_conv_proj, self.d_dyn, M, 576, self.dim);
             try self.launchConv(self.d_norm, self.d_dyn, lw.attn_conv_base, self.d_ctx_g, M, 0);
-            try self.launchGemmQ8(lw.wq, self.d_ctx_g, self.d_q, M, 4096, self.dim);
-            try self.launchGemmQ8(lw.wk, self.d_ctx_g, self.d_k, M, 1024, self.dim);
-            try self.launchGemmQ8(lw.wv, self.d_ctx_g, self.d_v, M, 1024, self.dim);
+            try self.launchQuantizeQ8_1(self.d_ctx_g, M, self.dim);
+            try self.launchGemmQ8SoA(lw.wq, self.d_q, M, 4096, self.dim);
+            try self.launchGemmQ8SoA(lw.wk, self.d_k, M, 1024, self.dim);
+            try self.launchGemmQ8SoA(lw.wv, self.d_v, M, 1024, self.dim);
             try self.launchQkRope(self.d_q, lw.q_norm, self.n_head, M);
             try self.launchQkRope(self.d_k, lw.k_norm, self.n_head_kv, M);
 
@@ -341,7 +381,8 @@ pub const DFlash2Draft = struct {
                 try rt.launch(self.dk.dflash2_attn_f32, self.n_head, M, 1, 64, 1, 1, 0, stream, &args);
             }
 
-            try self.launchGemmQ8(lw.wo, self.d_attn_out, self.d_proj, M, self.dim, 4096);
+            try self.launchQuantizeQ8_1(self.d_attn_out, M, 4096);
+            try self.launchGemmQ8SoA(lw.wo, self.d_proj, M, self.dim, 4096);
             try self.launchConv(self.d_proj, self.d_dyn, lw.attn_conv_base, self.d_ctx_g, M, 1);
             {
                 var a_arg = self.d_x;
@@ -353,10 +394,12 @@ pub const DFlash2Draft = struct {
             }
 
             try self.launchRmsNorm(self.d_x, lw.ffn_norm, self.d_norm, M, self.dim);
-            try self.launchGemmQ8(lw.ffn_conv_proj, self.d_norm, self.d_dyn, M, 576, self.dim);
+            try self.launchQuantizeQ8_1(self.d_norm, M, self.dim);
+            try self.launchGemmQ8SoA(lw.ffn_conv_proj, self.d_dyn, M, 576, self.dim);
             try self.launchConv(self.d_norm, self.d_dyn, lw.ffn_conv_base, self.d_ctx_g, M, 0);
-            try self.launchGemmQ8(lw.ffn_gate, self.d_ctx_g, self.d_gate, M, self.n_ff, self.dim);
-            try self.launchGemmQ8(lw.ffn_up, self.d_ctx_g, self.d_up, M, self.n_ff, self.dim);
+            try self.launchQuantizeQ8_1(self.d_ctx_g, M, self.dim);
+            try self.launchGemmQ8SoA(lw.ffn_gate, self.d_gate, M, self.n_ff, self.dim);
+            try self.launchGemmQ8SoA(lw.ffn_up, self.d_up, M, self.n_ff, self.dim);
             {
                 var g_arg = self.d_gate;
                 var u_arg = self.d_up;
@@ -365,7 +408,8 @@ pub const DFlash2Draft = struct {
                 var args = [_]?*anyopaque{ @ptrCast(&g_arg), @ptrCast(&u_arg), @ptrCast(&o_arg), @ptrCast(&d_arg) };
                 try rt.launch(self.dk.swiglu_f32, (self.n_ff + 255) / 256, M, 1, 256, 1, 1, 0, stream, &args);
             }
-            try self.launchGemmQ8(lw.ffn_down, self.d_gate, self.d_proj, M, self.dim, self.n_ff);
+            try self.launchQuantizeQ8_1(self.d_gate, M, self.n_ff);
+            try self.launchGemmQ8SoA(lw.ffn_down, self.d_proj, M, self.dim, self.n_ff);
             try self.launchConv(self.d_proj, self.d_dyn, lw.ffn_conv_base, self.d_ctx_g, M, 1);
             {
                 var a_arg = self.d_x;
@@ -398,7 +442,8 @@ pub const DFlash2Draft = struct {
             var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&id_arg), @ptrCast(&val_arg), @ptrCast(&v_arg) };
             try rt.launch(self.dk.topk16_f32, 7, 1, 1, 256, 1, 1, 0, stream, &args);
         }
-        try self.launchGemmQ8(self.sel_hidden, h_pos1, self.d_gate_sel, 7, self.sel_rank, self.dim);
+        try self.launchQuantizeQ8_1(h_pos1, 7, self.dim);
+        try self.launchGemmQ8SoA(self.sel_hidden, self.d_gate_sel, 7, self.sel_rank, self.dim);
         {
             var p_arg = self.sel_pred;
             var s_arg = self.sel_succ;
