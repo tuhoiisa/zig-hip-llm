@@ -2909,7 +2909,7 @@ static inline void gemm_m4_q4_k_row(const uint8_t* __restrict__ W, const float* 
     const uint8_t* qp_row = W + ((uint64_t)row * nb) * 128;
     const uint8_t* mp_row = W + total_blocks * 128 + ((uint64_t)row * nb) * 16;
     uint32_t total_sub = nb << 3;
-    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint32_t s = sub_lane; s < total_sub; s += 8) {
         uint32_t b = s >> 3;
         uint32_t is = s & 7;
@@ -2925,8 +2925,8 @@ static inline void gemm_m4_q4_k_row(const uint8_t* __restrict__ W, const float* 
         uint32_t sub = is & 1;
         const uint4* q4 = (const uint4*)(qp_row + (uint64_t)b * 128 + chunk * 32);
         uint32_t x_off = (b << 8) + is * 32;
-        float sq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float sx[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sq[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float sx[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         uint32_t shift = sub * 4;
         for (int h = 0; h < 2; h++) {
             uint4 qv = q4[h];
@@ -3006,7 +3006,7 @@ void gemm_m4_q6_k(const uint8_t* __restrict__ W, const float* __restrict__ x, fl
     const uint8_t* qp_row = W + ((uint64_t)row * nb) * 208;
     const uint16_t* dp_row = (const uint16_t*)(W + total_blocks * 208) + (uint64_t)row * nb;
     uint32_t total_sub = nb << 3;
-    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint32_t s = sub_lane; s < total_sub; s += 8) {
         uint32_t b = s >> 3;
         uint32_t sub = s & 7;
@@ -3060,10 +3060,10 @@ static inline void gemm_m4_q8_0_row(const block_q8_0* __restrict__ W, const floa
                                     uint32_t M, uint32_t row, uint32_t out_dim, uint32_t sub_lane, uint32_t in_dim) {
     uint32_t nb = in_dim >> 5;
     const block_q8_0* w_row = W + (uint64_t)row * nb;
-    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint32_t b = sub_lane; b < nb; b += 8) {
         float d = fp16_to_f32(w_row[b].d);
-        float bsum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float bsum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         for (int h = 0; h < 2; h++) {
             float w[16];
             for (int l = 0; l < 16; l++) w[l] = (float)w_row[b].qs[h * 16 + l];

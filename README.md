@@ -50,6 +50,10 @@ zig ld.lld -shared kernels/inkling_decode.o -o kernels/inkling_decode.hsaco
 # Wave32 prefill kernels
 zig clang -target amdgcn-amd-amdhsa -mcpu=gfx1200 -mno-wavefrontsize64 -O3 -c kernels/inkling_prefill.c -o kernels/inkling_prefill.o
 zig ld.lld -shared kernels/inkling_prefill.o -o kernels/inkling_prefill.hsaco
+
+# DFlash2 speculative draft kernels
+zig clang -target amdgcn-amd-amdhsa -mcpu=gfx1200 -mwavefrontsize64 -O3 -c kernels/dflash2.c -o kernels/dflash2.o
+zig ld.lld -shared kernels/dflash2.o -o kernels/dflash2.hsaco
 ```
 
 3. Run decode, prefill benchmarks, or Needle-in-a-Haystack (isolating the discrete GPU with `HIP_VISIBLE_DEVICES=0`):
@@ -65,6 +69,9 @@ zig run -O ReleaseFast src/bench_prefill_niah.zig
 
 # Needle-in-a-Haystack (ctx_len, depth_pct, passkey)
 zig run -O ReleaseFast src/run_niah.zig -- 8192 50 839247
+
+# DFlash2 Q8_0 speculative decode benchmark (requires Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf in models/)
+zig run -O ReleaseFast src/bench_dflash2.zig
 ```
 
 ## Third-Party Notices

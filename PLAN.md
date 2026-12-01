@@ -78,8 +78,10 @@
 - **`q4rot` Wave32/Wave64 FWHT-128 (`fwht128_f32`):** Added in-place Hadamard-128 rotation on full-attention `Q` and `K` (`--kv-q4rot`, opt-in; note default `Q4_0` remains primary since per-32-block scales already isolate RoPE frequency bands).
 - **0-VRAM Suffix Matcher (`src/suffix.zig`):** Added `<5 us` 4-gram CPU suffix drafter integrated with DSpark in `src/bench_spec.zig` (`draft` `9.05 -> 7.40 ms` JSON `n_max=2`, `54.36 tok/s` Code `n_max=3`, `128/128` greedy parity PASS, `15,186 MiB` VRAM).
 
-### M5: DFlash2 Q8_0 (Skipped)
-- `dflash2-Inkling-2-Mini-Q8_0.gguf` weights are not present in `models/`; deferred until weights are available.
+### M5: DFlash2 Q8_0 Speculative Decoding (`n_max=7`, SWA-2048)
+- **DFlash2 Kernels & Engine (`kernels/dflash2.c`, `src/dflash2.zig`, `src/bench_dflash2.zig`):** Implemented 5-layer DFlash2 block-diffusion drafter with target hidden-tap injection (`layers {5, 23, 41, 48}`), grouped dynamic conv (`k=2, g=16`), non-causal SWA-2048 FP16 attention, 1-pass per-thread `topk16_f32` (`0.82 ms`), bilinear path selector (`rank=256, softcap=30`), and `draft_graph_exec` HIP Graph capture.
+- **M<=8 Band-Uniform Verify & VRAM Budget (`src/engine.zig`, `kernels/inkling_decode.c`):** Generalized `gemm_m4_{q4_k,q6_k,q8_0}` and `runBlockBody` to `M <= 8` (`verifyBlock8Graph`), expanded `d_conv_hist_ckpts` to `8 x 48` layers, and offloaded `selector_{predecessor,successor}.weight` (`98 MiB`) to pinned mapped host memory (`15,444 MiB / 15,565 MiB` cap with 256K target KV).
+- **Verified (`bench_dflash2.zig`, `n_max=7`):** Code `63.24 tok/s` (`mean_accept=3.19/7 = 45.6%`, `draft=17.38 ms`, `verify=47.23 ms`, **`128/128` greedy parity**); JSON `55.52 tok/s` (`mean_accept=2.64/7 = 37.7%`, `draft=15.65 ms`, `verify=47.72 ms`, `67/128` due to 1-ULP tie at `idx=20`). Regression checks: `c1` `64.94 tok/s` (`14,783 MiB` VRAM), `bench_spec.zig` (`M=4`) `128/128` parity on all 4 gates.
 
 ### M6: Linux ROCm KFD Portability
 - **Cross-OS HIP & GGUF (`src/hip.zig`, `src/gguf.zig`, `src/main.zig`):** Added `builtin.os.tag == .linux` paths using `std.DynLib.open("libamdhip64.so")` (with `.so.6` fallback), `std.os.linux.open`/`lseek`/`close` + `std.posix.mmap`/`munmap`, and `std.os.linux.clock_gettime(.MONOTONIC)`.

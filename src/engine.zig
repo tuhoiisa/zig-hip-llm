@@ -479,6 +479,8 @@ pub const Engine = struct {
     decode_graph_exec: hip.hipGraphExec_t = null,
     verify_graph_4: hip.hipGraph_t = null,
     verify_graph_exec_4: hip.hipGraphExec_t = null,
+    verify_graph_8: hip.hipGraph_t = null,
+    verify_graph_exec_8: hip.hipGraphExec_t = null,
     d_verify_out_ids: ?*anyopaque = null,
 
     pub fn init(alloc: std.mem.Allocator, model_path: [*:0]const u8, hsaco_path: [*:0]const u8, full_ctx_cap: u32) !Engine {
@@ -1421,13 +1423,13 @@ pub const Engine = struct {
         self.d_p_logits = try self.rt.alloc(4 * self.n_vocab_unpadded * 4);
         self.conv_hist_bytes = (2 * kv_dim + 2 * dim) * 3 * 4;
         self.d_conv_hist_snap = try self.rt.alloc(self.conv_hist.len * self.conv_hist_bytes);
-        self.d_conv_hist_ckpts = try self.rt.alloc(4 * self.conv_hist.len * self.conv_hist_bytes);
+        self.d_conv_hist_ckpts = try self.rt.alloc(8 * self.conv_hist.len * self.conv_hist_bytes);
         self.d_verify_out_ids = try self.rt.alloc(8 * 4);
     }
 
     fn launchGemmPrefill(self: *Engine, w: ?*anyopaque, wtype: gguf.GgmlType, x: ?*anyopaque, y: ?*anyopaque, M: u32, out_dim: u32, in_dim: u32) !void {
         const pk = &self.pk.?;
-        if (M <= 4 and (wtype == .Q4_K or wtype == .Q6_K or wtype == .Q8_0)) {
+        if (M <= 8 and (wtype == .Q4_K or wtype == .Q6_K or wtype == .Q8_0)) {
             const f = switch (wtype) {
                 .Q4_K => self.k.gemm_m4_q4_k,
                 .Q6_K => self.k.gemm_m4_q6_k,
@@ -1531,7 +1533,7 @@ pub const Engine = struct {
         const pk = &self.pk.?;
         const dim = self.n_embd;
         const c_u32: u32 = @intCast(ctrl);
-        if (M <= 4 and lp.ctrl_down_type[ctrl] == .F32 and lp.ctrl_gain_type[ctrl] == .F32 and lp.ctrl_forget_type[ctrl] == .F32) {
+        if (M <= 8 and lp.ctrl_down_type[ctrl] == .F32 and lp.ctrl_gain_type[ctrl] == .F32 and lp.ctrl_forget_type[ctrl] == .F32) {
             {
                 var w_arg = lp.ctrl_down[ctrl];
                 var c_arg = cur;
@@ -1668,7 +1670,7 @@ pub const Engine = struct {
                 inp_k = self.d_p_inp_q;
                 inp_v = self.d_p_inp_q;
             }
-        } else if (M <= 4) {
+        } else if (M <= 8) {
             var x0 = inp_q; var w0 = lw.attn_q_inp_norm; var y0 = self.d_p_inp_q;
             var x1 = inp_k; var w1 = lw.attn_k_inp_norm; var y1 = self.d_p_inp_k;
             var x2 = inp_v; var w2 = lw.attn_v_inp_norm; var y2 = self.d_p_inp_v;
@@ -1689,7 +1691,7 @@ pub const Engine = struct {
 
         // Wave32 WMMA GEMMs (or horizontal M<=4 GEMVs) for Q, K, V, R, sinks, gate
         const r_dim = self.n_head * self.n_rel;
-        const did_qkvr = (M <= 4 and lw.wq_type == .Q4_K and lw.wk_type == .Q4_K and lw.wv_type == .Q4_K and lw.attn_rel_type == .Q4_K);
+        const did_qkvr = (M <= 8 and lw.wq_type == .Q4_K and lw.wk_type == .Q4_K and lw.wv_type == .Q4_K and lw.attn_rel_type == .Q4_K);
         if (did_qkvr) {
             var wq_a = lw.wq; var wk_a = lw.wk; var wv_a = lw.wv; var wr_a = lw.attn_rel;
             var xq_a = inp_q; var xk_a = inp_k; var xv_a = inp_v;
@@ -1758,7 +1760,7 @@ pub const Engine = struct {
         if (!did_qkvr) {
             try self.launchGemmPrefill(lw.attn_rel, lw.attn_rel_type, inp_q, self.d_p_r, M, r_dim, dim);
         }
-        const did_gate_sink = (M <= 4 and lw.wqkv_gate_type == .Q8_0 and lw.attn_sink_proj_type == .Q8_0);
+        const did_gate_sink = (M <= 8 and lw.wqkv_gate_type == .Q8_0 and lw.attn_sink_proj_type == .Q8_0);
         if (did_gate_sink) {
             var wg_a = lw.wqkv_gate; var ws_a = lw.attn_sink_proj;
             var x_a = inp_q; var yg_a = self.d_p_attn_gate; var ys_a = self.d_p_sinks;
@@ -1772,7 +1774,7 @@ pub const Engine = struct {
         // Clip Q, K, R + RMSNorm V
         const apply_tau: u32 = if (swa) 0 else 1;
         const inv_f: f32 = 1.0 / self.log_scale_floor;
-        if (M <= 4) {
+        if (M <= 8) {
             var q_arg = self.d_p_q;
             var qc_arg = lw.attn_q_clip;
             var k_arg = self.d_p_k_conv;
@@ -2408,6 +2410,23 @@ pub const Engine = struct {
         try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, 16, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.verify_graph_exec_4, self.stream));
         try hip.check(self.rt.hipMemcpyAsync(out_next_toks, self.d_verify_out_ids, 16, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+    }
+
+    pub fn verifyBlock8Graph(self: *Engine, start_pos: u32, tokens: *const [8]u32, gemm_q6_k_m8_fn: hip.hipFunction_t, out_next_toks: *[8]u32) !void {
+        if (self.verify_graph_exec_8 == null) {
+            self.save_conv_ckpts = true;
+            try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
+            try self.runBlockBody(8, gemm_q6_k_m8_fn);
+            try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graph_8));
+            try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_exec_8, self.verify_graph_8, null, null, 0));
+            self.save_conv_ckpts = false;
+        }
+        var pos_mut = start_pos;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, 32, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipGraphLaunch(self.verify_graph_exec_8, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(out_next_toks, self.d_verify_out_ids, 32, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 };
