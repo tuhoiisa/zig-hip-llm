@@ -188,7 +188,9 @@ void dflash2_attn_f32(const float* __restrict__ Q,
     uint32_t kv_h = h / (n_head / n_head_kv);
     uint32_t kv_dim = n_head_kv * 128;
     uint32_t pos_anchor = pos_ptr[0];
-    uint32_t kv_start = (pos_anchor + M > window) ? (pos_anchor + M - window) : 0;
+    uint32_t min_valid = pos_ptr[1];
+    uint32_t swa_start = (pos_anchor + M > window) ? (pos_anchor + M - window) : 0;
+    uint32_t kv_start = (swa_start > min_valid) ? swa_start : min_valid;
 
     const float* qp = Q + ((uint64_t)qt * n_head + h) * 128;
     float q0 = qp[lane];

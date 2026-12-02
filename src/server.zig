@@ -402,11 +402,10 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
     var first_tok: u32 = 0;
     const use_sampling = (sparams.temperature > 0.0 or sparams.repeat_penalty != 1.0);
 
-    if (state.draft) |*df| {
-        try df.reset();
-    }
-
     if (lookup.exact_hit) {
+        if (state.draft) |*df| {
+            try df.resetAt(@intCast(prompt_ids.len));
+        }
         first_tok = lookup.cached_next_tok;
         if (use_sampling) {
             first_tok = try state.eng.sampleLastPrefillLogits(&state.samp, recent_tokens.items, sparams);
@@ -422,11 +421,12 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
 
         if (state.draft) |*df| {
             const rem = prompt_ids.len - cur_start;
-            const tail: usize = @min(16, rem);
+            const tail: usize = @min(64, rem);
             if (rem > tail) {
                 _ = try state.eng.prefillFrom(prompt_ids[cur_start .. prompt_ids.len - tail], @intCast(cur_start));
                 cur_start = prompt_ids.len - tail;
             }
+            try df.resetAt(@intCast(cur_start));
             var cp = cur_start;
             while (cp < prompt_ids.len) {
                 const chunk_len = @min(8, prompt_ids.len - cp);
@@ -632,7 +632,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             // Check adaptive promotion c1 -> dflash2 with clean re-entry invariant
             if (state.draft != null and ctrl.onC1Token(piece_for_cue)) {
                 var df = &state.draft.?;
-                try df.reset();
+                try df.resetAt(cur_pos);
                 var tap_out: [8]u32 = undefined;
                 try state.eng.runBlock(cur_pos, &.{anchor}, true, state.eng.k.gemm_m4_q6_k, tap_out[0..1]);
                 try df.injectContext(state.eng.d_p_taps, 1, 1, cur_pos);
@@ -672,6 +672,24 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
         (@as(f64, @floatFromInt(total_spec_accepted)) / @as(f64, @floatFromInt(total_spec_drafted))) * 100.0
     else
         0.0;
+
+    std.debug.print(
+        "[req] prompt={d} (cached={d}, prefill={d} in {d:.1} ms = {d:.1} tok/s) | gen={d} in {d:.1} ms = {d:.1} tok/s | temp={d:.2} | spec_acc={d}/{d} ({d:.1}%)\n",
+        .{
+            prompt_ids.len,
+            prefix_cache_hit,
+            prefilled_new,
+            @as(f64, @floatFromInt(prefill_ns)) / 1e6,
+            prefill_tps,
+            completion_tokens,
+            @as(f64, @floatFromInt(dec_ns)) / 1e6,
+            decode_tps,
+            sparams.temperature,
+            total_spec_accepted,
+            total_spec_drafted,
+            spec_accept_pct,
+        },
+    );
 
     // Update prefix cache for next turn
     try state.cache.updateCachedTokens(recent_tokens.items, anchor);

@@ -95,6 +95,7 @@ pub const DFlash2Draft = struct {
     v_caches: [5]?*anyopaque,
 
     // Scratch buffers
+    ctx_start_pos: u32 = 0,
     d_tok_ids: ?*anyopaque,
     d_pos: ?*anyopaque,
     d_ctx_in: ?*anyopaque,
@@ -210,7 +211,7 @@ pub const DFlash2Draft = struct {
             .k_caches = k_caches,
             .v_caches = v_caches,
             .d_tok_ids = try rt.alloc(max_m * 4),
-            .d_pos = try rt.alloc(4),
+            .d_pos = try rt.alloc(8),
             .d_ctx_in = try rt.alloc(max_m * 4 * dim * 4),
             .d_ctx_g = try rt.alloc(max_m * dim * 4),
             .d_x = try rt.alloc(max_m * dim * 4),
@@ -289,11 +290,18 @@ pub const DFlash2Draft = struct {
     }
 
     pub fn reset(self: *DFlash2Draft) !void {
+        return self.resetAt(0);
+    }
+
+    pub fn resetAt(self: *DFlash2Draft, start_pos: u32) !void {
         const kv_bytes: usize = @as(usize, self.swa) * 1024 * 2;
         for (0..self.n_layer) |l| {
             try hip.check(self.eng.rt.hipMemsetAsync(self.k_caches[l], 0, kv_bytes, self.eng.stream));
             try hip.check(self.eng.rt.hipMemsetAsync(self.v_caches[l], 0, kv_bytes, self.eng.stream));
         }
+        self.ctx_start_pos = start_pos;
+        var pos_pair = [2]u32{ start_pos, start_pos };
+        try hip.check(self.eng.rt.hipMemcpyAsync(self.d_pos, &pos_pair, 8, hip.hipMemcpyHostToDevice, self.eng.stream));
         try hip.check(self.eng.rt.hipStreamSynchronize(self.eng.stream));
     }
 
@@ -340,9 +348,9 @@ pub const DFlash2Draft = struct {
         const M: u32 = 8;
 
         var toks: [8]u32 = .{ anchor_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok };
-        var pos_mut = pos_anchor;
+        var pos_pair = [2]u32{ pos_anchor, self.ctx_start_pos };
         try hip.check(rt.hipMemcpyAsync(self.d_tok_ids, &toks, 8 * 4, hip.hipMemcpyHostToDevice, stream));
-        try hip.check(rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, stream));
+        try hip.check(rt.hipMemcpyAsync(self.d_pos, &pos_pair, 8, hip.hipMemcpyHostToDevice, stream));
 
         if (self.draft_graph_exec == null) {
             try hip.check(rt.hipStreamBeginCapture(stream, 0));
