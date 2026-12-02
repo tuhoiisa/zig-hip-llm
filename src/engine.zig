@@ -510,8 +510,13 @@ pub const Engine = struct {
 
     decode_graph: hip.hipGraph_t = null,
     decode_graph_exec: hip.hipGraphExec_t = null,
+    decode_graph_sampled: hip.hipGraph_t = null,
+    decode_graph_exec_sampled: hip.hipGraphExec_t = null,
     verify_graphs: [9]hip.hipGraph_t = @splat(null),
     verify_graph_execs: [9]hip.hipGraphExec_t = @splat(null),
+    verify_graphs_sampled: [9]hip.hipGraph_t = @splat(null),
+    verify_graph_execs_sampled: [9]hip.hipGraphExec_t = @splat(null),
+    swa_n_splits: u32 = 4,
     d_verify_out_ids: ?*anyopaque = null,
     d_p_q8_cur: ?*anyopaque = null,
     d_p_q8_exp_act: ?*anyopaque = null,
@@ -1146,7 +1151,7 @@ pub const Engine = struct {
 
         // GQA-Grouped Split-KV FlashDecoding + Fused Combine (with sigmoid gate when did_gate_sink)
         {
-            const n_splits: u32 = if (swa) 4 else 16;
+            const n_splits: u32 = if (swa) self.swa_n_splits else 16;
             var q_arg = self.d_q;
             var kc_arg = self.k_caches[slot];
             var vc_arg = self.v_caches[slot];
@@ -1301,7 +1306,7 @@ pub const Engine = struct {
         }
     }
 
-    fn captureDecodeGraph(self: *Engine) !void {
+    fn captureDecodeGraphTo(self: *Engine, out_graph: *hip.hipGraph_t, out_exec: *hip.hipGraphExec_t) !void {
         const dim = self.n_embd;
         try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
 
@@ -1381,8 +1386,12 @@ pub const Engine = struct {
             try self.rt.launch(self.k.inc_pos_u32, 1, 1, 1, 64, 1, 1, 0, self.stream, &args);
         }
 
-        try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.decode_graph));
-        try hip.check(self.rt.hipGraphInstantiate(&self.decode_graph_exec, self.decode_graph, null, null, 0));
+        try hip.check(self.rt.hipStreamEndCapture(self.stream, out_graph));
+        try hip.check(self.rt.hipGraphInstantiate(out_exec, out_graph.*, null, null, 0));
+    }
+
+    fn captureDecodeGraph(self: *Engine) !void {
+        try self.captureDecodeGraphTo(&self.decode_graph, &self.decode_graph_exec);
     }
 
     pub fn resetState(self: *Engine) !void {
@@ -1445,7 +1454,7 @@ pub const Engine = struct {
         try self.rt.launch(self.k.topk64_softcap_f32, m_rows, 1, 1, 256, 1, 1, 0, self.stream, &args);
     }
 
-    /// Sampled c1 step using GPU top-64 + inline softcap + exact sum_exp (516 bytes D2H).
+    /// Sampled c1 step using n_splits=16 SWA + GPU top-64 + inline softcap + exact sum_exp (516 bytes D2H).
     pub fn stepTokenSampled(
         self: *Engine,
         tok_id: u32,
@@ -1456,9 +1465,14 @@ pub const Engine = struct {
         if (params.temperature <= 0.0 and params.repeat_penalty == 1.0) {
             return self.stepToken(tok_id);
         }
+        if (self.decode_graph_exec_sampled == null) {
+            self.swa_n_splits = 16;
+            defer self.swa_n_splits = 4;
+            try self.captureDecodeGraphTo(&self.decode_graph_sampled, &self.decode_graph_exec_sampled);
+        }
         var tid = tok_id;
         try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &tid, 4, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipGraphLaunch(self.decode_graph_exec, self.stream));
+        try hip.check(self.rt.hipGraphLaunch(self.decode_graph_exec_sampled, self.stream));
         try self.runTopK64(self.d_logits, 1, params.temperature, 1);
         var ids: [64]u32 = undefined;
         var vals: [64]f32 = undefined;
@@ -1468,6 +1482,53 @@ pub const Engine = struct {
         try hip.check(self.rt.hipMemcpyAsync(&sum_exp, self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
         return samp.sampleTop64(&ids, &vals, sum_exp, recent_tokens, params);
+    }
+
+    /// Graphed M=1 step that also captures d_p_taps for DFlash2 re-seeding.
+    pub fn stepTokenCaptureTaps(
+        self: *Engine,
+        tok_id: u32,
+        pos: u32,
+        samp: *sampler.Sampler,
+        recent_tokens: []const u32,
+        params: sampler.SamplerParams,
+    ) !u32 {
+        const use_samp = (params.temperature > 0.0 or params.repeat_penalty != 1.0);
+        const exec_ptr = if (use_samp) &self.verify_graph_execs_sampled[1] else &self.verify_graph_execs[1];
+        const graph_ptr = if (use_samp) &self.verify_graphs_sampled[1] else &self.verify_graphs[1];
+        if (exec_ptr.* == null) {
+            self.swa_n_splits = if (use_samp) 16 else 4;
+            self.save_conv_ckpts = true;
+            defer {
+                self.swa_n_splits = 4;
+                self.save_conv_ckpts = false;
+            }
+            try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
+            try self.runBlockBody(1, self.k.gemm_m4_q6_k);
+            try hip.check(self.rt.hipStreamEndCapture(self.stream, graph_ptr));
+            try hip.check(self.rt.hipGraphInstantiate(exec_ptr, graph_ptr.*, null, null, 0));
+        }
+        var pos_mut = pos;
+        var tid = tok_id;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &tid, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipGraphLaunch(exec_ptr.*, self.stream));
+        if (use_samp) {
+            try self.runTopK64(self.d_p_logits, 1, params.temperature, 1);
+            var ids: [64]u32 = undefined;
+            var vals: [64]f32 = undefined;
+            var sum_exp: f32 = 1.0;
+            try hip.check(self.rt.hipMemcpyAsync(&ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+            try hip.check(self.rt.hipMemcpyAsync(&vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+            try hip.check(self.rt.hipMemcpyAsync(&sum_exp, self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
+            try hip.check(self.rt.hipStreamSynchronize(self.stream));
+            return samp.sampleTop64(&ids, &vals, sum_exp, recent_tokens, params);
+        } else {
+            var next_id: u32 = 0;
+            try hip.check(self.rt.hipMemcpyAsync(&next_id, self.d_verify_out_ids, 4, hip.hipMemcpyDeviceToHost, self.stream));
+            try hip.check(self.rt.hipStreamSynchronize(self.stream));
+            return next_id;
+        }
     }
 
     pub fn sampleLastPrefillLogits(
@@ -2108,7 +2169,7 @@ pub const Engine = struct {
                 const fn_wmma = if (swa) pk.attn_rel_prefill_wmma_f16 else pk.attn_rel_prefill_wmma_q4_0;
                 try self.rt.launch(fn_wmma, self.n_head_kv, (M + 15) / 16, 1, 96, 1, 1, 0, self.stream, &args);
             } else if (swa and M <= 8) {
-                var n_splits: u32 = 4;
+                var n_splits: u32 = self.swa_n_splits;
                 var sp_arg = self.d_p_attn_split;
                 var sp_args = [_]?*anyopaque{
                     @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
@@ -2765,7 +2826,7 @@ pub const Engine = struct {
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 
-    /// Verify M tokens via HIP Graph and extract top-64 softcapped candidates + exact sum_exp (~2.6 KB D2H).
+    /// Verify M tokens via HIP Graph (n_splits=16 SWA) and extract top-64 softcapped candidates + exact sum_exp (~2.6 KB D2H).
     pub fn verifyBlockNGraphTop64(
         self: *Engine,
         comptime M: u32,
@@ -2778,18 +2839,22 @@ pub const Engine = struct {
         out_sum_exp: []f32,
     ) !void {
         comptime std.debug.assert(M >= 1 and M <= 8);
-        if (self.verify_graph_execs[M] == null) {
+        if (self.verify_graph_execs_sampled[M] == null) {
+            self.swa_n_splits = 16;
             self.save_conv_ckpts = true;
+            defer {
+                self.swa_n_splits = 4;
+                self.save_conv_ckpts = false;
+            }
             try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
             try self.runBlockBody(M, gemm_q6_k_m8_fn);
-            try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graphs[M]));
-            try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs[M], self.verify_graphs[M], null, null, 0));
-            self.save_conv_ckpts = false;
+            try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graphs_sampled[M]));
+            try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs_sampled[M], self.verify_graphs_sampled[M], null, null, 0));
         }
         var pos_mut = start_pos;
         try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, M * 4, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs[M], self.stream));
+        try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs_sampled[M], self.stream));
         try self.runTopK64(self.d_p_logits, M, temp, 1);
         try hip.check(self.rt.hipMemcpyAsync(out_ids.ptr, self.d_tk_ids, @as(usize, M) * 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipMemcpyAsync(out_vals.ptr, self.d_tk_vals, @as(usize, M) * 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));

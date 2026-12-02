@@ -423,7 +423,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
 
         if (state.draft) |*df| {
             const rem = prompt_ids.len - cur_start;
-            const tail: usize = @min(64, rem);
+            const tail: usize = @min(16, rem);
             if (rem > tail) {
                 _ = try state.eng.prefillFrom(prompt_ids[cur_start .. prompt_ids.len - tail], @intCast(cur_start));
                 cur_start = prompt_ids.len - tail;
@@ -491,6 +491,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
     var ctrl = adaptive.AdaptiveController.init(state.spec_mode, state.draft != null);
     var total_spec_accepted: usize = 0;
     var total_spec_drafted: usize = 0;
+    var reseed_warmup: usize = 0;
 
     const t_dec0 = nowNs();
 
@@ -516,7 +517,30 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
     const n_vocab = state.eng.n_vocab_unpadded;
 
     while (completion_tokens < max_tokens and !std.mem.eql(u8, finish_reason, "stop")) {
-        if (ctrl.mode == .dflash2 and state.draft != null) {
+        if (reseed_warmup > 0 and state.draft != null) {
+            var df = &state.draft.?;
+            const next_tok = try state.eng.stepTokenCaptureTaps(anchor, cur_pos, &state.samp, recent_tokens.items, sparams);
+            try df.injectContext(state.eng.d_p_taps, 1, 1, cur_pos);
+            cur_pos += 1;
+            try state.eng.setPos(cur_pos);
+            reseed_warmup -= 1;
+            if (state.tok.isStopToken(next_tok)) {
+                finish_reason = "stop";
+                break;
+            }
+            try recent_tokens.append(alloc, next_tok);
+            completion_tokens += 1;
+            if (try router.processToken(alloc, &state.tok, next_tok)) |ep| {
+                if (bw_opt) |*bw| {
+                    try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+                } else if (ep.is_reasoning) {
+                    try reasoning_acc.appendSlice(alloc, ep.text);
+                } else {
+                    try content_acc.appendSlice(alloc, ep.text);
+                }
+            }
+            anchor = next_tok;
+        } else if (ctrl.mode == .dflash2 and state.draft != null) {
             var df = &state.draft.?;
             var drafts: [7]u32 = undefined;
             try df.draftBlock(anchor, cur_pos, drafts[0..n_max]);
@@ -647,35 +671,11 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             }
             anchor = next_tok;
 
-            // Check adaptive promotion c1 -> dflash2 with clean re-entry invariant
+            // Check adaptive promotion c1 -> dflash2 with clean 4-token graphed warm-up re-seed
             if (state.draft != null and ctrl.onC1Token(piece_for_cue)) {
                 var df = &state.draft.?;
                 try df.resetAt(cur_pos);
-                var tap_out: [8]u32 = undefined;
-                try state.eng.runBlock(cur_pos, &.{anchor}, true, state.eng.k.gemm_m4_q6_k, tap_out[0..1]);
-                try df.injectContext(state.eng.d_p_taps, 1, 1, cur_pos);
-                cur_pos += 1;
-                try state.eng.setPos(cur_pos);
-                if (use_sampling) {
-                    anchor = try state.eng.samplePrefillRowTop64(0, &state.samp, recent_tokens.items, sparams);
-                } else {
-                    anchor = tap_out[0];
-                }
-                if (state.tok.isStopToken(anchor)) {
-                    finish_reason = "stop";
-                    break;
-                }
-                try recent_tokens.append(alloc, anchor);
-                completion_tokens += 1;
-                if (try router.processToken(alloc, &state.tok, anchor)) |ep| {
-                    if (bw_opt) |*bw| {
-                        try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
-                    } else if (ep.is_reasoning) {
-                        try reasoning_acc.appendSlice(alloc, ep.text);
-                    } else {
-                        try content_acc.appendSlice(alloc, ep.text);
-                    }
-                }
+                reseed_warmup = 4;
             }
         }
     }
