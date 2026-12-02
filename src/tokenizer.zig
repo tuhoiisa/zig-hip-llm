@@ -6,7 +6,13 @@ pub const Tokenizer = struct {
     token_to_id: std.StringHashMap(u32),
     merges: std.StringHashMap(u32), // "tokA tokB" -> rank
     eos_id: u32,
+    eot_id: u32,
     pad_id: u32,
+    model_end_id: ?u32,
+    content_thinking_id: ?u32,
+    content_text_id: ?u32,
+    end_message_id: ?u32,
+    message_model_id: ?u32,
     allocator: std.mem.Allocator,
     byte_to_unicode: [256][]const u8,
     unicode_to_byte: std.StringHashMap(u8),
@@ -43,6 +49,12 @@ pub const Tokenizer = struct {
             else => 200006,
         } else 200006;
 
+        const eot_id: u32 = if (gf.kv_map.get("tokenizer.ggml.eot_token_id")) |v| switch (v) {
+            .u32 => |x| x,
+            .i32 => |x| @intCast(x),
+            else => eos_id,
+        } else eos_id;
+
         const pad_id: u32 = if (gf.kv_map.get("tokenizer.ggml.padding_token_id")) |v| switch (v) {
             .u32 => |x| x,
             .i32 => |x| @intCast(x),
@@ -72,25 +84,69 @@ pub const Tokenizer = struct {
             .token_to_id = token_to_id,
             .merges = merges,
             .eos_id = eos_id,
+            .eot_id = eot_id,
             .pad_id = pad_id,
+            .model_end_id = token_to_id.get("<|content_model_end_sampling|>"),
+            .content_thinking_id = token_to_id.get("<|content_thinking|>"),
+            .content_text_id = token_to_id.get("<|content_text|>"),
+            .end_message_id = token_to_id.get("<|end_message|>"),
+            .message_model_id = token_to_id.get("<|message_model|>"),
             .allocator = allocator,
             .byte_to_unicode = b2u,
             .unicode_to_byte = u2b,
         };
     }
 
+    pub fn isStopToken(self: *const Tokenizer, id: u32) bool {
+        if (id == self.eos_id or id == self.eot_id) return true;
+        if (self.model_end_id) |mid| {
+            if (id == mid) return true;
+        }
+        return false;
+    }
+
+    pub fn isControlToken(self: *const Tokenizer, id: u32) bool {
+        if (self.isStopToken(id)) return true;
+        if (id == self.pad_id) return true;
+        if (self.message_model_id) |m| if (id == m) return true;
+        if (self.content_text_id) |m| if (id == m) return true;
+        if (self.content_thinking_id) |m| if (id == m) return true;
+        if (self.end_message_id) |m| if (id == m) return true;
+        if (id < self.tokens.len) {
+            const t = self.tokens[id];
+            if (t.len >= 4 and std.mem.startsWith(u8, t, "<|") and std.mem.endsWith(u8, t, "|>")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn encode(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
-        // Simple GPT-2 byte-level BPE encode (single chunk for short prompts; pre-tokenize on whitespace/newlines)
+        // GPT-2 byte-level BPE encode with atomic <|...|> special-token matching
         var out: std.ArrayList(u32) = .empty;
         var i: usize = 0;
         while (i < text.len) {
+            if (i + 4 <= text.len and text[i] == '<' and text[i + 1] == '|') {
+                const max_end = @min(i + 64, text.len);
+                if (std.mem.indexOf(u8, text[i + 2 .. max_end], "|>")) |rel_close| {
+                    const close_end = i + 2 + rel_close + 2;
+                    if (self.token_to_id.get(text[i..close_end])) |sid| {
+                        try out.append(allocator, sid);
+                        i = close_end;
+                        continue;
+                    }
+                }
+            }
             // Split into chunks: optional leading space + word/non-space, or single newline/punct
             var end = i + 1;
-            if (text[i] == ' ' and end < text.len and text[end] != ' ' and text[end] != '\n') {
+            if (text[i] == ' ' and end < text.len and text[end] != ' ' and text[end] != '\n' and !(end + 1 < text.len and text[end] == '<' and text[end + 1] == '|')) {
                 end += 1;
                 while (end < text.len and isWordChar(text[end])) : (end += 1) {}
             } else if (isWordChar(text[i])) {
                 while (end < text.len and isWordChar(text[end])) : (end += 1) {}
+            } else if (text[i] >= 0x80) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+                end = @min(i + seq_len, text.len);
             }
             try self.encodeChunk(allocator, text[i..end], &out);
             i = end;
@@ -157,3 +213,148 @@ pub const Tokenizer = struct {
         return out.toOwnedSlice(allocator);
     }
 };
+
+pub const Utf8StreamDecoder = struct {
+    buf: [8]u8 = undefined,
+    len: usize = 0,
+
+    pub fn push(self: *Utf8StreamDecoder, bytes: []const u8, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        out.clearRetainingCapacity();
+        for (bytes) |b| {
+            self.buf[self.len] = b;
+            self.len += 1;
+            const expected = std.unicode.utf8ByteSequenceLength(self.buf[0]) catch {
+                // Invalid leading byte, emit replacement or raw byte and reset
+                try out.append(alloc, self.buf[0]);
+                if (self.len > 1) {
+                    std.mem.copyForwards(u8, self.buf[0 .. self.len - 1], self.buf[1..self.len]);
+                }
+                self.len -= 1;
+                continue;
+            };
+            if (self.len == expected) {
+                if (std.unicode.utf8ValidateSlice(self.buf[0..self.len])) {
+                    try out.appendSlice(alloc, self.buf[0..self.len]);
+                } else {
+                    try out.appendSlice(alloc, "\xEF\xBF\xBD");
+                }
+                self.len = 0;
+            } else if (self.len > expected) {
+                self.len = 0;
+            }
+        }
+    }
+
+    pub fn flush(self: *Utf8StreamDecoder, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        out.clearRetainingCapacity();
+        if (self.len > 0) {
+            try out.appendSlice(alloc, "\xEF\xBF\xBD");
+            self.len = 0;
+        }
+    }
+};
+
+pub const ChatMessage = struct {
+    role: []const u8,
+    content: []const u8,
+    name: ?[]const u8 = null,
+    reasoning_content: ?[]const u8 = null,
+};
+
+pub const FormattedPrompt = struct {
+    text: []u8,
+    system_prefix_char_len: usize,
+};
+
+fn emitThinkingEffort(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, effort: ?[]const u8) !void {
+    var eff_str: []const u8 = "0.9";
+    if (effort) |e| {
+        const trimmed = std.mem.trim(u8, e, " \t\r\n");
+        if (std.mem.eql(u8, trimmed, "none")) {
+            eff_str = "0";
+        } else if (std.mem.eql(u8, trimmed, "minimal")) {
+            eff_str = "0.1";
+        } else if (std.mem.eql(u8, trimmed, "low")) {
+            eff_str = "0.2";
+        } else if (std.mem.eql(u8, trimmed, "medium")) {
+            eff_str = "0.7";
+        } else if (std.mem.eql(u8, trimmed, "high")) {
+            eff_str = "0.9";
+        } else if (std.mem.eql(u8, trimmed, "xhigh") or std.mem.eql(u8, trimmed, "max")) {
+            eff_str = "0.99";
+        } else if (trimmed.len > 0) {
+            eff_str = trimmed;
+        }
+    }
+    try buf.appendSlice(alloc, "<|message_system|><|content_text|>Thinking effort level: ");
+    try buf.appendSlice(alloc, eff_str);
+    try buf.appendSlice(alloc, "<|end_message|>");
+}
+
+/// Formats OpenAI chat messages using Inkling-2-Mini's GGUF chat_template.
+pub fn formatChatPrompt(
+    alloc: std.mem.Allocator,
+    messages: []const ChatMessage,
+    reasoning_effort: ?[]const u8,
+) !FormattedPrompt {
+    var buf: std.ArrayList(u8) = .empty;
+    var effort_emitted = false;
+    var sys_prefix_len: usize = 0;
+
+    for (messages) |msg| {
+        if (!effort_emitted and !std.mem.eql(u8, msg.role, "system")) {
+            try emitThinkingEffort(&buf, alloc, reasoning_effort);
+            effort_emitted = true;
+            sys_prefix_len = buf.items.len;
+        }
+
+        const role_tok: []const u8 = if (std.mem.eql(u8, msg.role, "user"))
+            "<|message_user|>"
+        else if (std.mem.eql(u8, msg.role, "assistant"))
+            "<|message_model|>"
+        else if (std.mem.eql(u8, msg.role, "system"))
+            "<|message_system|>"
+        else if (std.mem.eql(u8, msg.role, "tool"))
+            "<|message_tool|>"
+        else
+            "<|message_user|>";
+
+        if (std.mem.eql(u8, msg.role, "assistant")) {
+            if (msg.reasoning_content) |rc| {
+                if (rc.len > 0) {
+                    try buf.appendSlice(alloc, role_tok);
+                    if (msg.name) |n| try buf.appendSlice(alloc, n);
+                    try buf.appendSlice(alloc, "<|content_thinking|>");
+                    try buf.appendSlice(alloc, rc);
+                    try buf.appendSlice(alloc, "<|end_message|>");
+                }
+            }
+        }
+
+        if (msg.content.len > 0 or !std.mem.eql(u8, msg.role, "assistant")) {
+            try buf.appendSlice(alloc, role_tok);
+            if (msg.name) |n| {
+                if (std.mem.eql(u8, msg.role, "tool") or std.mem.eql(u8, msg.role, "assistant")) {
+                    try buf.appendSlice(alloc, n);
+                }
+            }
+            try buf.appendSlice(alloc, "<|content_text|>");
+            try buf.appendSlice(alloc, msg.content);
+            try buf.appendSlice(alloc, "<|end_message|>");
+        }
+
+        if (std.mem.eql(u8, msg.role, "assistant")) {
+            try buf.appendSlice(alloc, "<|content_model_end_sampling|>");
+        }
+    }
+
+    if (!effort_emitted) {
+        try emitThinkingEffort(&buf, alloc, reasoning_effort);
+        sys_prefix_len = buf.items.len;
+    }
+
+    return .{
+        .text = try buf.toOwnedSlice(alloc),
+        .system_prefix_char_len = sys_prefix_len,
+    };
+}

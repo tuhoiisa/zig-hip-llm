@@ -77,6 +77,26 @@ zig run -O ReleaseFast src/run_niah.zig -- 8192 50 839247
 zig run -O ReleaseFast src/bench_dflash2.zig
 ```
 
+## OpenAI-Compatible HTTP Server
+
+Zero-dependency OpenAI-compatible server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with SSE streaming, real sampling, lossless DFlash2 rejection sampling, SWA-1024-safe multi-turn prefix caching, adaptive DFlash2 <-> `c1` switching, and Windows WDDM 8-second VRAM keep-alive):
+
+```powershell
+$env:HIP_VISIBLE_DEVICES = "0"
+
+# Build & run with DFlash2 Q8_0 + 128K target KV (~14.3 GiB VRAM)
+zig build-exe -O ReleaseFast src/server.zig -femit-bin=zig-out/server.exe
+./zig-out/server.exe --host 127.0.0.1 --port 8080
+
+# Or c1-only with 256K target KV (~14.8 GiB VRAM)
+./zig-out/server.exe --no-draft --host 127.0.0.1 --port 8080
+```
+
+Client configuration (Zed / OpenCode / Open WebUI):
+- **Base URL:** `http://127.0.0.1:8080/v1`
+- **Model ID:** `Inkling-2-Mini`
+- **API Key:** any non-empty placeholder (e.g. `local`)
+
 ## Third-Party Notices
 
 The `IQ3_S`, `IQ3_XXS`, and `IQ4_NL` quantization lookup tables and block layouts in `kernels/inkling_decode.c` and `kernels/inkling_prefill.c` are derived from `ggml` / `llama.cpp` (MIT License). RDNA 4 (`gfx1200`) kernel optimization analysis also references `llama-cpp-rdna-boosts` (MIT License).

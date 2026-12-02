@@ -1,0 +1,134 @@
+const std = @import("std");
+const engine = @import("engine.zig");
+
+pub const Checkpoint = struct {
+    valid: bool = false,
+    len: usize = 0,
+    next_tok: u32 = 0,
+    conv_hist_host: []u8 = &.{},
+};
+
+pub const LookupResult = struct {
+    start_pos: usize,
+    exact_hit: bool,
+    cached_next_tok: u32,
+};
+
+pub const PrefixCache = struct {
+    alloc: std.mem.Allocator,
+    cached_tokens: std.ArrayList(u32) = .empty,
+    cached_next_tok: u32 = 0,
+    has_cached_next_tok: bool = false,
+    slots: [2]Checkpoint = .{ .{}, .{} },
+    conv_bytes: usize,
+
+    pub fn init(alloc: std.mem.Allocator, conv_bytes: usize) !PrefixCache {
+        var self = PrefixCache{
+            .alloc = alloc,
+            .conv_bytes = conv_bytes,
+        };
+        for (&self.slots) |*s| {
+            s.conv_hist_host = try alloc.alloc(u8, conv_bytes);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *PrefixCache) void {
+        self.cached_tokens.deinit(self.alloc);
+        for (&self.slots) |*s| {
+            if (s.conv_hist_host.len > 0) self.alloc.free(s.conv_hist_host);
+        }
+    }
+
+    pub fn invalidate(self: *PrefixCache) void {
+        self.cached_tokens.clearRetainingCapacity();
+        self.has_cached_next_tok = false;
+        for (&self.slots) |*s| s.valid = false;
+    }
+
+    /// Save GPU conv_hist at `prefix_len` into checkpoint slot (0 = system/prompt boundary, 1 = turn end).
+    pub fn saveCheckpoint(self: *PrefixCache, eng: *engine.Engine, slot_idx: usize, prefix_len: usize, next_tok: u32) !void {
+        if (slot_idx >= self.slots.len) return;
+        try eng.saveConvHistHost(self.slots[slot_idx].conv_hist_host);
+        self.slots[slot_idx].len = prefix_len;
+        self.slots[slot_idx].next_tok = next_tok;
+        self.slots[slot_idx].valid = true;
+    }
+
+    /// Check prefix cache and prepare GPU state (either pure continuation, checkpoint restore, or full reset).
+    pub fn preparePrefill(self: *PrefixCache, eng: *engine.Engine, new_tokens: []const u32) !LookupResult {
+        const cached = self.cached_tokens.items;
+        var lcp: usize = 0;
+        const max_cmp = @min(cached.len, new_tokens.len);
+        while (lcp < max_cmp and cached[lcp] == new_tokens[lcp]) : (lcp += 1) {}
+
+        // Exact match with entire cached sequence
+        if (lcp == cached.len and lcp == new_tokens.len and cached.len > 0 and self.has_cached_next_tok) {
+            std.debug.print("[prefix-cache] hit {d}/{d} tokens (prefilling 0 new tokens)\n", .{ lcp, new_tokens.len });
+            return .{
+                .start_pos = lcp,
+                .exact_hit = true,
+                .cached_next_tok = self.cached_next_tok,
+            };
+        }
+
+        // Pure continuation: new prompt starts with the entire cached_tokens sequence
+        if (lcp == cached.len and cached.len > 0 and new_tokens.len > cached.len) {
+            std.debug.print("[prefix-cache] hit {d}/{d} tokens (prefilling {d} new tokens)\n", .{
+                lcp,
+                new_tokens.len,
+                new_tokens.len - lcp,
+            });
+            return .{
+                .start_pos = lcp,
+                .exact_hit = false,
+                .cached_next_tok = 0,
+            };
+        }
+
+        // Branching hit via checkpoint slots (only valid if (cached_len - L) < 1024 so SWA-1024 ring buffer is intact)
+        var best_slot: ?usize = null;
+        var best_len: usize = 0;
+        for (self.slots, 0..) |s, idx| {
+            if (!s.valid or s.len == 0) continue;
+            if (s.len <= lcp and s.len < new_tokens.len and (cached.len - s.len) < 1024) {
+                if (s.len > best_len) {
+                    best_len = s.len;
+                    best_slot = idx;
+                }
+            }
+        }
+
+        if (best_slot) |si| {
+            try eng.restoreConvHistHost(self.slots[si].conv_hist_host);
+            try eng.setPos(@intCast(best_len));
+            std.debug.print("[prefix-cache] hit {d}/{d} tokens via slot {d} (prefilling {d} new tokens)\n", .{
+                best_len,
+                new_tokens.len,
+                si,
+                new_tokens.len - best_len,
+            });
+            return .{
+                .start_pos = best_len,
+                .exact_hit = false,
+                .cached_next_tok = 0,
+            };
+        }
+
+        // Miss: full reset
+        try eng.resetState();
+        self.invalidate();
+        return .{
+            .start_pos = 0,
+            .exact_hit = false,
+            .cached_next_tok = 0,
+        };
+    }
+
+    pub fn updateCachedTokens(self: *PrefixCache, tokens: []const u32, next_tok: u32) !void {
+        self.cached_tokens.clearRetainingCapacity();
+        try self.cached_tokens.appendSlice(self.alloc, tokens);
+        self.cached_next_tok = next_tok;
+        self.has_cached_next_tok = true;
+    }
+};

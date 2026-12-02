@@ -103,3 +103,15 @@
 ### M6: Linux ROCm KFD Portability
 - **Cross-OS HIP & GGUF (`src/hip.zig`, `src/gguf.zig`, `src/main.zig`):** Added `builtin.os.tag == .linux` paths using `std.DynLib.open("libamdhip64.so")` (with `.so.6` fallback), `std.os.linux.open`/`lseek`/`close` + `std.posix.mmap`/`munmap`, and `std.os.linux.clock_gettime(.MONOTONIC)`.
 - **Verified:** `zig build-exe -target x86_64-linux-gnu -O ReleaseFast src/main.zig` **PASS**; Windows native `c1` decode `65.38 tok/s` (median-of-7, `14,783 MiB` VRAM) **PASS**.
+
+---
+
+## Daily-Driver OpenAI Server + Sampler + Prefix Cache + Adaptive Gate — **COMPLETE**
+- **Phase 1 (`src/sampler.zig`, `src/engine.zig`, `src/dflash2.zig`):** Implemented `SamplerParams` (`temperature`, `top_p`, `min_p`, `top_k`, `repeat_penalty`, `repeat_last_n`, `seed`), `logit_softcap_f32` (`cap = 30.0`) before sampling on `c1` and `verifyBlockNGraphLogits` while preserving the `temperature = 0.0` greedy fast-path, and lossless speculative rejection sampling for DFlash2.
+- **Phase 2 (`src/prefix_cache.zig`, `src/engine.zig`):** Implemented SWA-1024-safe prefix caching with pure continuation and 2 host-RAM `conv_hist` checkpoint slots (`~3.66 MiB` each, `0` VRAM overhead; `hit 20/42 tokens via slot 0` verified).
+- **Phase 3 (`src/adaptive.zig`):** Implemented sliding-window (`6` steps) `dflash2 -> c1` fallback (`< 30%` accept) and `c1 -> dflash2` promotion (`16`-token cooldown or code cues) with clean `draft.reset()` + `M=1` tap re-seeding.
+- **Phase 4 (`src/tokenizer.zig`, `src/server.zig`):** Added atomic `<|...|>` special-token encoding, `Utf8StreamDecoder`, Inkling-2-Mini GGUF `chat_template` formatting, `std.Io.net` + `std.http.Server` OpenAI endpoints (`/health`, `/v1/models`, `/v1/chat/completions` stream & non-stream, CORS), and Windows WDDM 8-second VRAM keep-alive.
+- **Verified:**
+  - `zig build-exe -O ReleaseFast src/server.zig` (Windows & `-target x86_64-linux-gnu` Linux) **PASS**.
+  - `main.zig` (`65.25 tok/s` median, `14,783 MiB`), `bench_dflash2.zig` (`Code 94.20 tok/s 128/128`, `Boiler 74.66 tok/s 128/128`, `14,298 MiB`), `bench_spec.zig` (`128/128` on `JSON/Code n_max=2`) **PASS**.
+  - Live HTTP `/health`, `/v1/models`, `/v1/chat/completions` (`T=0.0` JSON, `T=0.7` SSE), prefix cache hit, adaptive `dflash2 <-> c1` switching, and 15s idle WDDM keep-alive **PASS**.

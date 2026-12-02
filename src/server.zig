@@ -1,0 +1,878 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const gguf = @import("gguf.zig");
+const hip = @import("hip.zig");
+const tokenizer = @import("tokenizer.zig");
+const engine = @import("engine.zig");
+const dflash2 = @import("dflash2.zig");
+const sampler = @import("sampler.zig");
+const prefix_cache = @import("prefix_cache.zig");
+const adaptive = @import("adaptive.zig");
+
+extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) std.os.windows.BOOL;
+extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) std.os.windows.BOOL;
+
+fn nowNs() u64 {
+    if (builtin.os.tag == .windows) {
+        var cnt: i64 = 0;
+        var freq: i64 = 0;
+        _ = QueryPerformanceCounter(&cnt);
+        _ = QueryPerformanceFrequency(&freq);
+        return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq)));
+    } else {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @intCast(@as(i128, ts.sec) * 1_000_000_000 + ts.nsec);
+    }
+}
+
+const ServerState = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    gpu_mutex: std.Io.Mutex = .init,
+    eng: engine.Engine,
+    tok: tokenizer.Tokenizer,
+    draft: ?dflash2.DFlash2Draft = null,
+    cache: prefix_cache.PrefixCache,
+    samp: sampler.Sampler,
+    verify_logits_buf: []f32,
+    n_max: usize,
+    spec_mode: adaptive.SpecMode,
+    model_name: []const u8,
+    d_keepalive: ?*anyopaque = null,
+    keepalive_stop: std.atomic.Value(bool) = .init(false),
+};
+
+fn keepAliveThread(state: *ServerState) void {
+    while (!state.keepalive_stop.load(.acquire)) {
+        state.io.sleep(.fromSeconds(8), .awake) catch {};
+        if (state.keepalive_stop.load(.acquire)) break;
+        if (state.gpu_mutex.tryLock()) {
+            defer state.gpu_mutex.unlock(state.io);
+            if (state.d_keepalive) |ptr| {
+                _ = state.eng.rt.hipMemsetAsync(ptr, 0, 1, state.eng.stream);
+                _ = state.eng.rt.hipStreamSynchronize(state.eng.stream);
+            }
+        }
+    }
+}
+
+const cors_headers = [_]std.http.Header{
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
+    .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization" },
+};
+
+const json_cors_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
+    .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization" },
+};
+
+const sse_cors_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
+    .{ .name = "cache-control", .value = "no-cache" },
+    .{ .name = "connection", .value = "keep-alive" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
+    .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization" },
+};
+
+const BufWriter = struct {
+    list: *std.ArrayList(u8),
+    alloc: std.mem.Allocator,
+
+    fn writeAll(self: *BufWriter, bytes: []const u8) !void {
+        try self.list.appendSlice(self.alloc, bytes);
+    }
+
+    fn writeByte(self: *BufWriter, b: u8) !void {
+        try self.list.append(self.alloc, b);
+    }
+
+    fn print(self: *BufWriter, comptime fmt: []const u8, args: anytype) !void {
+        const s = try std.fmt.allocPrint(self.alloc, fmt, args);
+        try self.list.appendSlice(self.alloc, s);
+    }
+};
+
+fn writeJsonString(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x08 => try w.writeAll("\\b"),
+            0x0C => try w.writeAll("\\f"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u{x:0>4}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn jsonGetF32(obj: std.json.ObjectMap, key: []const u8, default_val: f32) f32 {
+    const val = obj.get(key) orelse return default_val;
+    return switch (val) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => default_val,
+    };
+}
+
+fn jsonGetU32(obj: std.json.ObjectMap, key: []const u8, default_val: u32) u32 {
+    const val = obj.get(key) orelse return default_val;
+    return switch (val) {
+        .integer => |i| if (i >= 0) @intCast(i) else default_val,
+        .float => |f| if (f >= 0) @intFromFloat(f) else default_val,
+        else => default_val,
+    };
+}
+
+fn jsonGetU64(obj: std.json.ObjectMap, key: []const u8, default_val: u64) u64 {
+    const val = obj.get(key) orelse return default_val;
+    return switch (val) {
+        .integer => |i| if (i >= 0) @intCast(i) else default_val,
+        .float => |f| if (f >= 0) @intFromFloat(f) else default_val,
+        else => default_val,
+    };
+}
+
+fn jsonGetBool(obj: std.json.ObjectMap, key: []const u8, default_val: bool) bool {
+    const val = obj.get(key) orelse return default_val;
+    return switch (val) {
+        .bool => |b| b,
+        else => default_val,
+    };
+}
+
+fn jsonGetStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn extractContentText(alloc: std.mem.Allocator, val: std.json.Value) ![]const u8 {
+    switch (val) {
+        .string => |s| return s,
+        .array => |arr| {
+            var buf: std.ArrayList(u8) = .empty;
+            for (arr.items) |part| {
+                if (part == .string) {
+                    try buf.appendSlice(alloc, part.string);
+                } else if (part == .object) {
+                    if (part.object.get("text")) |tv| {
+                        if (tv == .string) try buf.appendSlice(alloc, tv.string);
+                    }
+                }
+            }
+            return try buf.toOwnedSlice(alloc);
+        },
+        else => return "",
+    }
+}
+
+const TokenStreamRouter = struct {
+    in_thinking: bool = false,
+    started_content: bool = false,
+    utf8_dec: tokenizer.Utf8StreamDecoder = .{},
+    piece_buf: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *TokenStreamRouter, alloc: std.mem.Allocator) void {
+        self.piece_buf.deinit(alloc);
+    }
+
+    const EmittedPiece = struct {
+        text: []const u8,
+        is_reasoning: bool,
+    };
+
+    fn processToken(
+        self: *TokenStreamRouter,
+        alloc: std.mem.Allocator,
+        tok: *const tokenizer.Tokenizer,
+        tid: u32,
+    ) !?EmittedPiece {
+        if (tok.content_thinking_id) |id| {
+            if (tid == id) {
+                self.in_thinking = true;
+                return null;
+            }
+        }
+        if (tok.content_text_id) |id| {
+            if (tid == id) {
+                self.in_thinking = false;
+                self.started_content = true;
+                return null;
+            }
+        }
+        if (tok.end_message_id) |id| {
+            if (tid == id) {
+                self.in_thinking = false;
+                return null;
+            }
+        }
+        if (tok.isControlToken(tid)) {
+            return null;
+        }
+
+        const raw_bytes = try tok.decodeToken(alloc, tid);
+        defer alloc.free(raw_bytes);
+        try self.utf8_dec.push(raw_bytes, &self.piece_buf, alloc);
+        if (self.piece_buf.items.len == 0) return null;
+        return .{
+            .text = self.piece_buf.items,
+            .is_reasoning = self.in_thinking,
+        };
+    }
+};
+
+fn sendSseDelta(
+    bw: *std.http.BodyWriter,
+    model_name: []const u8,
+    text: []const u8,
+    is_reasoning: bool,
+) !void {
+    const w = &bw.writer;
+    try w.writeAll("data: {\"id\":\"chatcmpl-local\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":");
+    try writeJsonString(w, model_name);
+    try w.writeAll(",\"choices\":[{\"index\":0,\"delta\":{");
+    if (is_reasoning) {
+        try w.writeAll("\"reasoning_content\":");
+    } else {
+        try w.writeAll("\"content\":");
+    }
+    try writeJsonString(w, text);
+    try w.writeAll("},\"finish_reason\":null}]}\n\n");
+    try bw.writer.flush();
+}
+
+fn sendSseFinish(bw: *std.http.BodyWriter, model_name: []const u8, reason: []const u8) !void {
+    const w = &bw.writer;
+    try w.writeAll("data: {\"id\":\"chatcmpl-local\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":");
+    try writeJsonString(w, model_name);
+    try w.writeAll(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
+    try writeJsonString(w, reason);
+    try w.writeAll("}]}\n\ndata: [DONE]\n\n");
+    try bw.end();
+}
+
+fn verifyDispatch(
+    eng: *engine.Engine,
+    m_verify: usize,
+    cur_pos: u32,
+    block_in: *const [8]u32,
+    use_logits: bool,
+    logits_buf: []f32,
+    verify_out: *[8]u32,
+) !void {
+    if (use_logits) {
+        switch (m_verify) {
+            8 => try eng.verifyBlockNGraphLogits(8, cur_pos, block_in, eng.k.gemm_m4_q6_k, logits_buf),
+            6 => try eng.verifyBlockNGraphLogits(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, logits_buf),
+            5 => try eng.verifyBlockNGraphLogits(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, logits_buf),
+            4 => try eng.verifyBlockNGraphLogits(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, logits_buf),
+            else => {
+                try eng.runBlock(cur_pos, block_in[0..m_verify], true, eng.k.gemm_m4_q6_k, verify_out[0..m_verify]);
+                const n_vocab = eng.n_vocab_unpadded;
+                for (0..m_verify) |m| {
+                    try eng.copyPrefillLogitsRow(m, logits_buf[m * n_vocab .. (m + 1) * n_vocab]);
+                }
+            },
+        }
+    } else {
+        switch (m_verify) {
+            8 => try eng.verifyBlockNGraph(8, cur_pos, block_in, eng.k.gemm_m4_q6_k, verify_out),
+            6 => try eng.verifyBlockNGraph(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, verify_out[0..6]),
+            5 => try eng.verifyBlockNGraph(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, verify_out[0..5]),
+            4 => try eng.verifyBlockNGraph(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, verify_out[0..4]),
+            else => try eng.runBlock(cur_pos, block_in[0..m_verify], true, eng.k.gemm_m4_q6_k, verify_out[0..m_verify]),
+        }
+    }
+}
+
+fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !void {
+    var arena = std.heap.ArenaAllocator.init(state.alloc);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var body_buf: [8192]u8 = undefined;
+    const body_reader = try req.readerExpectContinue(&body_buf);
+    const body = try body_reader.allocRemaining(alloc, .limited(8 * 1024 * 1024));
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch {
+        try req.respond("{\"error\":{\"message\":\"Invalid JSON\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    };
+    if (parsed.value != .object) {
+        try req.respond("{\"error\":{\"message\":\"Expected JSON object\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    }
+    const obj = parsed.value.object;
+
+    const stream = jsonGetBool(obj, "stream", false);
+    const max_tokens: usize = @intCast(jsonGetU32(obj, "max_tokens", jsonGetU32(obj, "max_completion_tokens", 2048)));
+    const sparams = sampler.SamplerParams{
+        .temperature = jsonGetF32(obj, "temperature", 0.7),
+        .top_p = jsonGetF32(obj, "top_p", 0.95),
+        .min_p = jsonGetF32(obj, "min_p", 0.05),
+        .top_k = jsonGetU32(obj, "top_k", 0),
+        .repeat_penalty = jsonGetF32(obj, "repeat_penalty", 1.0),
+        .repeat_last_n = jsonGetU32(obj, "repeat_last_n", 64),
+        .seed = jsonGetU64(obj, "seed", 0),
+    };
+    const reasoning_effort = jsonGetStr(obj, "reasoning_effort");
+
+    // Parse stop strings
+    var stop_strings: std.ArrayList([]const u8) = .empty;
+    if (obj.get("stop")) |sv| {
+        if (sv == .string) {
+            try stop_strings.append(alloc, sv.string);
+        } else if (sv == .array) {
+            for (sv.array.items) |item| {
+                if (item == .string) try stop_strings.append(alloc, item.string);
+            }
+        }
+    }
+
+    // Parse messages
+    const msgs_val = obj.get("messages") orelse {
+        try req.respond("{\"error\":{\"message\":\"Missing messages\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    };
+    if (msgs_val != .array) {
+        try req.respond("{\"error\":{\"message\":\"messages must be an array\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    }
+
+    var chat_msgs: std.ArrayList(tokenizer.ChatMessage) = .empty;
+    for (msgs_val.array.items) |mv| {
+        if (mv != .object) continue;
+        const mobj = mv.object;
+        const role = jsonGetStr(mobj, "role") orelse "user";
+        const content_val = mobj.get("content") orelse std.json.Value{ .string = "" };
+        const content = try extractContentText(alloc, content_val);
+        try chat_msgs.append(alloc, .{
+            .role = role,
+            .content = content,
+            .name = jsonGetStr(mobj, "name"),
+            .reasoning_content = jsonGetStr(mobj, "reasoning_content"),
+        });
+    }
+
+    const formatted = try tokenizer.formatChatPrompt(alloc, chat_msgs.items, reasoning_effort);
+    const prompt_ids = try state.tok.encode(alloc, formatted.text);
+    if (prompt_ids.len == 0) {
+        try req.respond("{\"error\":{\"message\":\"Empty prompt\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    }
+
+    var sys_tok_len: usize = 0;
+    if (formatted.system_prefix_char_len > 0 and formatted.system_prefix_char_len < formatted.text.len) {
+        const sys_ids = try state.tok.encode(alloc, formatted.text[0..formatted.system_prefix_char_len]);
+        if (sys_ids.len < prompt_ids.len and std.mem.eql(u32, sys_ids, prompt_ids[0..sys_ids.len])) {
+            sys_tok_len = sys_ids.len;
+        }
+    }
+
+    // Serialize GPU inference
+    state.gpu_mutex.lockUncancelable(state.io);
+    defer state.gpu_mutex.unlock(state.io);
+
+    if (sparams.seed != 0) state.samp.reseed(sparams.seed);
+
+    const t_prefill0 = nowNs();
+    const lookup = try state.cache.preparePrefill(&state.eng, prompt_ids);
+    const prefix_cache_hit = lookup.start_pos;
+
+    var recent_tokens: std.ArrayList(u32) = .empty;
+    try recent_tokens.appendSlice(alloc, prompt_ids);
+
+    var first_tok: u32 = 0;
+    const use_sampling = (sparams.temperature > 0.0 or sparams.repeat_penalty != 1.0);
+
+    if (state.draft) |*df| {
+        try df.reset();
+    }
+
+    if (lookup.exact_hit) {
+        first_tok = lookup.cached_next_tok;
+        if (use_sampling) {
+            first_tok = try state.eng.sampleLastPrefillLogits(&state.samp, recent_tokens.items, sparams);
+        }
+        try state.eng.setPos(@intCast(prompt_ids.len));
+    } else {
+        var cur_start: usize = lookup.start_pos;
+        if (cur_start == 0 and sys_tok_len > 0 and sys_tok_len < prompt_ids.len) {
+            _ = try state.eng.prefillFrom(prompt_ids[0..sys_tok_len], 0);
+            try state.cache.saveCheckpoint(&state.eng, 0, sys_tok_len, 0);
+            cur_start = sys_tok_len;
+        }
+
+        if (state.draft) |*df| {
+            const rem = prompt_ids.len - cur_start;
+            const tail: usize = @min(16, rem);
+            if (rem > tail) {
+                _ = try state.eng.prefillFrom(prompt_ids[cur_start .. prompt_ids.len - tail], @intCast(cur_start));
+                cur_start = prompt_ids.len - tail;
+            }
+            var cp = cur_start;
+            while (cp < prompt_ids.len) {
+                const chunk_len = @min(8, prompt_ids.len - cp);
+                const is_last = (cp + chunk_len == prompt_ids.len);
+                var tmp_out: [8]u32 = undefined;
+                try state.eng.runBlock(
+                    @intCast(cp),
+                    prompt_ids[cp .. cp + chunk_len],
+                    true,
+                    if (is_last) state.eng.k.gemm_m4_q6_k else null,
+                    if (is_last) tmp_out[0..chunk_len] else null,
+                );
+                try df.injectContext(state.eng.d_p_taps, @intCast(chunk_len), @intCast(chunk_len), @intCast(cp));
+                if (is_last) {
+                    if (use_sampling) {
+                        const n_vocab = state.eng.n_vocab_unpadded;
+                        try state.eng.copyPrefillLogitsRow(chunk_len - 1, state.samp.logits_buf[0..n_vocab]);
+                        first_tok = state.samp.sample(state.samp.logits_buf[0..n_vocab], recent_tokens.items, sparams);
+                    } else {
+                        first_tok = tmp_out[chunk_len - 1];
+                    }
+                }
+                cp += chunk_len;
+            }
+            try state.eng.setPos(@intCast(prompt_ids.len));
+        } else {
+            first_tok = try state.eng.prefillFrom(prompt_ids[cur_start..], @intCast(cur_start));
+            if (use_sampling) {
+                first_tok = try state.eng.sampleLastPrefillLogits(&state.samp, recent_tokens.items, sparams);
+            }
+        }
+    }
+    const prefill_ns = nowNs() - t_prefill0;
+    const prefilled_new = prompt_ids.len - prefix_cache_hit;
+    const prefill_tps: f64 = if (prefill_ns > 0 and prefilled_new > 0)
+        @as(f64, @floatFromInt(prefilled_new)) / (@as(f64, @floatFromInt(prefill_ns)) / 1e9)
+    else
+        0.0;
+
+    var bw_opt: ?std.http.BodyWriter = null;
+    var sse_buf: [4096]u8 = undefined;
+    if (stream) {
+        bw_opt = try req.respondStreaming(&sse_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = &sse_cors_headers,
+            },
+        });
+    }
+
+    var router = TokenStreamRouter{};
+    defer router.deinit(alloc);
+
+    var content_acc: std.ArrayList(u8) = .empty;
+    var reasoning_acc: std.ArrayList(u8) = .empty;
+
+    var cur_pos: u32 = @intCast(prompt_ids.len);
+    var anchor: u32 = first_tok;
+    var completion_tokens: usize = 0;
+    var finish_reason: []const u8 = "length";
+
+    var ctrl = adaptive.AdaptiveController.init(state.spec_mode, state.draft != null);
+    var total_spec_accepted: usize = 0;
+    var total_spec_drafted: usize = 0;
+    state.eng.save_conv_ckpts = true;
+
+    const t_dec0 = nowNs();
+
+    // Emit first_tok
+    if (!state.tok.isStopToken(anchor)) {
+        try recent_tokens.append(alloc, anchor);
+        completion_tokens += 1;
+        if (try router.processToken(alloc, &state.tok, anchor)) |ep| {
+            if (bw_opt) |*bw| {
+                try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+            } else if (ep.is_reasoning) {
+                try reasoning_acc.appendSlice(alloc, ep.text);
+            } else {
+                try content_acc.appendSlice(alloc, ep.text);
+            }
+        }
+    } else {
+        finish_reason = "stop";
+    }
+
+    const n_max = state.n_max;
+    const m_verify = n_max + 1;
+    const n_vocab = state.eng.n_vocab_unpadded;
+
+    while (completion_tokens < max_tokens and !std.mem.eql(u8, finish_reason, "stop")) {
+        if (ctrl.mode == .dflash2 and state.draft != null) {
+            var df = &state.draft.?;
+            var drafts: [7]u32 = undefined;
+            try df.draftBlock(anchor, cur_pos, drafts[0..n_max]);
+
+            var block_in: [8]u32 = undefined;
+            block_in[0] = anchor;
+            for (0..n_max) |i| block_in[i + 1] = drafts[i];
+
+            var verify_out: [8]u32 = undefined;
+            try verifyDispatch(&state.eng, m_verify, cur_pos, &block_in, use_sampling, state.verify_logits_buf, &verify_out);
+
+            var n_accept: usize = 0;
+            var next_tok: u32 = 0;
+            if (use_sampling) {
+                const res = try state.samp.verifyAndSampleDFlash2(
+                    drafts[0..n_max],
+                    state.verify_logits_buf[0 .. m_verify * n_vocab],
+                    &recent_tokens,
+                    alloc,
+                    sparams,
+                );
+                n_accept = res.n_accept;
+                next_tok = res.next_tok;
+            } else {
+                while (n_accept < n_max and verify_out[n_accept] == drafts[n_accept]) : (n_accept += 1) {
+                    try recent_tokens.append(alloc, drafts[n_accept]);
+                }
+                next_tok = verify_out[n_accept];
+                try recent_tokens.append(alloc, next_tok);
+            }
+
+            total_spec_accepted += n_accept;
+            total_spec_drafted += n_max;
+            ctrl.recordVerifyStep(n_accept, n_max);
+
+            // Rollback conv_hist to checkpoint `n_accept`
+            try state.eng.restoreConvHistCheckpoint(n_accept);
+            if (n_accept > 0) {
+                try df.injectContext(state.eng.d_p_taps, @intCast(n_accept), @intCast(m_verify), cur_pos);
+            }
+            cur_pos += @intCast(n_accept + 1);
+            try state.eng.setPos(cur_pos);
+
+            // Emit accepted draft tokens + next_tok
+            for (0..n_accept) |i| {
+                const dt = drafts[i];
+                if (state.tok.isStopToken(dt)) {
+                    finish_reason = "stop";
+                    break;
+                }
+                if (completion_tokens >= max_tokens) break;
+                completion_tokens += 1;
+                if (try router.processToken(alloc, &state.tok, dt)) |ep| {
+                    if (bw_opt) |*bw| {
+                        try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+                    } else if (ep.is_reasoning) {
+                        try reasoning_acc.appendSlice(alloc, ep.text);
+                    } else {
+                        try content_acc.appendSlice(alloc, ep.text);
+                    }
+                }
+            }
+            if (std.mem.eql(u8, finish_reason, "stop") or completion_tokens >= max_tokens) break;
+
+            if (state.tok.isStopToken(next_tok)) {
+                finish_reason = "stop";
+                break;
+            }
+            completion_tokens += 1;
+            if (try router.processToken(alloc, &state.tok, next_tok)) |ep| {
+                if (bw_opt) |*bw| {
+                    try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+                } else if (ep.is_reasoning) {
+                    try reasoning_acc.appendSlice(alloc, ep.text);
+                } else {
+                    try content_acc.appendSlice(alloc, ep.text);
+                }
+            }
+            anchor = next_tok;
+
+            // Check stop strings
+            for (stop_strings.items) |ss| {
+                if (content_acc.items.len >= ss.len and std.mem.endsWith(u8, content_acc.items, ss)) {
+                    finish_reason = "stop";
+                    break;
+                }
+            }
+        } else {
+            // c1 decode path
+            const next_tok = try state.eng.stepTokenSampled(anchor, &state.samp, recent_tokens.items, sparams);
+            cur_pos += 1;
+            if (state.tok.isStopToken(next_tok)) {
+                finish_reason = "stop";
+                break;
+            }
+            try recent_tokens.append(alloc, next_tok);
+            completion_tokens += 1;
+
+            var piece_for_cue: []const u8 = "";
+            if (try router.processToken(alloc, &state.tok, next_tok)) |ep| {
+                piece_for_cue = ep.text;
+                if (bw_opt) |*bw| {
+                    try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+                } else if (ep.is_reasoning) {
+                    try reasoning_acc.appendSlice(alloc, ep.text);
+                } else {
+                    try content_acc.appendSlice(alloc, ep.text);
+                }
+            }
+            anchor = next_tok;
+
+            // Check adaptive promotion c1 -> dflash2 with clean re-entry invariant
+            if (state.draft != null and ctrl.onC1Token(piece_for_cue)) {
+                var df = &state.draft.?;
+                try df.reset();
+                var tap_out: [8]u32 = undefined;
+                try state.eng.runBlock(cur_pos, &.{anchor}, true, state.eng.k.gemm_m4_q6_k, tap_out[0..1]);
+                try df.injectContext(state.eng.d_p_taps, 1, 1, cur_pos);
+                cur_pos += 1;
+                try state.eng.setPos(cur_pos);
+                if (use_sampling) {
+                    try state.eng.copyPrefillLogitsRow(0, state.samp.logits_buf[0..n_vocab]);
+                    anchor = state.samp.sample(state.samp.logits_buf[0..n_vocab], recent_tokens.items, sparams);
+                } else {
+                    anchor = tap_out[0];
+                }
+                if (state.tok.isStopToken(anchor)) {
+                    finish_reason = "stop";
+                    break;
+                }
+                try recent_tokens.append(alloc, anchor);
+                completion_tokens += 1;
+                if (try router.processToken(alloc, &state.tok, anchor)) |ep| {
+                    if (bw_opt) |*bw| {
+                        try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+                    } else if (ep.is_reasoning) {
+                        try reasoning_acc.appendSlice(alloc, ep.text);
+                    } else {
+                        try content_acc.appendSlice(alloc, ep.text);
+                    }
+                }
+            }
+        }
+    }
+
+    const dec_ns = nowNs() - t_dec0;
+    const decode_tps: f64 = if (dec_ns > 0 and completion_tokens > 0)
+        @as(f64, @floatFromInt(completion_tokens)) / (@as(f64, @floatFromInt(dec_ns)) / 1e9)
+    else
+        0.0;
+    const spec_accept_pct: f64 = if (total_spec_drafted > 0)
+        (@as(f64, @floatFromInt(total_spec_accepted)) / @as(f64, @floatFromInt(total_spec_drafted))) * 100.0
+    else
+        0.0;
+
+    // Update prefix cache for next turn
+    try state.cache.updateCachedTokens(recent_tokens.items, anchor);
+    try state.cache.saveCheckpoint(&state.eng, 1, recent_tokens.items.len, anchor);
+
+    if (bw_opt) |*bw| {
+        try sendSseFinish(bw, state.model_name, finish_reason);
+    } else {
+        var resp_buf: std.ArrayList(u8) = .empty;
+        var w = BufWriter{ .list = &resp_buf, .alloc = alloc };
+        try w.writeAll("{\"id\":\"chatcmpl-local\",\"object\":\"chat.completion\",\"created\":1700000000,\"model\":");
+        try writeJsonString(&w, state.model_name);
+        try w.writeAll(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        try writeJsonString(&w, content_acc.items);
+        if (reasoning_acc.items.len > 0) {
+            try w.writeAll(",\"reasoning_content\":");
+            try writeJsonString(&w, reasoning_acc.items);
+        }
+        try w.writeAll("},\"finish_reason\":");
+        try writeJsonString(&w, finish_reason);
+        try w.print(
+            "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prefill_tps\":{d:.2},\"decode_tps\":{d:.2},\"prefix_cache_hit\":{d},\"spec_accept_pct\":{d:.1}}}}}",
+            .{
+                prompt_ids.len,
+                completion_tokens,
+                prompt_ids.len + completion_tokens,
+                prefill_tps,
+                decode_tps,
+                prefix_cache_hit,
+                spec_accept_pct,
+            },
+        );
+        try req.respond(resp_buf.items, .{ .status = .ok, .extra_headers = &json_cors_headers });
+    }
+}
+
+fn handleConnection(state: *ServerState, stream: std.Io.net.Stream) void {
+    defer stream.close(state.io);
+    var read_buf: [16384]u8 = undefined;
+    var write_buf: [16384]u8 = undefined;
+    var net_reader = stream.reader(state.io, &read_buf);
+    var net_writer = stream.writer(state.io, &write_buf);
+    var http_srv = std.http.Server.init(&net_reader.interface, &net_writer.interface);
+
+    while (true) {
+        var req = http_srv.receiveHead() catch return;
+        const target = req.head.target;
+        const method = req.head.method;
+
+        if (method == .OPTIONS) {
+            req.respond("", .{ .status = .no_content, .extra_headers = &cors_headers }) catch return;
+            continue;
+        }
+
+        if (method == .GET and std.mem.eql(u8, target, "/health")) {
+            req.respond("{\"status\":\"ok\"}", .{ .status = .ok, .extra_headers = &json_cors_headers }) catch return;
+            continue;
+        }
+
+        if (method == .GET and std.mem.eql(u8, target, "/v1/models")) {
+            var buf: [512]u8 = undefined;
+            const json = std.fmt.bufPrint(
+                &buf,
+                "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"local\"}}]}}",
+                .{state.model_name},
+            ) catch return;
+            req.respond(json, .{ .status = .ok, .extra_headers = &json_cors_headers }) catch return;
+            continue;
+        }
+
+        if (method == .POST and std.mem.eql(u8, target, "/v1/chat/completions")) {
+            handleChatCompletions(state, &req) catch |err| {
+                std.debug.print("[server] error handling /v1/chat/completions: {}\n", .{err});
+                req.respond("{\"error\":{\"message\":\"Internal server error\"}}", .{ .status = .internal_server_error, .extra_headers = &json_cors_headers }) catch return;
+            };
+            continue;
+        }
+
+        req.respond("{\"error\":{\"message\":\"Not found\"}}", .{ .status = .not_found, .extra_headers = &json_cors_headers }) catch return;
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    const alloc = std.heap.page_allocator;
+    const io = init.io;
+
+    var model_path: [:0]const u8 = "models/Inkling-2-Mini-APEX-I-MiniPlus-V2.1.gguf";
+    var draft_path: [:0]const u8 = "models/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf";
+    var hsaco_path: [:0]const u8 = "kernels/inkling_decode.hsaco";
+    var prefill_hsaco_path: [:0]const u8 = "kernels/inkling_prefill.hsaco";
+    var draft_hsaco_path: [:0]const u8 = "kernels/dflash2.hsaco";
+    var host: []const u8 = "127.0.0.1";
+    var port: u16 = 8080;
+    var n_max: usize = 4;
+    var no_draft = false;
+    var ctx_override: ?u32 = null;
+    var spec_mode: adaptive.SpecMode = .auto;
+    var fp8_prefill = false;
+    var kv_f16 = false;
+
+    var args_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
+    _ = args_it.next();
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--model")) {
+            if (args_it.next()) |v| model_path = v;
+        } else if (std.mem.eql(u8, arg, "--draft")) {
+            if (args_it.next()) |v| draft_path = v;
+        } else if (std.mem.eql(u8, arg, "--no-draft")) {
+            no_draft = true;
+        } else if (std.mem.eql(u8, arg, "--ctx")) {
+            if (args_it.next()) |v| ctx_override = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, arg, "--n-max")) {
+            if (args_it.next()) |v| n_max = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, arg, "--spec-mode")) {
+            if (args_it.next()) |v| {
+                if (std.mem.eql(u8, v, "auto")) spec_mode = .auto else if (std.mem.eql(u8, v, "dflash2")) spec_mode = .dflash2 else if (std.mem.eql(u8, v, "off")) spec_mode = .off;
+            }
+        } else if (std.mem.eql(u8, arg, "--host")) {
+            if (args_it.next()) |v| host = try alloc.dupe(u8, v);
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            if (args_it.next()) |v| port = try std.fmt.parseInt(u16, v, 10);
+        } else if (std.mem.eql(u8, arg, "--fp8-prefill")) {
+            fp8_prefill = true;
+        } else if (std.mem.eql(u8, arg, "--kv-f16")) {
+            kv_f16 = true;
+        } else if (std.mem.eql(u8, arg, "--hsaco")) {
+            if (args_it.next()) |v| hsaco_path = v;
+        } else if (std.mem.eql(u8, arg, "--prefill-hsaco")) {
+            if (args_it.next()) |v| prefill_hsaco_path = v;
+        } else if (std.mem.eql(u8, arg, "--draft-hsaco")) {
+            if (args_it.next()) |v| draft_hsaco_path = v;
+        }
+    }
+
+    const full_ctx_cap: u32 = ctx_override orelse if (no_draft) 262144 else 131072;
+
+    const t0 = nowNs();
+    var gf = try gguf.GgufFile.open(alloc, model_path);
+    defer gf.close();
+    const tok = try tokenizer.Tokenizer.init(alloc, &gf);
+
+    var eng = try engine.Engine.init(alloc, model_path, hsaco_path, full_ctx_cap);
+    eng.fp8_prefill = fp8_prefill;
+    if (kv_f16) eng.kv_q4rot = false;
+    try eng.initPrefill(prefill_hsaco_path);
+
+    var draft_opt: ?dflash2.DFlash2Draft = null;
+    if (!no_draft and spec_mode != .off) {
+        draft_opt = dflash2.DFlash2Draft.init(alloc, &eng, draft_path, draft_hsaco_path) catch |err| blk: {
+            std.debug.print("[server] Warning: could not load draft model ({}): falling back to c1\n", .{err});
+            break :blk null;
+        };
+    }
+
+    const n_vocab = eng.n_vocab_unpadded;
+    var state = ServerState{
+        .alloc = alloc,
+        .io = io,
+        .eng = eng,
+        .tok = tok,
+        .draft = draft_opt,
+        .cache = try prefix_cache.PrefixCache.init(alloc, eng.totalConvHistBytes()),
+        .samp = try sampler.Sampler.init(alloc, n_vocab, 0),
+        .verify_logits_buf = try alloc.alloc(f32, 8 * n_vocab),
+        .n_max = @min(@max(n_max, 1), 7),
+        .spec_mode = if (draft_opt != null) spec_mode else .off,
+        .model_name = "Inkling-2-Mini",
+        .d_keepalive = try eng.rt.alloc(64),
+    };
+
+    const load_ms = (nowNs() - t0) / 1_000_000;
+    const vram_mib = try state.eng.vramUsedMiB();
+    std.debug.print("Loaded {s} in {d} ms | VRAM: {d} MiB | ctx={d} | spec={s} (n_max={d})\n", .{
+        state.model_name,
+        load_ms,
+        vram_mib,
+        full_ctx_cap,
+        @tagName(state.spec_mode),
+        state.n_max,
+    });
+
+    var ka_thread: ?std.Thread = null;
+    if (builtin.os.tag == .windows) {
+        ka_thread = try std.Thread.spawn(.{}, keepAliveThread, .{&state});
+        std.debug.print("[wddm] 8s VRAM keep-alive thread started\n", .{});
+    }
+
+    const addr = try std.Io.net.IpAddress.parse(host, port);
+    var tcp_server = try addr.listen(io, .{ .reuse_address = true });
+    defer tcp_server.deinit(io);
+    std.debug.print("OpenAI-compatible server listening on http://{s}:{d}\n", .{ host, port });
+
+    while (true) {
+        const stream = tcp_server.accept(io) catch |err| {
+            std.debug.print("[server] accept error: {}\n", .{err});
+            continue;
+        };
+        const t = std.Thread.spawn(.{}, handleConnection, .{ &state, stream }) catch {
+            handleConnection(&state, stream);
+            continue;
+        };
+        t.detach();
+    }
+}

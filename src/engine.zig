@@ -1,6 +1,7 @@
 const std = @import("std");
 const gguf = @import("gguf.zig");
 const hip = @import("hip.zig");
+const sampler = @import("sampler.zig");
 
 pub const MAX_PHYS_LAYERS = 24;
 pub const MAX_LOGICAL_LAYERS = 48;
@@ -1383,6 +1384,12 @@ pub const Engine = struct {
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 
+    pub fn setPos(self: *Engine, pos: u32) !void {
+        var p = pos;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &p, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+    }
+
     pub fn stepToken(self: *Engine, tok_id: u32) !u32 {
         var tid = tok_id;
         try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &tid, 4, hip.hipMemcpyHostToDevice, self.stream));
@@ -1391,6 +1398,72 @@ pub const Engine = struct {
         try hip.check(self.rt.hipMemcpyAsync(&next_id, self.d_out_id, 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
         return next_id;
+    }
+
+    /// Sampled c1 step: applies logit_softcap_f32 (cap=30.0) before host sampling when temperature > 0.0
+    /// or repeat_penalty != 1.0, keeping stepToken() untouched for temperature == 0.0 greedy fast-path.
+    pub fn stepTokenSampled(
+        self: *Engine,
+        tok_id: u32,
+        samp: *sampler.Sampler,
+        recent_tokens: []const u32,
+        params: sampler.SamplerParams,
+    ) !u32 {
+        if (params.temperature <= 0.0 and params.repeat_penalty == 1.0) {
+            return self.stepToken(tok_id);
+        }
+        var tid = tok_id;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &tid, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipGraphLaunch(self.decode_graph_exec, self.stream));
+        {
+            var l_arg = self.d_logits;
+            var n_arg = self.n_vocab_unpadded;
+            var cap = self.final_logit_softcap;
+            var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&n_arg), @ptrCast(&cap) };
+            try self.rt.launch(self.k.logit_softcap_f32, (self.n_vocab_unpadded + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        try hip.check(self.rt.hipMemcpyAsync(samp.logits_buf.ptr, self.d_logits, self.n_vocab_unpadded * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        return samp.sample(samp.logits_buf[0..self.n_vocab_unpadded], recent_tokens, params);
+    }
+
+    pub fn sampleLastPrefillLogits(
+        self: *Engine,
+        samp: *sampler.Sampler,
+        recent_tokens: []const u32,
+        params: sampler.SamplerParams,
+    ) !u32 {
+        try hip.check(self.rt.hipMemcpyAsync(samp.logits_buf.ptr, self.d_logits, self.n_vocab_unpadded * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        return samp.sample(samp.logits_buf[0..self.n_vocab_unpadded], recent_tokens, params);
+    }
+
+    pub fn copyPrefillLogitsRow(self: *Engine, row_idx: usize, dst: []f32) !void {
+        const row_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_logits.?) + row_idx * self.n_vocab_unpadded * 4);
+        try hip.check(self.rt.hipMemcpyAsync(dst.ptr, row_ptr, self.n_vocab_unpadded * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+    }
+
+    pub fn totalConvHistBytes(self: *const Engine) usize {
+        return MAX_LOGICAL_LAYERS * self.conv_hist_bytes;
+    }
+
+    pub fn saveConvHistHost(self: *Engine, dst_host: []u8) !void {
+        std.debug.assert(dst_host.len >= self.totalConvHistBytes());
+        for (0..MAX_LOGICAL_LAYERS) |s| {
+            const off = s * self.conv_hist_bytes;
+            try hip.check(self.rt.hipMemcpyAsync(dst_host.ptr + off, self.conv_hist[s], self.conv_hist_bytes, hip.hipMemcpyDeviceToHost, self.stream));
+        }
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+    }
+
+    pub fn restoreConvHistHost(self: *Engine, src_host: []const u8) !void {
+        std.debug.assert(src_host.len >= self.totalConvHistBytes());
+        for (0..MAX_LOGICAL_LAYERS) |s| {
+            const off = s * self.conv_hist_bytes;
+            try hip.check(self.rt.hipMemcpyAsync(self.conv_hist[s], src_host.ptr + off, self.conv_hist_bytes, hip.hipMemcpyHostToDevice, self.stream));
+        }
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 
     pub fn vramUsedMiB(self: *const Engine) !usize {
@@ -2206,6 +2279,10 @@ pub const Engine = struct {
     }
 
     pub fn prefill(self: *Engine, tokens: []const u32) !u32 {
+        return self.prefillFrom(tokens, 0);
+    }
+
+    pub fn prefillFrom(self: *Engine, tokens: []const u32, start_pos: u32) !u32 {
         const pk = &self.pk.?;
         const dim = self.n_embd;
         var pos: u32 = 0;
@@ -2214,7 +2291,8 @@ pub const Engine = struct {
         while (pos < tokens.len) {
             const M: u32 = @intCast(@min(512, tokens.len - pos));
             const chunk = tokens[pos .. pos + M];
-            try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos, 4, hip.hipMemcpyHostToDevice, self.stream));
+            const abs_pos: u32 = start_pos + pos;
+            try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &abs_pos, 4, hip.hipMemcpyHostToDevice, self.stream));
             try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, chunk.ptr, M * 4, hip.hipMemcpyHostToDevice, self.stream));
 
             {
@@ -2231,7 +2309,7 @@ pub const Engine = struct {
             defer blocks.deinit(self.alloc);
 
             for (0..self.core_start) |il| {
-                try self.buildLayerPrefill(il, il, M, pos, &blocks, null, null);
+                try self.buildLayerPrefill(il, il, M, abs_pos, &blocks, null, null);
             }
 
             try hip.check(self.rt.hipMemcpyAsync(self.d_p_prelude, self.d_p_cur, M * dim * 4, hip.hipMemcpyDeviceToDevice, self.stream));
@@ -2251,17 +2329,17 @@ pub const Engine = struct {
                 for (self.core_start..self.core_end) |ip| {
                     const slot = if (pass == 0) ip else self.n_phys + (pass - 1) * (self.core_end - self.core_start) + (ip - self.core_start);
                     if (pass == 0) {
-                        try self.buildLayerPrefill(slot, ip, M, pos, &blocks, null, null);
+                        try self.buildLayerPrefill(slot, ip, M, abs_pos, &blocks, null, null);
                     } else {
                         const lp = &self.loop_layers[ip - self.core_start];
                         try self.launchMixPrefill(bank.items, self.d_p_normed_blocks[7], lp.msg_query, self.d_p_msg, M, 4);
-                        try self.buildLayerPrefill(slot, ip, M, pos, &blocks, self.d_p_msg, lp);
+                        try self.buildLayerPrefill(slot, ip, M, abs_pos, &blocks, self.d_p_msg, lp);
                     }
                 }
             }
 
             for (self.core_end..self.n_phys) |il| {
-                try self.buildLayerPrefill(il, il, M, pos, &blocks, null, null);
+                try self.buildLayerPrefill(il, il, M, abs_pos, &blocks, null, null);
             }
 
             pos += M;
@@ -2295,8 +2373,8 @@ pub const Engine = struct {
             }
         }
 
-        // Update d_pos = tokens.len for subsequent decode steps
-        var end_pos: u32 = @intCast(tokens.len);
+        // Update d_pos = start_pos + tokens.len for subsequent decode steps
+        var end_pos: u32 = start_pos + @as(u32, @intCast(tokens.len));
         try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &end_pos, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
         return last_next_tok;
@@ -2555,6 +2633,33 @@ pub const Engine = struct {
         try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, M * 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs[M], self.stream));
         try hip.check(self.rt.hipMemcpyAsync(out_next_toks, self.d_verify_out_ids, M * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+    }
+
+    /// Verify M tokens via HIP Graph and return softcapped logits [M * n_vocab_unpadded] for rejection sampling.
+    pub fn verifyBlockNGraphLogits(self: *Engine, comptime M: u32, start_pos: u32, tokens: *const [M]u32, gemm_q6_k_m8_fn: hip.hipFunction_t, out_logits: []f32) !void {
+        comptime std.debug.assert(M >= 1 and M <= 8);
+        std.debug.assert(out_logits.len >= @as(usize, M) * self.n_vocab_unpadded);
+        if (self.verify_graph_execs[M] == null) {
+            self.save_conv_ckpts = true;
+            try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
+            try self.runBlockBody(M, gemm_q6_k_m8_fn);
+            try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graphs[M]));
+            try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs[M], self.verify_graphs[M], null, null, 0));
+            self.save_conv_ckpts = false;
+        }
+        var pos_mut = start_pos;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, M * 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs[M], self.stream));
+        for (0..M) |m| {
+            var row_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_logits.?) + m * self.n_vocab_unpadded * 4);
+            var n_arg = self.n_vocab_unpadded;
+            var cap = self.final_logit_softcap;
+            var args = [_]?*anyopaque{ @ptrCast(&row_ptr), @ptrCast(&n_arg), @ptrCast(&cap) };
+            try self.rt.launch(self.k.logit_softcap_f32, (self.n_vocab_unpadded + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        }
+        try hip.check(self.rt.hipMemcpyAsync(out_logits.ptr, self.d_p_logits, @as(usize, M) * self.n_vocab_unpadded * 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 

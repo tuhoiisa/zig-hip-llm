@@ -288,6 +288,15 @@ pub const DFlash2Draft = struct {
         try self.eng.rt.launch(self.dk.dflash2_conv_f32, (self.dim + 255) / 256, m, 1, 256, 1, 1, 0, self.eng.stream, &args);
     }
 
+    pub fn reset(self: *DFlash2Draft) !void {
+        const kv_bytes: usize = @as(usize, self.swa) * 1024 * 2;
+        for (0..self.n_layer) |l| {
+            try hip.check(self.eng.rt.hipMemsetAsync(self.k_caches[l], 0, kv_bytes, self.eng.stream));
+            try hip.check(self.eng.rt.hipMemsetAsync(self.v_caches[l], 0, kv_bytes, self.eng.stream));
+        }
+        try hip.check(self.eng.rt.hipStreamSynchronize(self.eng.stream));
+    }
+
     pub fn injectContext(self: *DFlash2Draft, d_taps: ?*anyopaque, n_tokens: u32, tap_stride: u32, pos_start: u32) !void {
         const rt = &self.eng.rt;
         const stream = self.eng.stream;
