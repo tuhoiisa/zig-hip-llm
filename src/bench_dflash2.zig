@@ -16,6 +16,20 @@ fn nowNs() u64 {
     return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq)));
 }
 
+const BenchResult = struct {
+    label: []const u8,
+    n_max: usize,
+    m_verify: usize,
+    draft_ms: f64,
+    verify_ms: f64,
+    mean_accept: f64,
+    accept_pct: f64,
+    tok_per_step: f64,
+    tok_s: f64,
+    parity: usize,
+    gen_len: usize,
+};
+
 fn benchOne(
     alloc: std.mem.Allocator,
     eng: *engine.Engine,
@@ -25,7 +39,7 @@ fn benchOne(
     prompt: []const u8,
     n_max: usize,
     gen_len: usize,
-) !void {
+) !BenchResult {
     const prompt_ids = try tok.encode(alloc, prompt);
 
     // 1. Plain greedy reference
@@ -102,9 +116,13 @@ fn benchOne(
         const tv0 = nowNs();
         var verify_out: [8]u32 = undefined;
         if (m_verify == 8) {
-            try eng.verifyBlock8Graph(cur_pos, &block_in, eng.k.gemm_m4_q6_k, &verify_out);
+            try eng.verifyBlockNGraph(8, cur_pos, &block_in, eng.k.gemm_m4_q6_k, &verify_out);
+        } else if (m_verify == 6) {
+            try eng.verifyBlockNGraph(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, verify_out[0..6]);
+        } else if (m_verify == 5) {
+            try eng.verifyBlockNGraph(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, verify_out[0..5]);
         } else if (m_verify == 4) {
-            try eng.verifyBlock4Graph(cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, verify_out[0..4]);
+            try eng.verifyBlockNGraph(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, verify_out[0..4]);
         } else {
             try eng.runBlock(cur_pos, block_in[0..m_verify], true, eng.k.gemm_m4_q6_k, verify_out[0..m_verify]);
         }
@@ -167,22 +185,56 @@ fn benchOne(
         });
     }
     const sf: f64 = @floatFromInt(steps);
+    const draft_ms = @as(f64, @floatFromInt(ns_draft)) / (sf * 1e6);
+    const verify_ms = @as(f64, @floatFromInt(ns_verify)) / (sf * 1e6);
+    const mean_accept = @as(f64, @floatFromInt(total_accepted)) / sf;
+    const accept_pct = 100.0 * @as(f64, @floatFromInt(total_accepted)) / (@as(f64, @floatFromInt(n_max)) * sf);
+    const tok_s = @as(f64, @floatFromInt(gen_len - 1)) / dt_s;
     std.debug.print("{s} n_max={d} | {d:.2} tok/s | mean_accept={d:.2}/{d} ({d:.1}%) | parity={d}/{d}\n", .{
         label,
         n_max,
-        @as(f64, @floatFromInt(gen_len - 1)) / dt_s,
-        @as(f64, @floatFromInt(total_accepted)) / sf,
+        tok_s,
+        mean_accept,
         n_max,
-        100.0 * @as(f64, @floatFromInt(total_accepted)) / (@as(f64, @floatFromInt(n_max)) * sf),
+        accept_pct,
         parity,
         gen_len,
     });
+    return .{
+        .label = label,
+        .n_max = n_max,
+        .m_verify = m_verify,
+        .draft_ms = draft_ms,
+        .verify_ms = verify_ms,
+        .mean_accept = mean_accept,
+        .accept_pct = accept_pct,
+        .tok_per_step = mean_accept + 1.0,
+        .tok_s = tok_s,
+        .parity = parity,
+        .gen_len = gen_len,
+    };
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
+
+    var n_max_opt: usize = 4;
+    var do_sweep = false;
+    var args_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
+    defer args_it.deinit();
+    _ = args_it.next();
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--sweep")) {
+            do_sweep = true;
+        } else if (std.mem.eql(u8, arg, "--n-max")) {
+            if (args_it.next()) |v| {
+                n_max_opt = std.fmt.parseInt(usize, v, 10) catch 4;
+                if (n_max_opt < 1 or n_max_opt > 7) n_max_opt = 4;
+            }
+        }
+    }
 
     const model_path = "models/Inkling-2-Mini-APEX-I-MiniPlus-V2.1.gguf";
     var gf = try gguf.GgufFile.open(alloc, model_path);
@@ -198,7 +250,31 @@ pub fn main() !void {
     const code_prompt = "Write a clean Zig function `quicksort(items: []i32) void` with Lomuto partitioning and recursive calls:\n```zig\n";
     const boiler_prompt = "Write a standard TypeScript CRUD repository class `UserRepository` with `findById`, `findAll`, `create`, `update`, and `delete` methods using async/await:\n```typescript\n";
 
-    try benchOne(alloc, &eng, &draft, &tok, "JSON  ", json_prompt, 7, 128);
-    try benchOne(alloc, &eng, &draft, &tok, "Code  ", code_prompt, 7, 128);
-    try benchOne(alloc, &eng, &draft, &tok, "Boiler", boiler_prompt, 7, 128);
+    const suites = [_]struct { name: []const u8, prompt: []const u8 }{
+        .{ .name = "Code", .prompt = code_prompt },
+        .{ .name = "JSON", .prompt = json_prompt },
+        .{ .name = "Boiler", .prompt = boiler_prompt },
+    };
+
+    const sweep_ns = [_]usize{ 3, 4, 5, 7 };
+    const single_ns = [_]usize{n_max_opt};
+    const ns_to_run: []const usize = if (do_sweep) &sweep_ns else &single_ns;
+
+    var results: std.ArrayList(BenchResult) = .empty;
+    for (suites) |s| {
+        for (ns_to_run) |nm| {
+            const res = try benchOne(alloc, &eng, &draft, &tok, s.name, s.prompt, nm, 128);
+            try results.append(alloc, res);
+        }
+    }
+
+    std.debug.print("\n| Suite | n_max (M) | draft_ms | verify_ms | mean_accept | tok_per_step | tok/s | greedy_parity |\n", .{});
+    std.debug.print("| --- | --- | --- | --- | --- | --- | --- | --- |\n", .{});
+    for (results.items) |r| {
+        std.debug.print("| {s} | {d} ({d}) | {d:.2} | {d:.2} | {d:.2}/{d} ({d:.1}%) | {d:.2} | {d:.2} | {d}/{d} |\n", .{
+            r.label, r.n_max, r.m_verify, r.draft_ms, r.verify_ms,
+            r.mean_accept, r.n_max, r.accept_pct, r.tok_per_step, r.tok_s,
+            r.parity, r.gen_len,
+        });
+    }
 }

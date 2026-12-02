@@ -501,10 +501,8 @@ pub const Engine = struct {
 
     decode_graph: hip.hipGraph_t = null,
     decode_graph_exec: hip.hipGraphExec_t = null,
-    verify_graph_4: hip.hipGraph_t = null,
-    verify_graph_exec_4: hip.hipGraphExec_t = null,
-    verify_graph_8: hip.hipGraph_t = null,
-    verify_graph_exec_8: hip.hipGraphExec_t = null,
+    verify_graphs: [9]hip.hipGraph_t = @splat(null),
+    verify_graph_execs: [9]hip.hipGraphExec_t = @splat(null),
     d_verify_out_ids: ?*anyopaque = null,
     d_p_q8_cur: ?*anyopaque = null,
     d_p_q8_exp_act: ?*anyopaque = null,
@@ -2542,37 +2540,29 @@ pub const Engine = struct {
         }
     }
 
-    pub fn verifyBlock4Graph(self: *Engine, start_pos: u32, tokens: *const [4]u32, gemm_q6_k_m8_fn: hip.hipFunction_t, out_next_toks: *[4]u32) !void {
-        if (self.verify_graph_exec_4 == null) {
+    pub fn verifyBlockNGraph(self: *Engine, comptime M: u32, start_pos: u32, tokens: *const [M]u32, gemm_q6_k_m8_fn: hip.hipFunction_t, out_next_toks: *[M]u32) !void {
+        comptime std.debug.assert(M >= 1 and M <= 8);
+        if (self.verify_graph_execs[M] == null) {
             self.save_conv_ckpts = true;
             try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
-            try self.runBlockBody(4, gemm_q6_k_m8_fn);
-            try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graph_4));
-            try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_exec_4, self.verify_graph_4, null, null, 0));
+            try self.runBlockBody(M, gemm_q6_k_m8_fn);
+            try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graphs[M]));
+            try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs[M], self.verify_graphs[M], null, null, 0));
             self.save_conv_ckpts = false;
         }
         var pos_mut = start_pos;
         try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, 16, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipGraphLaunch(self.verify_graph_exec_4, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(out_next_toks, self.d_verify_out_ids, 16, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, M * 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs[M], self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(out_next_toks, self.d_verify_out_ids, M * 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 
+    pub fn verifyBlock4Graph(self: *Engine, start_pos: u32, tokens: *const [4]u32, gemm_q6_k_m8_fn: hip.hipFunction_t, out_next_toks: *[4]u32) !void {
+        return self.verifyBlockNGraph(4, start_pos, tokens, gemm_q6_k_m8_fn, out_next_toks);
+    }
+
     pub fn verifyBlock8Graph(self: *Engine, start_pos: u32, tokens: *const [8]u32, gemm_q6_k_m8_fn: hip.hipFunction_t, out_next_toks: *[8]u32) !void {
-        if (self.verify_graph_exec_8 == null) {
-            self.save_conv_ckpts = true;
-            try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
-            try self.runBlockBody(8, gemm_q6_k_m8_fn);
-            try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graph_8));
-            try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_exec_8, self.verify_graph_8, null, null, 0));
-            self.save_conv_ckpts = false;
-        }
-        var pos_mut = start_pos;
-        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, 32, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipGraphLaunch(self.verify_graph_exec_8, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(out_next_toks, self.d_verify_out_ids, 32, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        return self.verifyBlockNGraph(8, start_pos, tokens, gemm_q6_k_m8_fn, out_next_toks);
     }
 };

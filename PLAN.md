@@ -83,6 +83,22 @@
 - **`Q8_1` + SoA `Q8_0` + `v_dot4_i32_iu8` (`sudot4`):** Added load-time `Q8_0` SoA repacking (`32B` `uint4` `qs` plane + `2B` `d` plane, 0% VRAM overhead), shared `quantize_q8_1_m`, and `gemm_q8_0_q8_1_m` (`43 VGPRs`, 0 scratch spills, `v_dot4_i32_iu8`), cutting `ffn_down` (`x5`) from `3.17 -> 0.49 ms` and 5-layer `draftBlock` to **`5.01–5.60 ms`** (**`~2.7 ms`** 5-layer body) when unspilled (`14,292 MiB` @ 128K KV -> **`78.50 tok/s` Code**).
 - **M<=8 `Q8_1` + `sudot4` Verify & Kernel Fusions (`src/engine.zig`, `kernels/inkling_decode.c`):** Generalized `gemm_m4_{q4_k,q6_k,q8_0}` and `runBlockBody` to `M <= 8` (`verifyBlock8Graph`), expanded `d_conv_hist_ckpts` to `8 x 48` layers, offloaded `selector_{predecessor,successor}.weight` (`98 MiB`) to pinned mapped host memory, and added single-pass `moe_grouped_m8_{iq3_s,iq3_xxs,q5_0,iq4_nl}_q8_1` (`49–69` VGPRs, 0 spills), `gemm_m8_q4_k_q8_1` (`wo`), `gemm_m8_q8_0_gate_sink_q8_1`, `gemm_m8_q6_k_q8_1` (`lm_head`), plus fused `situ_mul_q8_1_f32` and `rmsnorm_q8_1_m8_f32` (`1,404` verify graph nodes, `verify = 40.48 ms` vs `47.23 ms`).
 - **Verified (`bench_dflash2.zig`, `n_max=7`, 128K KV, `14,298 MiB` / `15,565 MiB` cap):** Code **`91.92 tok/s`** (`mean_accept=3.33/7 = 47.6%`, **`128/128` greedy parity**); JSON **`78.02 tok/s`** (`mean_accept=2.69/7 = 38.4%`, `77/128`); Boilerplate **`67.00 tok/s`** (`mean_accept=2.23/7 = 31.8%`, **`128/128` parity**). Regression checks: `main.zig` (`63.60 tok/s`, `14,783 MiB` VRAM), `bench_spec.zig` (`128/128` parity on `n_max=2` JSON & Code).
+- **`n_max` Sweet-Spot Sweep (`verifyBlockNGraph` for `M ∈ {4, 5, 6, 8}`, full-8 `draft_graph_exec`, 128K KV, `14,298 MiB` VRAM):** `n_max=4` (`M=5`) wins overall average (`80.27 tok/s` across Code/JSON/Boiler, default `--n-max 4`), `n_max=5` wins JSON (`78.84 tok/s`), and `n_max=7` wins Code (`91.54 tok/s`). `128/128` greedy parity on Code & Boiler across all `n_max ∈ {3, 4, 5, 7}`:
+
+  | Suite | `n_max` (`M`) | `draft_ms` | `verify_ms` | `mean_accept` | `tok_per_step` | `tok/s` | `greedy_parity` |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | Code | 3 (4) | 4.98 | 31.23 | 2.02/3 (67.4%) | 3.02 | 81.22 | 128/128 |
+  | Code | 4 (5) | 5.00 | 34.36 | 2.58/4 (64.6%) | 3.58 | 89.22 | 128/128 |
+  | Code | 5 (6) | 5.04 | 35.57 | 2.77/5 (55.4%) | 3.77 | 89.00 | 128/128 |
+  | Code | 7 (8) | 5.44 | 40.62 | 3.33/7 (47.6%) | 4.33 | 91.54 | 128/128 |
+  | JSON | 3 (4) | 5.55 | 31.33 | 1.32/3 (44.0%) | 2.32 | 61.22 | 68/128 |
+  | JSON | 4 (5) | 5.18 | 33.85 | 2.07/4 (51.8%) | 3.07 | 77.16 | 77/128 |
+  | JSON | 5 (6) | 5.24 | 35.92 | 2.31/5 (46.2%) | 3.31 | 78.84 | 77/128 |
+  | JSON | 7 (8) | 5.41 | 40.90 | 2.69/7 (38.4%) | 3.69 | 78.06 | 77/128 |
+  | Boiler | 3 (4) | 5.30 | 31.71 | 1.78/3 (59.4%) | 2.78 | 74.33 | 128/128 |
+  | Boiler | 4 (5) | 5.14 | 33.48 | 1.93/4 (48.3%) | 2.93 | 74.43 | 128/128 |
+  | Boiler | 5 (6) | 5.28 | 36.44 | 2.07/5 (41.4%) | 3.07 | 72.19 | 128/128 |
+  | Boiler | 7 (8) | 5.30 | 41.82 | 2.23/7 (31.8%) | 3.23 | 67.13 | 128/128 |
 
 ### M6: Linux ROCm KFD Portability
 - **Cross-OS HIP & GGUF (`src/hip.zig`, `src/gguf.zig`, `src/main.zig`):** Added `builtin.os.tag == .linux` paths using `std.DynLib.open("libamdhip64.so")` (with `.so.6` fallback), `std.os.linux.open`/`lseek`/`close` + `std.posix.mmap`/`munmap`, and `std.os.linux.clock_gettime(.MONOTONIC)`.
