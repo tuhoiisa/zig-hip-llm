@@ -14,11 +14,10 @@ pub const Mode = enum {
 pub const AdaptiveController = struct {
     spec_mode: SpecMode,
     mode: Mode,
-    accept_history: [6]u8 = @splat(0),
-    hist_count: usize = 0,
-    hist_idx: usize = 0,
+    ema_accept: f32 = 0.50,
+    steps_in_mode: usize = 0,
     cooldown_remaining: usize = 0,
-    current_backoff: usize = 32,
+    current_backoff: usize = 48,
     zero_accept_demotions: usize = 0,
     disabled_for_turn: bool = false,
     tail_buf: [16]u8 = @splat(0),
@@ -34,51 +33,43 @@ pub const AdaptiveController = struct {
 
     pub fn resetForTurn(self: *AdaptiveController) void {
         self.mode = if (self.spec_mode == .off) .c1 else .dflash2;
-        self.hist_count = 0;
-        self.hist_idx = 0;
+        self.ema_accept = 0.50;
+        self.steps_in_mode = 0;
         self.cooldown_remaining = 0;
-        self.current_backoff = 32;
+        self.current_backoff = 48;
         self.zero_accept_demotions = 0;
         self.disabled_for_turn = false;
         self.tail_len = 0;
     }
 
     pub fn recordVerifyStep(self: *AdaptiveController, accepted: usize, n_max: usize) void {
-        self.accept_history[self.hist_idx] = @intCast(@min(accepted, 255));
-        self.hist_idx = (self.hist_idx + 1) % self.accept_history.len;
-        if (self.hist_count < self.accept_history.len) {
-            self.hist_count += 1;
-        }
+        if (n_max == 0) return;
+        const rate: f32 = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(n_max));
+        self.ema_accept = 0.25 * rate + 0.75 * self.ema_accept;
+        self.steps_in_mode += 1;
 
-        if (self.spec_mode != .auto or self.mode != .dflash2 or self.hist_count < self.accept_history.len) {
+        if (self.spec_mode != .auto or self.mode != .dflash2 or self.steps_in_mode < 6) {
             return;
         }
 
-        var sum: usize = 0;
-        for (self.accept_history) |v| sum += v;
-        const denom = self.accept_history.len * n_max;
-        if (denom > 0 and sum * 100 >= 35 * denom) {
-            self.current_backoff = 32;
+        if (self.ema_accept >= 0.35) {
+            self.current_backoff = 48;
         }
-        if (denom > 0 and sum * 100 < 30 * denom) {
-            const pct = (@as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(denom))) * 100.0;
-            if (sum == 0) self.zero_accept_demotions += 1;
+        if (self.ema_accept < 0.28) {
+            if (self.ema_accept < 0.05) self.zero_accept_demotions += 1;
             if (self.zero_accept_demotions >= 2) {
                 self.disabled_for_turn = true;
-                std.debug.print("[adaptive] dflash2 -> c1 (mean_accept=0/{d} = 0.0%, latched for turn)\n", .{denom});
+                std.debug.print("[adaptive] dflash2 -> c1 (ema_accept={d:.1}%, latched for turn)\n", .{self.ema_accept * 100.0});
             } else {
-                std.debug.print("[adaptive] dflash2 -> c1 (mean_accept={d}/{d} = {d:.1}%, cooldown={d})\n", .{
-                    sum,
-                    denom,
-                    pct,
+                std.debug.print("[adaptive] dflash2 -> c1 (ema_accept={d:.1}%, cooldown={d})\n", .{
+                    self.ema_accept * 100.0,
                     self.current_backoff,
                 });
             }
             self.mode = .c1;
             self.cooldown_remaining = self.current_backoff;
-            self.current_backoff = @min(self.current_backoff * 2, 128);
-            self.hist_count = 0;
-            self.hist_idx = 0;
+            self.current_backoff = @min(self.current_backoff * 2, 192);
+            self.steps_in_mode = 0;
         }
     }
 
@@ -96,12 +87,10 @@ pub const AdaptiveController = struct {
         const cues = [_][]const u8{
             "```",
             "{",
-            "[",
-            "def ",
             "fn ",
-            "const ",
-            ";",
-            "\n    ",
+            "def ",
+            "import ",
+            "\"arguments\"",
         };
         for (cues) |cue| {
             if (std.mem.indexOf(u8, tail, cue) != null) return true;
@@ -121,8 +110,8 @@ pub const AdaptiveController = struct {
             const reason: []const u8 = if (cue) "code cue" else "cooldown";
             std.debug.print("[adaptive] c1 -> dflash2 ({s})\n", .{reason});
             self.mode = .dflash2;
-            self.hist_count = 0;
-            self.hist_idx = 0;
+            self.ema_accept = 0.40;
+            self.steps_in_mode = 0;
             self.tail_len = 0;
             return true;
         }

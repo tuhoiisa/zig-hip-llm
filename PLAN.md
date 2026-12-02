@@ -155,3 +155,13 @@
   - Added `attn_rel_split_m_wmma_f16` and `attn_rel_split_m_wmma_q4_0` (`grid = (8, n_splits, 1)`, `block = (64, 1, 1)`) so each KV row is read **once** per split across all `M * 3` queries using `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12`.
 - **Verified (Gate P2):**
   - `main.zig` (`64.31 tok/s` median `c1`), `bench_dflash2.zig` (`Code 128/128` parity, `14,426 MiB`), `run_niah.zig -- 8192` (`1094.1 tok/s`, `pass=true`, `15,109 MiB`), and 4.1K–4.7K `T=0.70` server benchmark (`14,682 MiB` VRAM) **PASS**.
+
+---
+
+## P3: Hybrid `SuffixMatcher` + `DFlash2` & EMA Hysteresis — **COMPLETE**
+- **P3.1 Full-History `SuffixMatcher` (`src/suffix.zig`, `src/server.zig`):**
+  - Generalized `SuffixMatcher` to `min_match`-gram exact verification (`--suffix-min-match`, default `6`) over full `committed_tokens` history (`0..pos`) with zero-copy `draftWithAnchor`.
+  - Wired `SuffixMatcher` ahead of `DFlash2` `draftBlock*` in `src/server.zig` so exact suffix matches skip `DFlash2` drafting (`-4.5 ms`) while still updating `DFlash2` context taps on committed tokens.
+- **P3.2 EMA Dual-Threshold Hysteresis (`src/adaptive.zig`):**
+  - Replaced fixed-window threshold with `ema_accept` (`alpha=0.25`, demote `< 0.28` after `>= 6` steps), exponential cooldown (`48 -> 96 -> 192`, resetting to `48` above `0.35`), and code/tool cue promotion (` ``` `, `{`, `fn `, `def `, `import `, `"arguments"`).
+- **Verified (Gate P3):** `zig-out/server.exe`, `zig-out/launcher.exe`, `zig-out/server-linux`, and live P3 code-editing + prose `T=0.70` server run (`suffix_hits=1`, `spec_acc=45.2%–52.0%`, `14,682 MiB` VRAM) **PASS**.

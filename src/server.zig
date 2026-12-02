@@ -8,6 +8,7 @@ const dflash2 = @import("dflash2.zig");
 const sampler = @import("sampler.zig");
 const prefix_cache = @import("prefix_cache.zig");
 const adaptive = @import("adaptive.zig");
+const suffix = @import("suffix.zig");
 
 extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) std.os.windows.BOOL;
 extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) std.os.windows.BOOL;
@@ -37,6 +38,7 @@ const ServerState = struct {
     samp: sampler.Sampler,
     verify_logits_buf: []f32,
     n_max: usize,
+    suffix_min_match: usize = 6,
     spec_mode: adaptive.SpecMode,
     model_name: []const u8,
     d_keepalive: ?*anyopaque = null,
@@ -509,6 +511,11 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
     try committed_tokens.appendSlice(alloc, prompt_ids);
     var recent_tokens: std.ArrayList(u32) = .empty;
     try recent_tokens.appendSlice(alloc, prompt_ids);
+    var suffix_matcher = suffix.SuffixMatcher.init(alloc, state.suffix_min_match);
+    defer suffix_matcher.deinit();
+    if (state.suffix_min_match > 0) {
+        try suffix_matcher.pushSlice(prompt_ids);
+    }
 
     var first_tok: u32 = 0;
     const use_sampling = (sparams.temperature > 0.0 or sparams.repeat_penalty != 1.0);
@@ -604,6 +611,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
     var ctrl = adaptive.AdaptiveController.init(state.spec_mode, use_draft);
     var total_spec_accepted: usize = 0;
     var total_spec_drafted: usize = 0;
+    var total_suffix_hits: usize = 0;
     var reseed_warmup: usize = 0;
 
     const t_dec0 = nowNs();
@@ -630,6 +638,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             var df = &state.draft.?;
             const next_tok = try state.eng.stepTokenCaptureTaps(anchor, cur_pos, &state.samp, recent_tokens.items, sparams);
             try committed_tokens.append(alloc, anchor);
+            if (state.suffix_min_match > 0) try suffix_matcher.push(anchor);
             try df.injectContext(state.eng.d_p_taps, 1, 1, cur_pos);
             cur_pos += 1;
             try state.eng.setPos(cur_pos);
@@ -650,7 +659,10 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             var df = &state.draft.?;
             var drafts: [7]u32 = undefined;
             var draft_probs: [7]f32 = @splat(1.0);
-            if (use_sampling and sparams.temperature > 0.0) {
+            const suffix_hit = if (state.suffix_min_match > 0) suffix_matcher.draftWithAnchor(anchor, drafts[0..n_max]) else 0;
+            if (suffix_hit > 0) {
+                total_suffix_hits += 1;
+            } else if (use_sampling and sparams.temperature > 0.0) {
                 try df.draftBlockSampled(anchor, cur_pos, sparams.temperature, state.samp.prng.random(), drafts[0..n_max], draft_probs[0..n_max]);
             } else {
                 try df.draftBlock(anchor, cur_pos, drafts[0..n_max]);
@@ -700,6 +712,10 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             try state.eng.restoreConvHistCheckpoint(n_accept);
             try committed_tokens.append(alloc, anchor);
             try committed_tokens.appendSlice(alloc, drafts[0..n_accept]);
+            if (state.suffix_min_match > 0) {
+                try suffix_matcher.push(anchor);
+                try suffix_matcher.pushSlice(drafts[0..n_accept]);
+            }
             try df.injectContext(state.eng.d_p_taps, @intCast(n_accept + 1), @intCast(m_verify), cur_pos);
             cur_pos += @intCast(n_accept + 1);
             try state.eng.setPos(cur_pos);
@@ -737,6 +753,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             // c1 decode path
             const next_tok = try state.eng.stepTokenSampled(anchor, &state.samp, recent_tokens.items, sparams);
             try committed_tokens.append(alloc, anchor);
+            if (state.suffix_min_match > 0) try suffix_matcher.push(anchor);
             cur_pos += 1;
             if (state.tok.isStopToken(next_tok)) {
                 finish_reason = "stop";
@@ -778,7 +795,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
         0.0;
 
     std.debug.print(
-        "[req] prompt={d} (cached={d}, prefill={d} in {d:.1} ms = {d:.1} tok/s) | gen={d} in {d:.1} ms = {d:.1} tok/s | temp={d:.2} | spec_acc={d}/{d} ({d:.1}%)\n",
+        "[req] prompt={d} (cached={d}, prefill={d} in {d:.1} ms = {d:.1} tok/s) | gen={d} in {d:.1} ms = {d:.1} tok/s | temp={d:.2} | spec_acc={d}/{d} ({d:.1}%) | suffix_hits={d}\n",
         .{
             prompt_ids.len,
             prefix_cache_hit,
@@ -792,6 +809,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             total_spec_accepted,
             total_spec_drafted,
             spec_accept_pct,
+            total_suffix_hits,
         },
     );
 
@@ -892,6 +910,7 @@ pub fn main(init: std.process.Init) !void {
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8080;
     var n_max: usize = 4;
+    var suffix_min_match: usize = 6;
     var no_draft = false;
     var ctx_override: ?u32 = null;
     var spec_mode: adaptive.SpecMode = .auto;
@@ -911,6 +930,8 @@ pub fn main(init: std.process.Init) !void {
             if (args_it.next()) |v| ctx_override = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, arg, "--n-max")) {
             if (args_it.next()) |v| n_max = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, arg, "--suffix-min-match")) {
+            if (args_it.next()) |v| suffix_min_match = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--spec-mode")) {
             if (args_it.next()) |v| {
                 if (std.mem.eql(u8, v, "auto")) spec_mode = .auto else if (std.mem.eql(u8, v, "dflash2")) spec_mode = .dflash2 else if (std.mem.eql(u8, v, "off")) spec_mode = .off;
@@ -966,6 +987,7 @@ pub fn main(init: std.process.Init) !void {
         .samp = try sampler.Sampler.init(alloc, n_vocab, 0),
         .verify_logits_buf = try alloc.alloc(f32, 8 * n_vocab),
         .n_max = @min(@max(n_max, 1), 7),
+        .suffix_min_match = suffix_min_match,
         .spec_mode = if (draft_opt != null) spec_mode else .off,
         .model_name = "Inkling-2-Mini",
         .d_keepalive = try eng.rt.alloc(64),
