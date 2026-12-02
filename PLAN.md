@@ -144,3 +144,14 @@
 - **Verified (Gate P1):**
   - `c1` `T=0.70` **`65.7 tok/s`** vs `c1` `T=0.00` `61.3 tok/s`.
   - 4.7K Code `T=0.70`: **`74.5 tok/s`** (`spec_acc=82/156 = 52.6%`); 4.1K Chat `T=0.70`: **`60.6 tok/s`** (`spec_acc=67/136 = 49.3%`), zero `!!!!` degeneration, `14,682 MiB` VRAM.
+
+---
+
+## P2: SoA `Q4_0` KV Cache & M-Shared WMMA FlashDecoding — **COMPLETE**
+- **P2.1 Zero-Overhead SoA `Q4_0` KV Cache (`kernels/inkling_decode.c`, `kernels/inkling_prefill.c`, `kernels/dflash2.c`):**
+  - Split `block_q4_0` (`18 B`) into contiguous `qs_plane` (`[capacity, nb_row, 16 B]`, 16B-aligned `uint4`) + `d_plane` (`[capacity, nb_row, 2 B]`, `uint2` 64-bit scale fetch) with `0.0%` VRAM overhead.
+  - Replaced all `% capacity` with `& (capacity - 1)` bitmasks and widened KV offsets to `uint64_t`.
+- **P2.2 M-Shared Single-Tile GFX12 Wave32 WMMA FlashDecoding (`kernels/inkling_prefill.c`, `src/engine.zig`):**
+  - Added `attn_rel_split_m_wmma_f16` and `attn_rel_split_m_wmma_q4_0` (`grid = (8, n_splits, 1)`, `block = (64, 1, 1)`) so each KV row is read **once** per split across all `M * 3` queries using `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12`.
+- **Verified (Gate P2):**
+  - `main.zig` (`64.31 tok/s` median `c1`), `bench_dflash2.zig` (`Code 128/128` parity, `14,426 MiB`), `run_niah.zig -- 8192` (`1094.1 tok/s`, `pass=true`, `15,109 MiB`), and 4.1K–4.7K `T=0.70` server benchmark (`14,682 MiB` VRAM) **PASS**.

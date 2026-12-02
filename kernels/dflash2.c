@@ -135,7 +135,7 @@ void kv_store_f16(const float* __restrict__ K, const float* __restrict__ V,
     uint32_t i = __builtin_amdgcn_workgroup_id_x() * 256 + __builtin_amdgcn_workitem_id_x();
     uint32_t t = __builtin_amdgcn_workgroup_id_y();
     if (i >= kv_dim) return;
-    uint32_t slot = (pos_ptr[0] + t) % capacity;
+    uint32_t slot = (pos_ptr[0] + t) & (capacity - 1);
     uint64_t src = (uint64_t)t * kv_dim + i;
     uint64_t dst = (uint64_t)slot * kv_dim + i;
     K_cache[dst] = f32_to_fp16_bits(K[src]);

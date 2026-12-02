@@ -11,6 +11,7 @@ typedef int int32_t;
 typedef unsigned long long uint64_t;
 typedef _Float16 half;
 typedef float float4 __attribute__((ext_vector_type(4)));
+typedef uint32_t uint2 __attribute__((ext_vector_type(2)));
 typedef uint32_t uint4 __attribute__((ext_vector_type(4)));
 
 static inline float bf16_to_f32(uint16_t h) {
@@ -1783,7 +1784,7 @@ void qkv_r_post_f32(float* __restrict__ Q, const float* __restrict__ qc,
         float v = xr[i] * factor;
         xr[i] = v;
         if (K_cache && wg >= n_head && wg < n_head + 2 * n_head_kv) {
-            uint32_t slot = (*pos_ptr) % capacity;
+            uint32_t slot = (*pos_ptr) & (capacity - 1);
             uint64_t off = ((uint64_t)slot * n_head_kv + row) * head_dim + i;
             uint16_t* dst = is_v ? V_cache : K_cache;
             dst[off] = f32_to_fp16_bits(v);
@@ -2230,7 +2231,7 @@ void logit_softcap_f32(float* __restrict__ logits, uint32_t n, float cap) {
     }
 }
 
-// Store K, V into FP16 KV cache at position `pos % capacity`
+// Store K, V into FP16 KV cache at position `pos & (capacity - 1)`
 // K_cache / V_cache layout: [capacity, n_head_kv, head_dim] in uint16_t (FP16)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
@@ -2239,7 +2240,7 @@ void kv_store_f16(const float* __restrict__ K, const float* __restrict__ V,
                   const uint32_t* __restrict__ pos_ptr, uint32_t capacity, uint32_t kv_dim) {
     uint32_t i = __builtin_amdgcn_workgroup_id_x() * 256 + __builtin_amdgcn_workitem_id_x();
     if (i >= kv_dim) return;
-    uint32_t slot = (*pos_ptr) % capacity;
+    uint32_t slot = (*pos_ptr) & (capacity - 1);
     uint64_t off = (uint64_t)slot * kv_dim + i;
     K_cache[off] = f32_to_fp16_bits(K[i]);
     V_cache[off] = f32_to_fp16_bits(V[i]);
@@ -2313,7 +2314,7 @@ void attn_rel_split_f32(const float* __restrict__ Q,
 
     uint32_t kv_stride = n_head_kv * head_dim;
     for (uint32_t t = t_beg; t < t_end; t++) {
-        uint32_t slot = t % capacity;
+        uint32_t slot = t & (capacity - 1);
         uint64_t k_off = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim;
         float k0 = fp16_to_f32(K_cache[k_off + lane]);
         float k1 = fp16_to_f32(K_cache[k_off + lane + 64]);
@@ -2391,7 +2392,7 @@ void attn_rel_decode_f32(const float* __restrict__ Q,
 
     uint32_t kv_stride = n_head_kv * head_dim;
     for (uint32_t t = start; t <= pos; t++) {
-        uint32_t slot = t % capacity;
+        uint32_t slot = t & (capacity - 1);
         uint64_t k_off = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim;
         float k0 = fp16_to_f32(K_cache[k_off + lane]);
         float k1 = fp16_to_f32(K_cache[k_off + lane + 64]);
@@ -2427,19 +2428,21 @@ void attn_rel_decode_f32(const float* __restrict__ Q,
 static __attribute__((address_space(3), loader_uninitialized)) float lds_v[256];
 static __attribute__((address_space(3), loader_uninitialized)) uint32_t lds_i[256];
 
-// Store K, V into Q4_0 KV cache at position `pos % capacity`
+// Store K, V into SoA Q4_0 KV cache at position `pos & (capacity - 1)`
+// Layout: [capacity, nb_row, 16 B qs] followed by [capacity, nb_row, 2 B d] (0% overhead)
 // Grid: (kv_dim / 32, 1, 1) = (32, 1, 1), Block: (32, 1, 1)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(32, 32)))
 void kv_store_q4_0(const float* __restrict__ K, const float* __restrict__ V,
-                   block_q4_0* __restrict__ K_cache, block_q4_0* __restrict__ V_cache,
+                   uint8_t* __restrict__ K_cache, uint8_t* __restrict__ V_cache,
                    const uint32_t* __restrict__ pos_ptr, uint32_t capacity, uint32_t kv_dim) {
     uint32_t blk = __builtin_amdgcn_workgroup_id_x();
     uint32_t lane = __builtin_amdgcn_workitem_id_x();
     uint32_t elem = blk * 32 + lane;
-    uint32_t slot = (*pos_ptr) % capacity;
+    uint32_t slot = (*pos_ptr) & (capacity - 1);
     uint32_t nb_row = kv_dim >> 5;
     uint64_t out_blk = (uint64_t)slot * nb_row + blk;
+    uint64_t d_plane_off = (uint64_t)capacity * nb_row * 16;
 
     // Quantize K
     {
@@ -2453,10 +2456,10 @@ void kv_store_q4_0(const float* __restrict__ K, const float* __restrict__ V,
         if (q > 15) q = 15;
         int q_hi = __builtin_amdgcn_ds_bpermute((int)((lane + 16) << 2), q);
         if (lane < 16) {
-            K_cache[out_blk].qs[lane] = (uint8_t)(q | (q_hi << 4));
+            K_cache[out_blk * 16 + lane] = (uint8_t)(q | (q_hi << 4));
         }
         if (lane == 0) {
-            K_cache[out_blk].d = f32_to_fp16_bits(d);
+            ((uint16_t*)(K_cache + d_plane_off))[out_blk] = f32_to_fp16_bits(d);
         }
     }
     // Quantize V
@@ -2471,21 +2474,21 @@ void kv_store_q4_0(const float* __restrict__ K, const float* __restrict__ V,
         if (q > 15) q = 15;
         int q_hi = __builtin_amdgcn_ds_bpermute((int)((lane + 16) << 2), q);
         if (lane < 16) {
-            V_cache[out_blk].qs[lane] = (uint8_t)(q | (q_hi << 4));
+            V_cache[out_blk * 16 + lane] = (uint8_t)(q | (q_hi << 4));
         }
         if (lane == 0) {
-            V_cache[out_blk].d = f32_to_fp16_bits(d);
+            ((uint16_t*)(V_cache + d_plane_off))[out_blk] = f32_to_fp16_bits(d);
         }
     }
 }
 
-// GQA-Grouped Split-KV FlashDecoding (Q4_0 KV cache, 3 Q heads per 1 KV head)
+// GQA-Grouped Split-KV FlashDecoding (SoA Q4_0 KV cache, 3 Q heads per 1 KV head)
 // Grid: (n_head_kv, n_splits, 1), Block: (64, 1, 1)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(64, 64)))
 void attn_rel_split_q4_0(const float* __restrict__ Q,
-                         const block_q4_0* __restrict__ K_cache,
-                         const block_q4_0* __restrict__ V_cache,
+                         const uint8_t* __restrict__ K_cache,
+                         const uint8_t* __restrict__ V_cache,
                          const float* __restrict__ R,
                          const float* __restrict__ rel_bias,
                          float* __restrict__ split_out,
@@ -2537,20 +2540,30 @@ void attn_rel_split_q4_0(const float* __restrict__ Q,
 
     uint32_t nb_per_head = head_dim >> 5;
     uint32_t nb_row = n_head_kv * nb_per_head;
+    uint64_t d_plane_off = (uint64_t)capacity * nb_row * 16;
+    const uint16_t* k_d_base = (const uint16_t*)(K_cache + d_plane_off);
+    const uint16_t* v_d_base = (const uint16_t*)(V_cache + d_plane_off);
     uint32_t b0 = lane >> 5;
     uint32_t b1 = 2 + (lane >> 5);
     uint32_t byte_idx = lane & 15;
     uint32_t shift = ((lane >> 4) & 1) * 4;
+    uint32_t cap_mask = capacity - 1;
 
     for (uint32_t t = t_beg; t < t_end; t++) {
-        uint32_t slot = t % capacity;
+        uint32_t slot = t & cap_mask;
         uint64_t kb_off = (uint64_t)slot * nb_row + (uint64_t)kv_h * nb_per_head;
-        const block_q4_0* kb = K_cache + kb_off;
-        const block_q4_0* vb = V_cache + kb_off;
-        float k0 = fp16_to_f32(kb[b0].d) * (float)((int)((kb[b0].qs[byte_idx] >> shift) & 0xF) - 8);
-        float k1 = fp16_to_f32(kb[b1].d) * (float)((int)((kb[b1].qs[byte_idx] >> shift) & 0xF) - 8);
-        float v0 = fp16_to_f32(vb[b0].d) * (float)((int)((vb[b0].qs[byte_idx] >> shift) & 0xF) - 8);
-        float v1 = fp16_to_f32(vb[b1].d) * (float)((int)((vb[b1].qs[byte_idx] >> shift) & 0xF) - 8);
+        uint2 kd = *(const uint2*)(k_d_base + kb_off);
+        uint2 vd = *(const uint2*)(v_d_base + kb_off);
+        float kd0 = fp16_to_f32((lane < 32) ? (uint16_t)(kd.x & 0xFFFFu) : (uint16_t)(kd.x >> 16));
+        float kd1 = fp16_to_f32((lane < 32) ? (uint16_t)(kd.y & 0xFFFFu) : (uint16_t)(kd.y >> 16));
+        float vd0 = fp16_to_f32((lane < 32) ? (uint16_t)(vd.x & 0xFFFFu) : (uint16_t)(vd.x >> 16));
+        float vd1 = fp16_to_f32((lane < 32) ? (uint16_t)(vd.y & 0xFFFFu) : (uint16_t)(vd.y >> 16));
+        const uint8_t* kq = K_cache + kb_off * 16;
+        const uint8_t* vq = V_cache + kb_off * 16;
+        float k0 = kd0 * (float)((int)((kq[(uint64_t)b0 * 16 + byte_idx] >> shift) & 0xF) - 8);
+        float k1 = kd1 * (float)((int)((kq[(uint64_t)b1 * 16 + byte_idx] >> shift) & 0xF) - 8);
+        float v0 = vd0 * (float)((int)((vq[(uint64_t)b0 * 16 + byte_idx] >> shift) & 0xF) - 8);
+        float v1 = vd1 * (float)((int)((vq[(uint64_t)b1 * 16 + byte_idx] >> shift) & 0xF) - 8);
 
         uint32_t dist = pos - t;
         float rb_w = (dist < n_extent && lane < n_rel) ? rel_bias[(uint64_t)dist * n_rel + lane] : 0.0f;
@@ -2642,8 +2655,8 @@ void attn_rel_combine_f32(const float* __restrict__ split_out,
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(64, 64)))
 void attn_rel_decode_q4_0(const float* __restrict__ Q,
-                          const block_q4_0* __restrict__ K_cache,
-                          const block_q4_0* __restrict__ V_cache,
+                          const uint8_t* __restrict__ K_cache,
+                          const uint8_t* __restrict__ V_cache,
                           const float* __restrict__ R,
                           const float* __restrict__ rel_bias,
                           const float* __restrict__ sinks,
@@ -2672,17 +2685,23 @@ void attn_rel_decode_q4_0(const float* __restrict__ Q,
 
     uint32_t nb_per_head = head_dim >> 5; // 4
     uint32_t nb_row = n_head_kv * nb_per_head; // 32
+    uint64_t d_plane_off = (uint64_t)capacity * nb_row * 16;
+    const uint16_t* k_d_base = (const uint16_t*)(K_cache + d_plane_off);
+    const uint16_t* v_d_base = (const uint16_t*)(V_cache + d_plane_off);
     uint32_t b0 = lane >> 5;       // 0 or 1
     uint32_t b1 = 2 + (lane >> 5); // 2 or 3
     uint32_t byte_idx = lane & 15;
     uint32_t shift = ((lane >> 4) & 1) * 4;
 
     for (uint32_t t = start; t <= pos; t++) {
-        uint32_t slot = t % capacity;
+        uint32_t slot = t & (capacity - 1);
         uint64_t kb_off = (uint64_t)slot * nb_row + (uint64_t)kv_h * nb_per_head;
-        const block_q4_0* kb = K_cache + kb_off;
-        float k0 = fp16_to_f32(kb[b0].d) * (float)((int)((kb[b0].qs[byte_idx] >> shift) & 0xF) - 8);
-        float k1 = fp16_to_f32(kb[b1].d) * (float)((int)((kb[b1].qs[byte_idx] >> shift) & 0xF) - 8);
+        uint2 kd = *(const uint2*)(k_d_base + kb_off);
+        float kd0 = fp16_to_f32((lane < 32) ? (uint16_t)(kd.x & 0xFFFFu) : (uint16_t)(kd.x >> 16));
+        float kd1 = fp16_to_f32((lane < 32) ? (uint16_t)(kd.y & 0xFFFFu) : (uint16_t)(kd.y >> 16));
+        const uint8_t* kq = K_cache + kb_off * 16;
+        float k0 = kd0 * (float)((int)((kq[(uint64_t)b0 * 16 + byte_idx] >> shift) & 0xF) - 8);
+        float k1 = kd1 * (float)((int)((kq[(uint64_t)b1 * 16 + byte_idx] >> shift) & 0xF) - 8);
         float qk = wave64_sum(q0 * k0 + q1 * k1) * qk_scale;
 
         uint32_t dist = pos - t;
@@ -2698,9 +2717,12 @@ void attn_rel_decode_q4_0(const float* __restrict__ Q,
         float p = __builtin_expf(score - m_new);
         l_i = l_i * alpha + p;
 
-        const block_q4_0* vb = V_cache + kb_off;
-        float v0 = fp16_to_f32(vb[b0].d) * (float)((int)((vb[b0].qs[byte_idx] >> shift) & 0xF) - 8);
-        float v1 = fp16_to_f32(vb[b1].d) * (float)((int)((vb[b1].qs[byte_idx] >> shift) & 0xF) - 8);
+        uint2 vd = *(const uint2*)(v_d_base + kb_off);
+        float vd0 = fp16_to_f32((lane < 32) ? (uint16_t)(vd.x & 0xFFFFu) : (uint16_t)(vd.x >> 16));
+        float vd1 = fp16_to_f32((lane < 32) ? (uint16_t)(vd.y & 0xFFFFu) : (uint16_t)(vd.y >> 16));
+        const uint8_t* vq = V_cache + kb_off * 16;
+        float v0 = vd0 * (float)((int)((vq[(uint64_t)b0 * 16 + byte_idx] >> shift) & 0xF) - 8);
+        float v1 = vd1 * (float)((int)((vq[(uint64_t)b1 * 16 + byte_idx] >> shift) & 0xF) - 8);
         acc0 = acc0 * alpha + p * v0;
         acc1 = acc1 * alpha + p * v1;
         m_i = m_new;
@@ -4192,8 +4214,8 @@ void topk64_softcap_f32(const float* __restrict__ logits,
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(64, 64)))
 void attn_rel_split_m_q4_0(const float* __restrict__ Q,
-                            const block_q4_0* __restrict__ K_cache,
-                            const block_q4_0* __restrict__ V_cache,
+                            const uint8_t* __restrict__ K_cache,
+                            const uint8_t* __restrict__ V_cache,
                             const float* __restrict__ R,
                             const float* __restrict__ rel_bias,
                             float* __restrict__ split_out,
@@ -4247,20 +4269,29 @@ void attn_rel_split_m_q4_0(const float* __restrict__ Q,
 
     uint32_t nb_per_head = head_dim >> 5;
     uint32_t nb_row = n_head_kv * nb_per_head;
+    uint64_t d_plane_off = (uint64_t)capacity * nb_row * 16;
+    const uint16_t* k_d_base = (const uint16_t*)(K_cache + d_plane_off);
+    const uint16_t* v_d_base = (const uint16_t*)(V_cache + d_plane_off);
     uint32_t b0 = lane >> 5;
     uint32_t b1 = 2 + (lane >> 5);
     uint32_t byte_idx = lane & 15;
     uint32_t shift = ((lane >> 4) & 1) * 4;
 
     for (uint32_t t = t_beg; t < t_end; t++) {
-        uint32_t slot = t % capacity;
+        uint32_t slot = t & (capacity - 1);
         uint64_t kb_off = (uint64_t)slot * nb_row + (uint64_t)kv_h * nb_per_head;
-        const block_q4_0* kb = K_cache + kb_off;
-        const block_q4_0* vb = V_cache + kb_off;
-        float k0 = fp16_to_f32(kb[b0].d) * (float)((int)((kb[b0].qs[byte_idx] >> shift) & 0xF) - 8);
-        float k1 = fp16_to_f32(kb[b1].d) * (float)((int)((kb[b1].qs[byte_idx] >> shift) & 0xF) - 8);
-        float v0 = fp16_to_f32(vb[b0].d) * (float)((int)((vb[b0].qs[byte_idx] >> shift) & 0xF) - 8);
-        float v1 = fp16_to_f32(vb[b1].d) * (float)((int)((vb[b1].qs[byte_idx] >> shift) & 0xF) - 8);
+        uint2 kd = *(const uint2*)(k_d_base + kb_off);
+        uint2 vd = *(const uint2*)(v_d_base + kb_off);
+        float kd0 = fp16_to_f32((lane < 32) ? (uint16_t)(kd.x & 0xFFFFu) : (uint16_t)(kd.x >> 16));
+        float kd1 = fp16_to_f32((lane < 32) ? (uint16_t)(kd.y & 0xFFFFu) : (uint16_t)(kd.y >> 16));
+        float vd0 = fp16_to_f32((lane < 32) ? (uint16_t)(vd.x & 0xFFFFu) : (uint16_t)(vd.x >> 16));
+        float vd1 = fp16_to_f32((lane < 32) ? (uint16_t)(vd.y & 0xFFFFu) : (uint16_t)(vd.y >> 16));
+        const uint8_t* kq = K_cache + kb_off * 16;
+        const uint8_t* vq = V_cache + kb_off * 16;
+        float k0 = kd0 * (float)((int)((kq[(uint64_t)b0 * 16 + byte_idx] >> shift) & 0xF) - 8);
+        float k1 = kd1 * (float)((int)((kq[(uint64_t)b1 * 16 + byte_idx] >> shift) & 0xF) - 8);
+        float v0 = vd0 * (float)((int)((vq[(uint64_t)b0 * 16 + byte_idx] >> shift) & 0xF) - 8);
+        float v1 = vd1 * (float)((int)((vq[(uint64_t)b1 * 16 + byte_idx] >> shift) & 0xF) - 8);
 
         uint32_t dist = pos - t;
         float rb_w = (dist < n_extent && lane < n_rel) ? rel_bias[(uint64_t)dist * n_rel + lane] : 0.0f;
@@ -4396,7 +4427,7 @@ void attn_rel_split_m_f16(const float* __restrict__ Q,
 
     uint32_t kv_stride = n_head_kv * head_dim;
     for (uint32_t t = t_beg; t < t_end; t++) {
-        uint32_t slot = t % capacity;
+        uint32_t slot = t & (capacity - 1);
         uint64_t k_off = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim;
         float k0 = fp16_to_f32(K_cache[k_off + lane]);
         float k1 = fp16_to_f32(K_cache[k_off + lane + 64]);

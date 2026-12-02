@@ -377,7 +377,7 @@ void attn_rel_prefill_wmma_f16(const float* __restrict__ Q,
             uint32_t c8 = (idx & 15) * 8;
             uint32_t ki = k_base + k_off;
             if (ki <= kv_end) {
-                uint32_t k_slot = ki % capacity;
+                uint32_t k_slot = ki & (capacity - 1);
                 const uint16_t* kp = K_cache + (uint64_t)k_slot * kv_stride + (uint64_t)kv_h * head_dim + c8;
                 const uint16_t* vp = V_cache + (uint64_t)k_slot * kv_stride + (uint64_t)kv_h * head_dim + c8;
                 *(__attribute__((address_space(3))) half8*)(&Ks_fa[k_off * 136 + c8]) = *(const half8*)kp;
@@ -474,8 +474,8 @@ void attn_rel_prefill_wmma_f16(const float* __restrict__ Q,
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(96, 96)))
 void attn_rel_prefill_wmma_q4_0(const float* __restrict__ Q,
-                                const block_q4_0* __restrict__ K_cache,
-                                const block_q4_0* __restrict__ V_cache,
+                                const uint8_t* __restrict__ K_cache,
+                                const uint8_t* __restrict__ V_cache,
                                 const float* __restrict__ R,
                                 const float* __restrict__ rel_bias,
                                 const float* __restrict__ sinks,
@@ -527,6 +527,9 @@ void attn_rel_prefill_wmma_q4_0(const float* __restrict__ Q,
     float l_i = 0.0f;
     uint32_t nb_per_head = head_dim >> 5;
     uint32_t nb_row = n_head_kv * nb_per_head;
+    uint64_t d_plane_off = (uint64_t)capacity * nb_row * 16;
+    const uint16_t* k_d_base = (const uint16_t*)(K_cache + d_plane_off);
+    const uint16_t* v_d_base = (const uint16_t*)(V_cache + d_plane_off);
 
     for (uint32_t k_base = kv_start; k_base <= kv_end; k_base += 16) {
         for (uint32_t idx = tid; idx < 128; idx += 96) {
@@ -537,14 +540,14 @@ void attn_rel_prefill_wmma_q4_0(const float* __restrict__ Q,
             uint32_t ki = k_base + k_off;
             __attribute__((address_space(3))) half* dst = is_v ? Vs_fa : Ks_fa;
             if (ki <= kv_end) {
-                uint32_t k_slot = ki % capacity;
+                uint32_t k_slot = ki & (capacity - 1);
                 uint64_t kb_off = (uint64_t)k_slot * nb_row + (uint64_t)kv_h * nb_per_head + blk;
-                const block_q4_0* bp = (is_v ? V_cache : K_cache) + kb_off;
-                float d = fp16_to_f32(bp->d);
+                float d = fp16_to_f32((is_v ? v_d_base : k_d_base)[kb_off]);
+                const uint8_t* qs = (is_v ? V_cache : K_cache) + kb_off * 16;
                 half8 lo0, lo1, hi0, hi1;
                 for (int j = 0; j < 8; j++) {
-                    uint8_t q0 = bp->qs[j];
-                    uint8_t q1 = bp->qs[8 + j];
+                    uint8_t q0 = qs[j];
+                    uint8_t q1 = qs[8 + j];
                     lo0[j] = (half)(d * (float)((int)(q0 & 0xF) - 8));
                     hi0[j] = (half)(d * (float)((int)(q0 >> 4) - 8));
                     lo1[j] = (half)(d * (float)((int)(q1 & 0xF) - 8));
@@ -653,7 +656,7 @@ void kv_store_prefill_f16(const float* __restrict__ K, const float* __restrict__
     uint32_t t = __builtin_amdgcn_workgroup_id_y();
     uint32_t i = __builtin_amdgcn_workgroup_id_x() * 256 + __builtin_amdgcn_workitem_id_x();
     if (i >= kv_dim) return;
-    uint32_t slot = (pos_start + t) % capacity;
+    uint32_t slot = (pos_start + t) & (capacity - 1);
     uint64_t src_off = (uint64_t)t * kv_dim + i;
     uint64_t dst_off = (uint64_t)slot * kv_dim + i;
     K_cache[dst_off] = f32_to_fp16_bits(K[src_off]);
@@ -663,17 +666,18 @@ void kv_store_prefill_f16(const float* __restrict__ K, const float* __restrict__
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(32, 32)))
 void kv_store_prefill_q4_0(const float* __restrict__ K, const float* __restrict__ V,
-                           block_q4_0* __restrict__ K_cache, block_q4_0* __restrict__ V_cache,
+                           uint8_t* __restrict__ K_cache, uint8_t* __restrict__ V_cache,
                            const uint32_t* __restrict__ pos_ptr, uint32_t M, uint32_t capacity, uint32_t kv_dim) {
     uint32_t pos_start = pos_ptr[0];
     uint32_t t = __builtin_amdgcn_workgroup_id_y();
     uint32_t blk = __builtin_amdgcn_workgroup_id_x();
     uint32_t lane = __builtin_amdgcn_workitem_id_x();
     uint32_t elem = blk * 32 + lane;
-    uint32_t slot = (pos_start + t) % capacity;
+    uint32_t slot = (pos_start + t) & (capacity - 1);
     uint32_t nb_row = kv_dim >> 5;
     uint64_t src_off = (uint64_t)t * kv_dim + elem;
     uint64_t out_blk = (uint64_t)slot * nb_row + blk;
+    uint64_t d_plane_off = (uint64_t)capacity * nb_row * 16;
 
     {
         float x = K[src_off];
@@ -691,8 +695,8 @@ void kv_store_prefill_q4_0(const float* __restrict__ K, const float* __restrict_
         if (q < 0) q = 0;
         if (q > 15) q = 15;
         int q_hi = __builtin_amdgcn_ds_bpermute((int)((lane + 16) << 2), q);
-        if (lane < 16) K_cache[out_blk].qs[lane] = (uint8_t)(q | (q_hi << 4));
-        if (lane == 0) K_cache[out_blk].d = f32_to_fp16_bits(d);
+        if (lane < 16) K_cache[out_blk * 16 + lane] = (uint8_t)(q | (q_hi << 4));
+        if (lane == 0) ((uint16_t*)(K_cache + d_plane_off))[out_blk] = f32_to_fp16_bits(d);
     }
     {
         float x = V[src_off];
@@ -710,8 +714,8 @@ void kv_store_prefill_q4_0(const float* __restrict__ K, const float* __restrict_
         if (q < 0) q = 0;
         if (q > 15) q = 15;
         int q_hi = __builtin_amdgcn_ds_bpermute((int)((lane + 16) << 2), q);
-        if (lane < 16) V_cache[out_blk].qs[lane] = (uint8_t)(q | (q_hi << 4));
-        if (lane == 0) V_cache[out_blk].d = f32_to_fp16_bits(d);
+        if (lane < 16) V_cache[out_blk * 16 + lane] = (uint8_t)(q | (q_hi << 4));
+        if (lane == 0) ((uint16_t*)(V_cache + d_plane_off))[out_blk] = f32_to_fp16_bits(d);
     }
 }
 
@@ -753,7 +757,7 @@ void attn_rel_prefill_f16(const float* __restrict__ Q,
 
     uint32_t kv_stride = n_head_kv * head_dim;
     for (uint32_t t = start; t <= pos; t++) {
-        uint32_t slot = t % capacity;
+        uint32_t slot = t & (capacity - 1);
         uint64_t k_off = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim;
         float k0 = fp16_to_f32(K_cache[k_off + lane + 0]);
         float k1 = fp16_to_f32(K_cache[k_off + lane + 32]);
@@ -1034,8 +1038,8 @@ static __attribute__((address_space(3), loader_uninitialized)) half lds_V_fa[32 
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void attn_rel_prefill_q4_0(const float* __restrict__ Q,
-                           const block_q4_0* __restrict__ K_cache,
-                           const block_q4_0* __restrict__ V_cache,
+                           const uint8_t* __restrict__ K_cache,
+                           const uint8_t* __restrict__ V_cache,
                            const float* __restrict__ R,
                            const float* __restrict__ rel_bias,
                            const float* __restrict__ sinks,
@@ -1100,6 +1104,9 @@ void attn_rel_prefill_q4_0(const float* __restrict__ Q,
 
     uint32_t nb_per_head = head_dim >> 5;
     uint32_t nb_row = n_head_kv * nb_per_head;
+    uint64_t d_plane_off = (uint64_t)capacity * nb_row * 16;
+    const uint16_t* k_d_base = (const uint16_t*)(K_cache + d_plane_off);
+    const uint16_t* v_d_base = (const uint16_t*)(V_cache + d_plane_off);
     uint32_t byte_idx = lane & 15;
     uint32_t shift = (lane >> 4) * 4;
 
@@ -1110,20 +1117,20 @@ void attn_rel_prefill_q4_0(const float* __restrict__ Q,
         // Cooperatively load n_tile positions (4 per warp) of K and V into LDS
         for (uint32_t p = warp; p < n_tile; p += 8) {
             uint32_t t = tile_t + p;
-            uint32_t slot = t % capacity;
+            uint32_t slot = t & (capacity - 1);
             uint64_t kb_off = (uint64_t)slot * nb_row + (uint64_t)kv_h * nb_per_head;
-            const block_q4_0* kb = K_cache + kb_off;
-            const block_q4_0* vb = V_cache + kb_off;
+            const uint8_t* kq = K_cache + kb_off * 16;
+            const uint8_t* vq = V_cache + kb_off * 16;
             half* lk = &lds_K_fa[p * 128];
             half* lv = &lds_V_fa[p * 128];
-            lk[lane + 0]  = (half)(fp16_to_f32(kb[0].d) * (float)((int)((kb[0].qs[byte_idx] >> shift) & 0xF) - 8));
-            lk[lane + 32] = (half)(fp16_to_f32(kb[1].d) * (float)((int)((kb[1].qs[byte_idx] >> shift) & 0xF) - 8));
-            lk[lane + 64] = (half)(fp16_to_f32(kb[2].d) * (float)((int)((kb[2].qs[byte_idx] >> shift) & 0xF) - 8));
-            lk[lane + 96] = (half)(fp16_to_f32(kb[3].d) * (float)((int)((kb[3].qs[byte_idx] >> shift) & 0xF) - 8));
-            lv[lane + 0]  = (half)(fp16_to_f32(vb[0].d) * (float)((int)((vb[0].qs[byte_idx] >> shift) & 0xF) - 8));
-            lv[lane + 32] = (half)(fp16_to_f32(vb[1].d) * (float)((int)((vb[1].qs[byte_idx] >> shift) & 0xF) - 8));
-            lv[lane + 64] = (half)(fp16_to_f32(vb[2].d) * (float)((int)((vb[2].qs[byte_idx] >> shift) & 0xF) - 8));
-            lv[lane + 96] = (half)(fp16_to_f32(vb[3].d) * (float)((int)((vb[3].qs[byte_idx] >> shift) & 0xF) - 8));
+            lk[lane + 0]  = (half)(fp16_to_f32(k_d_base[kb_off + 0]) * (float)((int)((kq[0 * 16 + byte_idx] >> shift) & 0xF) - 8));
+            lk[lane + 32] = (half)(fp16_to_f32(k_d_base[kb_off + 1]) * (float)((int)((kq[1 * 16 + byte_idx] >> shift) & 0xF) - 8));
+            lk[lane + 64] = (half)(fp16_to_f32(k_d_base[kb_off + 2]) * (float)((int)((kq[2 * 16 + byte_idx] >> shift) & 0xF) - 8));
+            lk[lane + 96] = (half)(fp16_to_f32(k_d_base[kb_off + 3]) * (float)((int)((kq[3 * 16 + byte_idx] >> shift) & 0xF) - 8));
+            lv[lane + 0]  = (half)(fp16_to_f32(v_d_base[kb_off + 0]) * (float)((int)((vq[0 * 16 + byte_idx] >> shift) & 0xF) - 8));
+            lv[lane + 32] = (half)(fp16_to_f32(v_d_base[kb_off + 1]) * (float)((int)((vq[1 * 16 + byte_idx] >> shift) & 0xF) - 8));
+            lv[lane + 64] = (half)(fp16_to_f32(v_d_base[kb_off + 2]) * (float)((int)((vq[2 * 16 + byte_idx] >> shift) & 0xF) - 8));
+            lv[lane + 96] = (half)(fp16_to_f32(v_d_base[kb_off + 3]) * (float)((int)((vq[3 * 16 + byte_idx] >> shift) & 0xF) - 8));
         }
         LDS_BARRIER();
 
@@ -3241,4 +3248,393 @@ void fwht128_f32(float* __restrict__ X, uint32_t n_vecs) {
     }
     const float inv_sqrt128 = 0.08838834764831844f;
     *(float4*)xp = (float4){ b0 * inv_sqrt128, b1 * inv_sqrt128, b2 * inv_sqrt128, b3 * inv_sqrt128 };
+}
+
+// ============================================================================
+// P2.2: M-Shared Single-Tile GFX12 Wave32 WMMA FlashDecoding (M = 2..8)
+// Grid: (n_head_kv, n_splits, 1), Block: (64, 1, 1) -> 1x KV read for all M*3 queries
+// ============================================================================
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(64, 64)))
+void attn_rel_split_m_wmma_f16(const float* __restrict__ Q,
+                               const uint16_t* __restrict__ K_cache,
+                               const uint16_t* __restrict__ V_cache,
+                               const float* __restrict__ R,
+                               const float* __restrict__ rel_bias,
+                               float* __restrict__ split_out,
+                               const uint32_t* __restrict__ pos_ptr,
+                               uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
+                               uint32_t capacity, uint32_t window,
+                               uint32_t n_rel, uint32_t n_extent, float qk_scale,
+                               uint32_t n_splits, uint32_t M) {
+    uint32_t kv_h = __builtin_amdgcn_workgroup_id_x();
+    uint32_t split_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t w = tid >> 5;
+    uint32_t lane = tid & 31;
+    uint32_t lw = lane & 15;
+    uint32_t lg = lane >> 4;
+    uint32_t gqa = n_head / n_head_kv; // 3
+
+    uint32_t pos_start = *pos_ptr;
+    uint32_t kv_start = (pos_start + 1 > window) ? (pos_start + 1 - window) : 0;
+    uint32_t kv_end = pos_start + M;
+    uint32_t total_len = kv_end - kv_start;
+    uint32_t chunk = (total_len + n_splits - 1) / n_splits;
+    uint32_t t_beg = kv_start + split_id * chunk;
+    uint32_t t_end = t_beg + chunk;
+    if (t_end > kv_end) t_end = kv_end;
+
+    uint32_t q_slot = w * 15u + lw;
+    uint32_t max_in_wave = (w == 0u) ? 15u : 9u;
+    uint32_t m_idx = q_slot / 3u;
+    uint32_t g_idx = q_slot - m_idx * 3u;
+    uint32_t h = kv_h * gqa + g_idx;
+    int valid_q = (lw < max_in_wave) && (m_idx < M);
+    uint32_t out_stride = head_dim + 2u;
+
+    if (t_beg >= t_end) {
+        if (valid_q) {
+            uint64_t split_m_base = (uint64_t)m_idx * n_splits * n_head * out_stride;
+            float* so = split_out + split_m_base + (uint64_t)(split_id * n_head + h) * out_stride;
+            for (uint32_t i = lg * 8u; i < head_dim; i += 16u) {
+                // write 8 floats per dt
+            }
+            for (int dt = 0; dt < 8; dt++) {
+                for (int j = 0; j < 8; j++) so[dt * 16 + lg * 8 + j] = 0.0f;
+            }
+            if (lg == 0u) {
+                so[head_dim] = -1e30f;
+                so[head_dim + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    int wave_active = (w == 0u) || (M > 5u);
+    half8 q_frag[8];
+    float8 o_frag[8];
+    for (int dt = 0; dt < 8; dt++) {
+        for (int j = 0; j < 8; j++) o_frag[dt][j] = 0.0f;
+        if (valid_q) {
+            const float* qp = Q + ((uint64_t)m_idx * n_head + h) * head_dim + dt * 16 + lg * 8;
+            float4 q0 = *(const float4*)(qp);
+            float4 q1 = *(const float4*)(qp + 4);
+            q_frag[dt] = (half8){(half)q0.x, (half)q0.y, (half)q0.z, (half)q0.w, (half)q1.x, (half)q1.y, (half)q1.z, (half)q1.w};
+        } else {
+            q_frag[dt] = (half8){0,0,0,0,0,0,0,0};
+        }
+    }
+    if (valid_q) {
+        const float* rp = R + ((uint64_t)m_idx * n_head + h) * n_rel;
+        for (int j = 0; j < 8; j++) Rs_fa[(w * 16 + lw) * 16 + lg * 8 + j] = rp[lg * 8 + j];
+    } else if (w < 2u) {
+        for (int j = 0; j < 8; j++) Rs_fa[(w * 16 + lw) * 16 + lg * 8 + j] = 0.0f;
+    }
+    LDS_BARRIER();
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    uint32_t cap_mask = capacity - 1u;
+    uint64_t kv_stride = (uint64_t)n_head_kv * head_dim;
+    uint32_t q_pos = pos_start + m_idx;
+    uint32_t q_win_start = (q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+
+    for (uint32_t k_base = t_beg; k_base < t_end; k_base += 16u) {
+        // 64 threads load 16 K rows + 16 V rows (4 threads/row, 2*uint4 = 16 halfs/thread)
+        for (uint32_t idx = tid; idx < 256u; idx += 64u) {
+            uint32_t is_v = idx >> 7;
+            uint32_t b_idx = idx & 127u;
+            uint32_t k_off = b_idx >> 3;
+            uint32_t seg = b_idx & 7u;
+            uint32_t ki = k_base + k_off;
+            __attribute__((address_space(3))) half* dst = is_v ? Vs_fa : Ks_fa;
+            if (ki < t_end) {
+                uint32_t k_slot = ki & cap_mask;
+                const uint16_t* src = (is_v ? V_cache : K_cache) + (uint64_t)k_slot * kv_stride + (uint64_t)kv_h * head_dim + seg * 16u;
+                uint4 v0 = *(const uint4*)(src);
+                uint4 v1 = *(const uint4*)(src + 8);
+                *(__attribute__((address_space(3))) uint4*)(&dst[k_off * 136u + seg * 16u]) = v0;
+                *(__attribute__((address_space(3))) uint4*)(&dst[k_off * 136u + seg * 16u + 8u]) = v1;
+            } else {
+                uint4 z = {0,0,0,0};
+                *(__attribute__((address_space(3))) uint4*)(&dst[k_off * 136u + seg * 16u]) = z;
+                *(__attribute__((address_space(3))) uint4*)(&dst[k_off * 136u + seg * 16u + 8u]) = z;
+            }
+        }
+        LDS_BARRIER();
+
+        if (wave_active) {
+            float8 st_frag = {0,0,0,0,0,0,0,0};
+            for (int dt = 0; dt < 8; dt++) {
+                half8 kf = *(const __attribute__((address_space(3))) half8*)(&Ks_fa[lw * 136u + dt * 16u + lg * 8u]);
+                st_frag = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf, q_frag[dt], st_frag);
+            }
+
+            int check_rel = ((int)pos_start - (int)(k_base + 15u) < (int)n_extent);
+            float s[8];
+            float m_local = -1e30f;
+            for (int j = 0; j < 8; j++) {
+                uint32_t k_pos = k_base + lg * 8u + (uint32_t)j;
+                if (valid_q && k_pos < t_end && k_pos <= q_pos && k_pos >= q_win_start) {
+                    float sc = st_frag[j] * qk_scale;
+                    if (check_rel) {
+                        uint32_t dist = q_pos - k_pos;
+                        if (dist < n_extent) {
+                            const float* rbp = rel_bias + (uint64_t)dist * n_rel;
+                            float rb = 0.0f;
+                            for (int r = 0; r < 16; r++) rb += rbp[r] * Rs_fa[(w * 16 + lw) * 16 + r];
+                            sc += rb;
+                        }
+                    }
+                    s[j] = sc;
+                    if (sc > m_local) m_local = sc;
+                } else {
+                    s[j] = -1e30f;
+                }
+            }
+
+            union { float f; int i; } mu;
+            mu.f = m_local;
+            mu.i = __builtin_amdgcn_permlanex16(mu.i, mu.i, 0x76543210, 0xfedcba98, 0, 0);
+            float m_block = (mu.f > m_local) ? mu.f : m_local;
+            float m_new = (m_block > m_i) ? m_block : m_i;
+            float alpha = (l_i > 0.0f) ? __builtin_expf(m_i - m_new) : 0.0f;
+
+            float l_local = 0.0f;
+            half8 pt_frag;
+            for (int j = 0; j < 8; j++) {
+                float pv = (s[j] > -1e20f) ? __builtin_expf(s[j] - m_new) : 0.0f;
+                l_local += pv;
+                pt_frag[j] = (half)pv;
+            }
+            union { float f; int i; } lu;
+            lu.f = l_local;
+            lu.i = __builtin_amdgcn_permlanex16(lu.i, lu.i, 0x76543210, 0xfedcba98, 0, 0);
+            l_i = l_i * alpha + (l_local + lu.f);
+            m_i = m_new;
+
+            for (int dt = 0; dt < 8; dt++) {
+                for (int j = 0; j < 8; j++) o_frag[dt][j] *= alpha;
+                half8 vt_frag;
+                for (int j = 0; j < 8; j++) vt_frag[j] = Vs_fa[(lg * 8u + (uint32_t)j) * 136u + dt * 16u + lw];
+                o_frag[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vt_frag, pt_frag, o_frag[dt]);
+            }
+        }
+        LDS_BARRIER();
+    }
+
+    if (valid_q) {
+        uint64_t split_m_base = (uint64_t)m_idx * n_splits * n_head * out_stride;
+        float* so = split_out + split_m_base + (uint64_t)(split_id * n_head + h) * out_stride;
+        for (int dt = 0; dt < 8; dt++) {
+            for (int j = 0; j < 8; j++) {
+                so[dt * 16 + lg * 8 + j] = o_frag[dt][j];
+            }
+        }
+        if (lg == 0u) {
+            so[head_dim] = m_i;
+            so[head_dim + 1] = l_i;
+        }
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(64, 64)))
+void attn_rel_split_m_wmma_q4_0(const float* __restrict__ Q,
+                                const uint8_t* __restrict__ K_cache,
+                                const uint8_t* __restrict__ V_cache,
+                                const float* __restrict__ R,
+                                const float* __restrict__ rel_bias,
+                                float* __restrict__ split_out,
+                                const uint32_t* __restrict__ pos_ptr,
+                                uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
+                                uint32_t capacity, uint32_t window,
+                                uint32_t n_rel, uint32_t n_extent, float qk_scale,
+                                uint32_t n_splits, uint32_t M) {
+    uint32_t kv_h = __builtin_amdgcn_workgroup_id_x();
+    uint32_t split_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t w = tid >> 5;
+    uint32_t lane = tid & 31;
+    uint32_t lw = lane & 15;
+    uint32_t lg = lane >> 4;
+    uint32_t gqa = n_head / n_head_kv;
+
+    uint32_t pos_start = *pos_ptr;
+    uint32_t kv_start = (pos_start + 1 > window) ? (pos_start + 1 - window) : 0;
+    uint32_t kv_end = pos_start + M;
+    uint32_t total_len = kv_end - kv_start;
+    uint32_t chunk = (total_len + n_splits - 1) / n_splits;
+    uint32_t t_beg = kv_start + split_id * chunk;
+    uint32_t t_end = t_beg + chunk;
+    if (t_end > kv_end) t_end = kv_end;
+
+    uint32_t q_slot = w * 15u + lw;
+    uint32_t max_in_wave = (w == 0u) ? 15u : 9u;
+    uint32_t m_idx = q_slot / 3u;
+    uint32_t g_idx = q_slot - m_idx * 3u;
+    uint32_t h = kv_h * gqa + g_idx;
+    int valid_q = (lw < max_in_wave) && (m_idx < M);
+    uint32_t out_stride = head_dim + 2u;
+
+    if (t_beg >= t_end) {
+        if (valid_q) {
+            uint64_t split_m_base = (uint64_t)m_idx * n_splits * n_head * out_stride;
+            float* so = split_out + split_m_base + (uint64_t)(split_id * n_head + h) * out_stride;
+            for (int dt = 0; dt < 8; dt++) {
+                for (int j = 0; j < 8; j++) so[dt * 16 + lg * 8 + j] = 0.0f;
+            }
+            if (lg == 0u) {
+                so[head_dim] = -1e30f;
+                so[head_dim + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    int wave_active = (w == 0u) || (M > 5u);
+    half8 q_frag[8];
+    float8 o_frag[8];
+    for (int dt = 0; dt < 8; dt++) {
+        for (int j = 0; j < 8; j++) o_frag[dt][j] = 0.0f;
+        if (valid_q) {
+            const float* qp = Q + ((uint64_t)m_idx * n_head + h) * head_dim + dt * 16 + lg * 8;
+            float4 q0 = *(const float4*)(qp);
+            float4 q1 = *(const float4*)(qp + 4);
+            q_frag[dt] = (half8){(half)q0.x, (half)q0.y, (half)q0.z, (half)q0.w, (half)q1.x, (half)q1.y, (half)q1.z, (half)q1.w};
+        } else {
+            q_frag[dt] = (half8){0,0,0,0,0,0,0,0};
+        }
+    }
+    if (valid_q) {
+        const float* rp = R + ((uint64_t)m_idx * n_head + h) * n_rel;
+        for (int j = 0; j < 8; j++) Rs_fa[(w * 16 + lw) * 16 + lg * 8 + j] = rp[lg * 8 + j];
+    } else if (w < 2u) {
+        for (int j = 0; j < 8; j++) Rs_fa[(w * 16 + lw) * 16 + lg * 8 + j] = 0.0f;
+    }
+    LDS_BARRIER();
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    uint32_t cap_mask = capacity - 1u;
+    uint32_t nb_per_head = head_dim >> 5;
+    uint32_t nb_row = n_head_kv * nb_per_head;
+    uint64_t d_plane_off = (uint64_t)capacity * nb_row * 16;
+    const uint16_t* k_d_base = (const uint16_t*)(K_cache + d_plane_off);
+    const uint16_t* v_d_base = (const uint16_t*)(V_cache + d_plane_off);
+    uint32_t q_pos = pos_start + m_idx;
+    uint32_t q_win_start = (q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+
+    for (uint32_t k_base = t_beg; k_base < t_end; k_base += 16u) {
+        for (uint32_t idx = tid; idx < 128u; idx += 64u) {
+            uint32_t is_v = idx >> 6;
+            uint32_t b_idx = idx & 63u;
+            uint32_t k_off = b_idx >> 2;
+            uint32_t blk = b_idx & 3u;
+            uint32_t ki = k_base + k_off;
+            __attribute__((address_space(3))) half* dst = is_v ? Vs_fa : Ks_fa;
+            if (ki < t_end) {
+                uint32_t k_slot = ki & cap_mask;
+                uint64_t kb_off = (uint64_t)k_slot * nb_row + (uint64_t)kv_h * nb_per_head + blk;
+                float d = fp16_to_f32((is_v ? v_d_base : k_d_base)[kb_off]);
+                uint4 qv = *(const uint4*)((is_v ? V_cache : K_cache) + kb_off * 16);
+                const uint8_t* qs = (const uint8_t*)&qv;
+                half8 lo0, lo1, hi0, hi1;
+                for (int j = 0; j < 8; j++) {
+                    uint8_t q0 = qs[j];
+                    uint8_t q1 = qs[8 + j];
+                    lo0[j] = (half)(d * (float)((int)(q0 & 0xF) - 8));
+                    hi0[j] = (half)(d * (float)((int)(q0 >> 4) - 8));
+                    lo1[j] = (half)(d * (float)((int)(q1 & 0xF) - 8));
+                    hi1[j] = (half)(d * (float)((int)(q1 >> 4) - 8));
+                }
+                *(__attribute__((address_space(3))) half8*)(&dst[k_off * 136u + blk * 32u + 0u]) = lo0;
+                *(__attribute__((address_space(3))) half8*)(&dst[k_off * 136u + blk * 32u + 8u]) = lo1;
+                *(__attribute__((address_space(3))) half8*)(&dst[k_off * 136u + blk * 32u + 16u]) = hi0;
+                *(__attribute__((address_space(3))) half8*)(&dst[k_off * 136u + blk * 32u + 24u]) = hi1;
+            } else {
+                half8 z = {0,0,0,0,0,0,0,0};
+                *(__attribute__((address_space(3))) half8*)(&dst[k_off * 136u + blk * 32u + 0u]) = z;
+                *(__attribute__((address_space(3))) half8*)(&dst[k_off * 136u + blk * 32u + 8u]) = z;
+                *(__attribute__((address_space(3))) half8*)(&dst[k_off * 136u + blk * 32u + 16u]) = z;
+                *(__attribute__((address_space(3))) half8*)(&dst[k_off * 136u + blk * 32u + 24u]) = z;
+            }
+        }
+        LDS_BARRIER();
+
+        if (wave_active) {
+            float8 st_frag = {0,0,0,0,0,0,0,0};
+            for (int dt = 0; dt < 8; dt++) {
+                half8 kf = *(const __attribute__((address_space(3))) half8*)(&Ks_fa[lw * 136u + dt * 16u + lg * 8u]);
+                st_frag = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf, q_frag[dt], st_frag);
+            }
+
+            int check_rel = ((int)pos_start - (int)(k_base + 15u) < (int)n_extent);
+            float s[8];
+            float m_local = -1e30f;
+            for (int j = 0; j < 8; j++) {
+                uint32_t k_pos = k_base + lg * 8u + (uint32_t)j;
+                if (valid_q && k_pos < t_end && k_pos <= q_pos && k_pos >= q_win_start) {
+                    float sc = st_frag[j] * qk_scale;
+                    if (check_rel) {
+                        uint32_t dist = q_pos - k_pos;
+                        if (dist < n_extent) {
+                            const float* rbp = rel_bias + (uint64_t)dist * n_rel;
+                            float rb = 0.0f;
+                            for (int r = 0; r < 16; r++) rb += rbp[r] * Rs_fa[(w * 16 + lw) * 16 + r];
+                            sc += rb;
+                        }
+                    }
+                    s[j] = sc;
+                    if (sc > m_local) m_local = sc;
+                } else {
+                    s[j] = -1e30f;
+                }
+            }
+
+            union { float f; int i; } mu;
+            mu.f = m_local;
+            mu.i = __builtin_amdgcn_permlanex16(mu.i, mu.i, 0x76543210, 0xfedcba98, 0, 0);
+            float m_block = (mu.f > m_local) ? mu.f : m_local;
+            float m_new = (m_block > m_i) ? m_block : m_i;
+            float alpha = (l_i > 0.0f) ? __builtin_expf(m_i - m_new) : 0.0f;
+
+            float l_local = 0.0f;
+            half8 pt_frag;
+            for (int j = 0; j < 8; j++) {
+                float pv = (s[j] > -1e20f) ? __builtin_expf(s[j] - m_new) : 0.0f;
+                l_local += pv;
+                pt_frag[j] = (half)pv;
+            }
+            union { float f; int i; } lu;
+            lu.f = l_local;
+            lu.i = __builtin_amdgcn_permlanex16(lu.i, lu.i, 0x76543210, 0xfedcba98, 0, 0);
+            l_i = l_i * alpha + (l_local + lu.f);
+            m_i = m_new;
+
+            for (int dt = 0; dt < 8; dt++) {
+                for (int j = 0; j < 8; j++) o_frag[dt][j] *= alpha;
+                half8 vt_frag;
+                for (int j = 0; j < 8; j++) vt_frag[j] = Vs_fa[(lg * 8u + (uint32_t)j) * 136u + dt * 16u + lw];
+                o_frag[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vt_frag, pt_frag, o_frag[dt]);
+            }
+        }
+        LDS_BARRIER();
+    }
+
+    if (valid_q) {
+        uint64_t split_m_base = (uint64_t)m_idx * n_splits * n_head * out_stride;
+        float* so = split_out + split_m_base + (uint64_t)(split_id * n_head + h) * out_stride;
+        for (int dt = 0; dt < 8; dt++) {
+            for (int j = 0; j < 8; j++) {
+                so[dt * 16 + lg * 8 + j] = o_frag[dt][j];
+            }
+        }
+        if (lg == 0u) {
+            so[head_dim] = m_i;
+            so[head_dim + 1] = l_i;
+        }
+    }
 }
