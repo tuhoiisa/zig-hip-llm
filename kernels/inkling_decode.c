@@ -4013,6 +4013,137 @@ void rmsnorm_q8_1_m8_f32(const float* __restrict__ x, const float* __restrict__ 
     }
 }
 
+// Fast float4 top-64 + exact full-vocab sum_exp with inline logit_softcap
+// Grid: (M, 1, 1), Block: (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void topk64_softcap_f32(const float* __restrict__ logits,
+                        uint32_t* __restrict__ out_ids,
+                        float* __restrict__ out_vals,
+                        float* __restrict__ out_sum_exp,
+                        const uint32_t* __restrict__ draft_ids,
+                        float* __restrict__ out_draft_vals,
+                        uint32_t n_vocab,
+                        float cap,
+                        float inv_temp,
+                        uint32_t apply_softcap) {
+    uint32_t r = __builtin_amdgcn_workgroup_id_x();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    const float* lr = logits + (uint64_t)r * n_vocab;
+
+    float tv[8];
+    uint32_t ti[8];
+    for (int k = 0; k < 8; k++) {
+        tv[k] = -1e30f;
+        ti[k] = 0;
+    }
+    float thresh = -1e30f;
+
+    uint32_t vec_n = n_vocab >> 2;
+    const float4* lr4 = (const float4*)lr;
+    for (uint32_t vi = tid; vi < vec_n; vi += 256) {
+        float4 v4 = lr4[vi];
+        float vals[4] = { v4.x, v4.y, v4.z, v4.w };
+        for (int j = 0; j < 4; j++) {
+            float v = vals[j];
+            if (v > thresh) {
+                uint32_t idx = (vi << 2) + (uint32_t)j;
+                int pos = 7;
+                while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && idx < ti[pos - 1]))) {
+                    tv[pos] = tv[pos - 1];
+                    ti[pos] = ti[pos - 1];
+                    pos--;
+                }
+                tv[pos] = v;
+                ti[pos] = idx;
+                thresh = tv[7];
+            }
+        }
+    }
+    for (uint32_t i = (vec_n << 2) + tid; i < n_vocab; i += 256) {
+        float v = lr[i];
+        if (v > thresh) {
+            int pos = 7;
+            while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && i < ti[pos - 1]))) {
+                tv[pos] = tv[pos - 1];
+                ti[pos] = ti[pos - 1];
+                pos--;
+            }
+            tv[pos] = v;
+            ti[pos] = i;
+            thresh = tv[7];
+        }
+    }
+
+    // Extract top-64 across WG
+    int head = 0;
+    float max_sc = -1e30f;
+    for (int k = 0; k < 64; k++) {
+        lds_v[tid] = (head < 8) ? tv[head] : -1e30f;
+        lds_i[tid] = (head < 8) ? ti[head] : 0;
+        LDS_BARRIER();
+        for (uint32_t s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                float ov = lds_v[tid + s];
+                uint32_t oi = lds_i[tid + s];
+                if (ov > lds_v[tid] || (ov == lds_v[tid] && oi < lds_i[tid])) {
+                    lds_v[tid] = ov;
+                    lds_i[tid] = oi;
+                }
+            }
+            LDS_BARRIER();
+        }
+        uint32_t win_id = lds_i[0];
+        float win_raw = lds_v[0];
+        float win_sc = apply_softcap ? (fast_tanhf(win_raw / cap) * cap) : win_raw;
+        if (k == 0) max_sc = win_sc;
+        if (tid == 0) {
+            out_ids[r * 64 + k] = win_id;
+            out_vals[r * 64 + k] = win_sc;
+        }
+        if (head < 8 && ti[head] == win_id) head++;
+        LDS_BARRIER();
+    }
+
+    // Exact full-vocab sum_exp for lossless probabilities
+    float local_sum = 0.0f;
+    if (inv_temp > 0.0f) {
+        for (uint32_t vi = tid; vi < vec_n; vi += 256) {
+            float4 v4 = lr4[vi];
+            float v0 = apply_softcap ? (fast_tanhf(v4.x / cap) * cap) : v4.x;
+            float v1 = apply_softcap ? (fast_tanhf(v4.y / cap) * cap) : v4.y;
+            float v2 = apply_softcap ? (fast_tanhf(v4.z / cap) * cap) : v4.z;
+            float v3 = apply_softcap ? (fast_tanhf(v4.w / cap) * cap) : v4.w;
+            local_sum += __builtin_expf((v0 - max_sc) * inv_temp);
+            local_sum += __builtin_expf((v1 - max_sc) * inv_temp);
+            local_sum += __builtin_expf((v2 - max_sc) * inv_temp);
+            local_sum += __builtin_expf((v3 - max_sc) * inv_temp);
+        }
+        for (uint32_t i = (vec_n << 2) + tid; i < n_vocab; i += 256) {
+            float v = lr[i];
+            float vs = apply_softcap ? (fast_tanhf(v / cap) * cap) : v;
+            local_sum += __builtin_expf((vs - max_sc) * inv_temp);
+        }
+    } else {
+        local_sum = 1.0f;
+    }
+    lds_v[tid] = local_sum;
+    LDS_BARRIER();
+    for (uint32_t s = 128; s > 0; s >>= 1) {
+        if (tid < s) lds_v[tid] += lds_v[tid + s];
+        LDS_BARRIER();
+    }
+    if (tid == 0) {
+        out_sum_exp[r] = lds_v[0];
+        if (draft_ids && out_draft_vals) {
+            uint32_t did = draft_ids[r];
+            float dv = (did < n_vocab) ? lr[did] : -1e30f;
+            out_draft_vals[r] = (apply_softcap && did < n_vocab) ? (fast_tanhf(dv / cap) * cap) : dv;
+        }
+    }
+}
+
+
 
 
 

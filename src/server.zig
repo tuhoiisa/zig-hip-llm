@@ -268,37 +268,38 @@ fn sendSseFinish(bw: *std.http.BodyWriter, model_name: []const u8, reason: []con
     try bw.end();
 }
 
-fn verifyDispatch(
+fn verifyDispatchGreedy(
     eng: *engine.Engine,
     m_verify: usize,
     cur_pos: u32,
     block_in: *const [8]u32,
-    use_logits: bool,
-    logits_buf: []f32,
     verify_out: *[8]u32,
 ) !void {
-    if (use_logits) {
-        switch (m_verify) {
-            8 => try eng.verifyBlockNGraphLogits(8, cur_pos, block_in, eng.k.gemm_m4_q6_k, logits_buf),
-            6 => try eng.verifyBlockNGraphLogits(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, logits_buf),
-            5 => try eng.verifyBlockNGraphLogits(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, logits_buf),
-            4 => try eng.verifyBlockNGraphLogits(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, logits_buf),
-            else => {
-                try eng.runBlock(cur_pos, block_in[0..m_verify], true, eng.k.gemm_m4_q6_k, verify_out[0..m_verify]);
-                const n_vocab = eng.n_vocab_unpadded;
-                for (0..m_verify) |m| {
-                    try eng.copyPrefillLogitsRow(m, logits_buf[m * n_vocab .. (m + 1) * n_vocab]);
-                }
-            },
-        }
-    } else {
-        switch (m_verify) {
-            8 => try eng.verifyBlockNGraph(8, cur_pos, block_in, eng.k.gemm_m4_q6_k, verify_out),
-            6 => try eng.verifyBlockNGraph(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, verify_out[0..6]),
-            5 => try eng.verifyBlockNGraph(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, verify_out[0..5]),
-            4 => try eng.verifyBlockNGraph(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, verify_out[0..4]),
-            else => try eng.runBlock(cur_pos, block_in[0..m_verify], true, eng.k.gemm_m4_q6_k, verify_out[0..m_verify]),
-        }
+    switch (m_verify) {
+        8 => try eng.verifyBlockNGraph(8, cur_pos, block_in, eng.k.gemm_m4_q6_k, verify_out),
+        6 => try eng.verifyBlockNGraph(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, verify_out[0..6]),
+        5 => try eng.verifyBlockNGraph(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, verify_out[0..5]),
+        4 => try eng.verifyBlockNGraph(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, verify_out[0..4]),
+        else => try eng.runBlock(cur_pos, block_in[0..m_verify], true, eng.k.gemm_m4_q6_k, verify_out[0..m_verify]),
+    }
+}
+
+fn verifyDispatchTop64(
+    eng: *engine.Engine,
+    m_verify: usize,
+    cur_pos: u32,
+    block_in: *const [8]u32,
+    temp: f32,
+    tk_ids: []u32,
+    tk_vals: []f32,
+    tk_sum_exp: []f32,
+) !void {
+    switch (m_verify) {
+        8 => try eng.verifyBlockNGraphTop64(8, cur_pos, block_in, eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
+        6 => try eng.verifyBlockNGraphTop64(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
+        5 => try eng.verifyBlockNGraphTop64(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
+        4 => try eng.verifyBlockNGraphTop64(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
+        else => unreachable,
     }
 }
 
@@ -442,9 +443,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
                 try df.injectContext(state.eng.d_p_taps, @intCast(chunk_len), @intCast(chunk_len), @intCast(cp));
                 if (is_last) {
                     if (use_sampling) {
-                        const n_vocab = state.eng.n_vocab_unpadded;
-                        try state.eng.copyPrefillLogitsRow(chunk_len - 1, state.samp.logits_buf[0..n_vocab]);
-                        first_tok = state.samp.sample(state.samp.logits_buf[0..n_vocab], recent_tokens.items, sparams);
+                        first_tok = try state.eng.samplePrefillRowTop64(chunk_len - 1, &state.samp, recent_tokens.items, sparams);
                     } else {
                         first_tok = tmp_out[chunk_len - 1];
                     }
@@ -527,11 +526,29 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             for (0..n_max) |i| block_in[i + 1] = drafts[i];
 
             var verify_out: [8]u32 = undefined;
-            try verifyDispatch(&state.eng, m_verify, cur_pos, &block_in, use_sampling, state.verify_logits_buf, &verify_out);
-
             var n_accept: usize = 0;
             var next_tok: u32 = 0;
-            if (use_sampling) {
+            if (use_sampling and (m_verify == 4 or m_verify == 5 or m_verify == 6 or m_verify == 8)) {
+                var tk_ids: [8 * 64]u32 = undefined;
+                var tk_vals: [8 * 64]f32 = undefined;
+                var tk_sum_exp: [8]f32 = undefined;
+                try verifyDispatchTop64(&state.eng, m_verify, cur_pos, &block_in, sparams.temperature, &tk_ids, &tk_vals, &tk_sum_exp);
+                const res = try state.samp.verifyAndSampleDFlash2Top64(
+                    drafts[0..n_max],
+                    tk_ids[0 .. m_verify * 64],
+                    tk_vals[0 .. m_verify * 64],
+                    tk_sum_exp[0..m_verify],
+                    &recent_tokens,
+                    alloc,
+                    sparams,
+                );
+                n_accept = res.n_accept;
+                next_tok = res.next_tok;
+            } else if (use_sampling) {
+                try state.eng.runBlock(cur_pos, block_in[0..m_verify], true, state.eng.k.gemm_m4_q6_k, verify_out[0..m_verify]);
+                for (0..m_verify) |m| {
+                    try state.eng.copyPrefillLogitsRow(m, state.verify_logits_buf[m * n_vocab .. (m + 1) * n_vocab]);
+                }
                 const res = try state.samp.verifyAndSampleDFlash2(
                     drafts[0..n_max],
                     state.verify_logits_buf[0 .. m_verify * n_vocab],
@@ -542,6 +559,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
                 n_accept = res.n_accept;
                 next_tok = res.next_tok;
             } else {
+                try verifyDispatchGreedy(&state.eng, m_verify, cur_pos, &block_in, &verify_out);
                 while (n_accept < n_max and verify_out[n_accept] == drafts[n_accept]) : (n_accept += 1) {
                     try recent_tokens.append(alloc, drafts[n_accept]);
                 }
@@ -639,8 +657,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
                 cur_pos += 1;
                 try state.eng.setPos(cur_pos);
                 if (use_sampling) {
-                    try state.eng.copyPrefillLogitsRow(0, state.samp.logits_buf[0..n_vocab]);
-                    anchor = state.samp.sample(state.samp.logits_buf[0..n_vocab], recent_tokens.items, sparams);
+                    anchor = try state.eng.samplePrefillRowTop64(0, &state.samp, recent_tokens.items, sparams);
                 } else {
                     anchor = tap_out[0];
                 }
