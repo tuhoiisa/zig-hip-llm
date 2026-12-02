@@ -2213,6 +2213,10 @@ void kv_store_f16(const float* __restrict__ K, const float* __restrict__ V,
 // GQA-Grouped Split-KV FlashDecoding (FP16 KV cache, 3 Q heads per 1 KV head)
 // Grid: (n_head_kv, n_splits, 1), Block: (64, 1, 1)
 // split_out layout: [(split_id * n_head + h) * (head_dim + 2) + (0..head_dim-1=acc, head_dim=m, head_dim+1=l)]
+static __attribute__((address_space(3), loader_uninitialized)) float lds_swa_acc[4][128];
+static __attribute__((address_space(3), loader_uninitialized)) float lds_swa_m[4];
+static __attribute__((address_space(3), loader_uninitialized)) float lds_swa_l[4];
+
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(64, 64)))
 void attn_rel_split_f32(const float* __restrict__ Q,
@@ -4291,6 +4295,108 @@ void attn_rel_combine_m_f32(const float* __restrict__ split_out,
     oh[lane]      = acc0 * inv_l;
     oh[lane + 64] = acc1 * inv_l;
 }
+
+// Batched Split-KV FlashDecoding over FP16 SWA KV cache for M <= 8
+// Grid: (n_head_kv, n_splits, M), Block: (64, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(64, 64)))
+void attn_rel_split_m_f16(const float* __restrict__ Q,
+                          const uint16_t* __restrict__ K_cache,
+                          const uint16_t* __restrict__ V_cache,
+                          const float* __restrict__ R,
+                          const float* __restrict__ rel_bias,
+                          float* __restrict__ split_out,
+                          const uint32_t* __restrict__ pos_ptr,
+                          uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
+                          uint32_t capacity, uint32_t window,
+                          uint32_t n_rel, uint32_t n_extent, float qk_scale, uint32_t n_splits) {
+    uint32_t kv_h = __builtin_amdgcn_workgroup_id_x();
+    uint32_t split_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t m = __builtin_amdgcn_workgroup_id_z();
+    uint32_t lane = __builtin_amdgcn_workitem_id_x();
+    uint32_t gqa = n_head / n_head_kv;
+    uint32_t h_base = kv_h * gqa;
+    uint32_t pos = (*pos_ptr) + m;
+
+    uint32_t start = (pos + 1 > window) ? (pos + 1 - window) : 0;
+    uint32_t total_len = pos + 1 - start;
+    uint32_t chunk = (total_len + n_splits - 1) / n_splits;
+    uint32_t t_beg = start + split_id * chunk;
+    uint32_t t_end = t_beg + chunk;
+    if (t_end > pos + 1) t_end = pos + 1;
+
+    uint32_t out_stride = head_dim + 2;
+    uint64_t split_m_base = (uint64_t)m * n_splits * n_head * out_stride;
+    if (t_beg >= t_end) {
+        for (uint32_t g = 0; g < gqa; g++) {
+            float* so = split_out + split_m_base + (uint64_t)(split_id * n_head + h_base + g) * out_stride;
+            so[lane] = 0.0f;
+            so[lane + 64] = 0.0f;
+            if (lane == 0) {
+                so[head_dim] = -1e30f;
+                so[head_dim + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    float q0[3], q1[3], rh[3];
+    float m_i[3], l_i[3], acc0[3], acc1[3];
+    for (uint32_t g = 0; g < gqa; g++) {
+        uint32_t h = h_base + g;
+        const float* qh = Q + ((uint64_t)m * n_head + h) * head_dim;
+        q0[g] = qh[lane];
+        q1[g] = qh[lane + 64];
+        rh[g] = (lane < n_rel) ? R[((uint64_t)m * n_head + h) * n_rel + lane] : 0.0f;
+        m_i[g] = -1e30f;
+        l_i[g] = 0.0f;
+        acc0[g] = 0.0f;
+        acc1[g] = 0.0f;
+    }
+
+    uint32_t kv_stride = n_head_kv * head_dim;
+    for (uint32_t t = t_beg; t < t_end; t++) {
+        uint32_t slot = t % capacity;
+        uint64_t k_off = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim;
+        float k0 = fp16_to_f32(K_cache[k_off + lane]);
+        float k1 = fp16_to_f32(K_cache[k_off + lane + 64]);
+        float v0 = fp16_to_f32(V_cache[k_off + lane]);
+        float v1 = fp16_to_f32(V_cache[k_off + lane + 64]);
+
+        uint32_t dist = pos - t;
+        float rb_w = (dist < n_extent && lane < n_rel) ? rel_bias[(uint64_t)dist * n_rel + lane] : 0.0f;
+
+        for (uint32_t g = 0; g < gqa; g++) {
+            float qk = wave64_sum(q0[g] * k0 + q1[g] * k1) * qk_scale;
+            float rel_b = 0.0f;
+            if (dist < n_extent) {
+                union { float f; int i; } u;
+                u.f = subwave16_sum(rb_w * rh[g]);
+                u.i = __builtin_amdgcn_readfirstlane(u.i);
+                rel_b = u.f;
+            }
+            float score = qk + rel_b;
+            float m_new = score > m_i[g] ? score : m_i[g];
+            float alpha = (l_i[g] > 0.0f) ? __builtin_expf(m_i[g] - m_new) : 0.0f;
+            float p = __builtin_expf(score - m_new);
+            l_i[g] = l_i[g] * alpha + p;
+            acc0[g] = acc0[g] * alpha + p * v0;
+            acc1[g] = acc1[g] * alpha + p * v1;
+            m_i[g] = m_new;
+        }
+    }
+
+    for (uint32_t g = 0; g < gqa; g++) {
+        float* so = split_out + split_m_base + (uint64_t)(split_id * n_head + h_base + g) * out_stride;
+        so[lane] = acc0[g];
+        so[lane + 64] = acc1[g];
+        if (lane == 0) {
+            so[head_dim] = m_i[g];
+            so[head_dim + 1] = l_i[g];
+        }
+    }
+}
+
 
 
 
