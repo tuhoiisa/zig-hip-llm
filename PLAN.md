@@ -165,3 +165,18 @@
 - **P3.2 EMA Dual-Threshold Hysteresis (`src/adaptive.zig`):**
   - Replaced fixed-window threshold with `ema_accept` (`alpha=0.25`, demote `< 0.28` after `>= 6` steps), exponential cooldown (`48 -> 96 -> 192`, resetting to `48` above `0.35`), and code/tool cue promotion (` ``` `, `{`, `fn `, `def `, `import `, `"arguments"`).
 - **Verified (Gate P3):** `zig-out/server.exe`, `zig-out/launcher.exe`, `zig-out/server-linux`, and live P3 code-editing + prose `T=0.70` server run (`suffix_hits=1`, `spec_acc=45.2%–52.0%`, `14,682 MiB` VRAM) **PASS**.
+
+---
+
+## P4: Fused Dequant-WMMA, `M_tile=64` MoE & `1x128` Block-Scaled FP8 Prefill — **COMPLETE**
+- **P4.1 Fused Dequant-WMMA Prefill (`kernels/inkling_prefill.c`, `src/engine.zig`):**
+  - Added `gemm_f16_{q4_k,q8_0,q6_k}_wmma_prefill` to dequantize weights directly from VRAM into LDS (`Bs_w[64*40]`), eliminating the `d_w_f16` global memory roundtrip.
+  - Added activation conversion caching `(last_a_src, last_a_m, last_a_k, last_a_fp8)` and grouped `inp_q`/`inp_k`/`inp_v` projections in `buildLayerPrefill`.
+- **P4.2 `M_tile=64` Hot-Expert MoE & `M_chunk=1024` (`kernels/inkling_prefill.c`, `src/engine.zig`):**
+  - Upgraded `moe_grouped_wmma_{iq3_s,iq3_xxs,q5_0,iq4_nl}` from `M_tile=32` to `M_tile=64` (`As_moe[64*72]`, `acc0..acc3`), halving hot-expert weight reads per chunk, and raised prefill chunk size `C = 512 -> 1024`.
+- **P4.3 `1x128` Block-Scaled Double-K (`K=32`) FP8 Prefill (`kernels/inkling_prefill.c`, `src/engine.zig`):**
+  - Added `f32_to_fp8_1x128_pad`, fused `gemm_fp8_1x128_{q4_k,q8_0,q6_k}_wmma`, and `M_tile=64` `moe_grouped_fp8_1x128_{iq3_s,iq3_xxs,q5_0,iq4_nl}` with analytical/register `1x128` weight upper-bound scaling (`lds_b_scale[64]`) and Double-K (`K=32`) FP8 WMMA.
+- **Verified (Gate P4):**
+  - `debug_prefill.zig` (deterministic across trials), `main.zig` (`65.09 tok/s` `c1` median, `14,911 MiB` VRAM), `bench_dflash2.zig` (`Code 128/128` parity, `14,622 MiB` VRAM) **PASS**.
+  - `bench_prefill_niah.zig`: FP16 **`12/12` parity**, `pp512 = 1,214.10 tok/s`, `pp2048 = 1,271.16 tok/s`; `--fp8-prefill` **`12/12` parity**, `pp512 = 1,356.10 tok/s`, `pp2048 = 1,373.95 tok/s` (`15,305 MiB` VRAM < `15,565 MiB` cap) **PASS**.
+  - `run_niah.zig`: 8K FP16 **`1,207.9 tok/s` (`6.8s`) PASS**, 8K `--fp8-prefill` **`1,260.0 tok/s` (`6.5s`) PASS**, 128K (`ctx=131072`) **`890.7 tok/s` (`147.2s`) PASS**.

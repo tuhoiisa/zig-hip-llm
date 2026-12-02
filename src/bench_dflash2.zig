@@ -82,7 +82,7 @@ fn benchOne(
     }
 
     const spec_tokens = try alloc.alloc(u32, gen_len);
-    var sfx = suffix.SuffixMatcher.init(alloc);
+    var sfx = suffix.SuffixMatcher.init(alloc, 6);
     defer sfx.deinit();
     for (prompt_ids) |pid| try sfx.push(pid);
     try sfx.push(last_out_tok);
