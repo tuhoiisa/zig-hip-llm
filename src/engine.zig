@@ -148,6 +148,8 @@ pub const Kernels = struct {
     situ_mul_q8_1_f32: hip.hipFunction_t,
     rmsnorm_q8_1_m8_f32: hip.hipFunction_t,
     topk64_softcap_f32: hip.hipFunction_t,
+    attn_rel_split_m_q4_0: hip.hipFunction_t,
+    attn_rel_combine_m_f32: hip.hipFunction_t,
 
     pub fn load(rt: *const hip.HipRuntime, path: [*:0]const u8) !Kernels {
         var hmod: hip.hipModule_t = null;
@@ -235,6 +237,8 @@ pub const Kernels = struct {
             .situ_mul_q8_1_f32 = try getF(rt, hmod, "situ_mul_q8_1_f32"),
             .rmsnorm_q8_1_m8_f32 = try getF(rt, hmod, "rmsnorm_q8_1_m8_f32"),
             .topk64_softcap_f32 = try getF(rt, hmod, "topk64_softcap_f32"),
+            .attn_rel_split_m_q4_0 = try getF(rt, hmod, "attn_rel_split_m_q4_0"),
+            .attn_rel_combine_m_f32 = try getF(rt, hmod, "attn_rel_combine_m_f32"),
         };
     }
 
@@ -516,6 +520,7 @@ pub const Engine = struct {
     d_tk_ids: ?*anyopaque = null,
     d_tk_vals: ?*anyopaque = null,
     d_tk_sum_exp: ?*anyopaque = null,
+    d_p_attn_split: ?*anyopaque = null,
 
     pub fn init(alloc: std.mem.Allocator, model_path: [*:0]const u8, hsaco_path: [*:0]const u8, full_ctx_cap: u32) !Engine {
         var rt = try hip.HipRuntime.init();
@@ -1593,6 +1598,7 @@ pub const Engine = struct {
         self.d_p_q8_k = try self.rt.alloc(8 * (dim / 32) * 40);
         self.d_p_q8_v = try self.rt.alloc(8 * (dim / 32) * 40);
         self.d_p_q8_attn_out = try self.rt.alloc(8 * (q_dim / 32) * 40);
+        self.d_p_attn_split = try self.rt.alloc(8 * 32 * self.n_head * (self.head_dim + 2) * 4);
     }
 
     fn launchGemmPrefill(self: *Engine, w: ?*anyopaque, wtype: gguf.GgmlType, x: ?*anyopaque, y: ?*anyopaque, M: u32, out_dim: u32, in_dim: u32) !void {
@@ -2106,6 +2112,22 @@ pub const Engine = struct {
                     @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg),
                 };
                 try self.rt.launch(pk.attn_rel_prefill_f16, self.n_head, M, 1, 32, 1, 1, 0, self.stream, &args);
+            } else if (M <= 8) {
+                var n_splits: u32 = 32;
+                var sp_arg = self.d_p_attn_split;
+                var sp_args = [_]?*anyopaque{
+                    @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
+                    @ptrCast(&rb_arg),  @ptrCast(&sp_arg), @ptrCast(&ps_arg),
+                    @ptrCast(&nh_arg),  @ptrCast(&nhkv_arg), @ptrCast(&hd_arg), @ptrCast(&c_arg),
+                    @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg),
+                    @ptrCast(&n_splits),
+                };
+                try self.rt.launch(self.k.attn_rel_split_m_q4_0, self.n_head_kv, n_splits, M, 64, 1, 1, 0, self.stream, &sp_args);
+                var cb_args = [_]?*anyopaque{
+                    @ptrCast(&sp_arg), @ptrCast(&s_arg), @ptrCast(&o_arg),
+                    @ptrCast(&nh_arg), @ptrCast(&hd_arg), @ptrCast(&n_splits),
+                };
+                try self.rt.launch(self.k.attn_rel_combine_m_f32, self.n_head, M, 1, 64, 1, 1, 0, self.stream, &cb_args);
             } else {
                 var args = [_]?*anyopaque{
                     @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
