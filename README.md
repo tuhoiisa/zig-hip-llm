@@ -33,7 +33,10 @@ A zero-dependency **Zig + native AMDGPU C (`gfx1200` / RDNA 4)** LLM inference e
 | 128K NIAH (`ctx=131072`, 50% depth) | **687.3 tok/s** (190.7s) | 14,960 MiB | **PASS** (7.43x faster than baseline `1,417.1s`) |
 | 256K NIAH (`ctx=256000`, ~98% depth) | **55.8 tok/s** (4587.4s) | 15,207 MiB | **PASS** (exact passkey recall) |
 | DSpark Q4_0 Speculative (JSON, `n_max=3`) | **57.28 tok/s** (`54.9%` accept) | 15,448 MiB | **PASS** (`128/128` parity, `34.86 ms` verify) |
-| DSpark Q4_0 Speculative (Code, `n_max=2`) | **53.07 tok/s** (`56.7%` accept) | 15,448 MiB | **PASS** (`128/128` parity, `1,352` verify graph nodes, `0` memcpy) |
+| DSpark Q4_0 Speculative (Code, `n_max=2`) | **58.44 tok/s** (`55.8%` accept) | 15,207 MiB | **PASS** (`128/128` parity, 256K KV) |
+| DFlash2 Q8_0 Speculative (Code, `n_max=7`) | **91.92 tok/s** (`47.6%` accept) | 14,298 MiB | **PASS** (`128/128` parity, `40.48 ms` verify, `5.41 ms` draft, 128K KV) |
+| DFlash2 Q8_0 Speculative (JSON, `n_max=7`) | **78.02 tok/s** (`38.4%` accept) | 14,298 MiB | `40.86 ms` verify, `5.48 ms` draft, 128K KV |
+| DFlash2 Q8_0 Speculative (Boiler, `n_max=7`) | **67.00 tok/s** (`31.8%` accept) | 14,298 MiB | **PASS** (`128/128` parity, `41.87 ms` verify, `5.34 ms` draft, 128K KV) |
 
 ## Build & Run
 

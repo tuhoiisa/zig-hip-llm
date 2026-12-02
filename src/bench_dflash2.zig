@@ -189,14 +189,16 @@ pub fn main() !void {
     defer gf.close();
     const tok = try tokenizer.Tokenizer.init(alloc, &gf);
 
-    var eng = try engine.Engine.init(alloc, model_path, "kernels/inkling_decode.hsaco", 262144);
+    var eng = try engine.Engine.init(alloc, model_path, "kernels/inkling_decode.hsaco", 131072);
     try eng.initPrefill("kernels/inkling_prefill.hsaco");
     var draft = try dflash2.DFlash2Draft.init(alloc, &eng, "models/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf", "kernels/dflash2.hsaco");
-    std.debug.print("=== M5 DFlash2 Q8_0 (256K Target KV + SWA-2048 Draft | VRAM: {d} MiB / cap 15565 MiB) ===\n", .{try eng.vramUsedMiB()});
+    std.debug.print("=== M5 DFlash2 Q8_0 (128K Target KV + SWA-2048 Draft | VRAM: {d} MiB / cap 15565 MiB) ===\n", .{try eng.vramUsedMiB()});
 
     const json_prompt = "Generate a structured JSON configuration object for a GPU inference server with host, port, model_path, max_ctx, and quantization fields:\n```json\n{\n";
     const code_prompt = "Write a clean Zig function `quicksort(items: []i32) void` with Lomuto partitioning and recursive calls:\n```zig\n";
+    const boiler_prompt = "Write a standard TypeScript CRUD repository class `UserRepository` with `findById`, `findAll`, `create`, `update`, and `delete` methods using async/await:\n```typescript\n";
 
-    try benchOne(alloc, &eng, &draft, &tok, "JSON ", json_prompt, 7, 128);
-    try benchOne(alloc, &eng, &draft, &tok, "Code ", code_prompt, 7, 128);
+    try benchOne(alloc, &eng, &draft, &tok, "JSON  ", json_prompt, 7, 128);
+    try benchOne(alloc, &eng, &draft, &tok, "Code  ", code_prompt, 7, 128);
+    try benchOne(alloc, &eng, &draft, &tok, "Boiler", boiler_prompt, 7, 128);
 }
