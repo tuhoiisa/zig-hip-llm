@@ -44,6 +44,7 @@ const ServerState = struct {
 };
 
 fn keepAliveThread(state: *ServerState) void {
+    _ = state.eng.rt.hipSetDevice(0);
     while (!state.keepalive_stop.load(.acquire)) {
         state.io.sleep(.fromSeconds(8), .awake) catch {};
         if (state.keepalive_stop.load(.acquire)) break;
@@ -490,7 +491,6 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
     var ctrl = adaptive.AdaptiveController.init(state.spec_mode, state.draft != null);
     var total_spec_accepted: usize = 0;
     var total_spec_drafted: usize = 0;
-    state.eng.save_conv_ckpts = true;
 
     const t_dec0 = nowNs();
 
@@ -745,6 +745,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
 
 fn handleConnection(state: *ServerState, stream: std.Io.net.Stream) void {
     defer stream.close(state.io);
+    _ = state.eng.rt.hipSetDevice(0);
     var read_buf: [16384]u8 = undefined;
     var write_buf: [16384]u8 = undefined;
     var net_reader = stream.reader(state.io, &read_buf);

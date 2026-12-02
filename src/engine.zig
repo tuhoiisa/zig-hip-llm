@@ -1923,12 +1923,13 @@ pub const Engine = struct {
         const hist_v: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + kv_dim * 3 * 4);
         const hist_ao: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + 2 * kv_dim * 3 * 4);
         const hist_fo: ?*anyopaque = @ptrFromInt(@intFromPtr(hist_k.?) + (2 * kv_dim + dim) * 3 * 4);
-        const ckpt_stride: u32 = if (self.save_conv_ckpts) @intCast((self.conv_hist.len * self.conv_hist_bytes) / 4) else 0;
-        const ckpt_slot_base: usize = if (self.save_conv_ckpts) @intFromPtr(self.d_conv_hist_ckpts.?) + slot * self.conv_hist_bytes else 0;
-        const ckpt_k: ?*anyopaque = if (self.save_conv_ckpts) @ptrFromInt(ckpt_slot_base) else null;
-        const ckpt_v: ?*anyopaque = if (self.save_conv_ckpts) @ptrFromInt(ckpt_slot_base + kv_dim * 3 * 4) else null;
-        const ckpt_ao: ?*anyopaque = if (self.save_conv_ckpts) @ptrFromInt(ckpt_slot_base + 2 * kv_dim * 3 * 4) else null;
-        const ckpt_fo: ?*anyopaque = if (self.save_conv_ckpts) @ptrFromInt(ckpt_slot_base + (2 * kv_dim + dim) * 3 * 4) else null;
+        const do_ckpt = self.save_conv_ckpts and (M <= 8);
+        const ckpt_stride: u32 = if (do_ckpt) @intCast((self.conv_hist.len * self.conv_hist_bytes) / 4) else 0;
+        const ckpt_slot_base: usize = if (do_ckpt) @intFromPtr(self.d_conv_hist_ckpts.?) + slot * self.conv_hist_bytes else 0;
+        const ckpt_k: ?*anyopaque = if (do_ckpt) @ptrFromInt(ckpt_slot_base) else null;
+        const ckpt_v: ?*anyopaque = if (do_ckpt) @ptrFromInt(ckpt_slot_base + kv_dim * 3 * 4) else null;
+        const ckpt_ao: ?*anyopaque = if (do_ckpt) @ptrFromInt(ckpt_slot_base + 2 * kv_dim * 3 * 4) else null;
+        const ckpt_fo: ?*anyopaque = if (do_ckpt) @ptrFromInt(ckpt_slot_base + (2 * kv_dim + dim) * 3 * 4) else null;
 
         {
             var c_arg = self.d_p_k;
