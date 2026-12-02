@@ -374,23 +374,23 @@ fn verifyDispatchGreedy(
     }
 }
 
-fn verifyDispatchTop64(
+fn verifyDispatchSampled(
     eng: *engine.Engine,
     m_verify: usize,
     cur_pos: u32,
     block_in: *const [8]u32,
-    temp: f32,
-    tk_ids: []u32,
-    tk_vals: []f32,
-    tk_sum_exp: []f32,
-) !void {
-    switch (m_verify) {
-        8 => try eng.verifyBlockNGraphTop64(8, cur_pos, block_in, eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
-        6 => try eng.verifyBlockNGraphTop64(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
-        5 => try eng.verifyBlockNGraphTop64(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
-        4 => try eng.verifyBlockNGraphTop64(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
+    params: sampler.SamplerParams,
+    recent_tokens: []const u32,
+    drafts: []const u32,
+    draft_probs: []const f32,
+) !sampler.SpecVerifyResult {
+    return switch (m_verify) {
+        8 => try eng.verifyBlockNGraphSampled(8, cur_pos, block_in, eng.k.gemm_m4_q6_k, params, recent_tokens, drafts, draft_probs),
+        6 => try eng.verifyBlockNGraphSampled(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, params, recent_tokens, drafts, draft_probs),
+        5 => try eng.verifyBlockNGraphSampled(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, params, recent_tokens, drafts, draft_probs),
+        4 => try eng.verifyBlockNGraphSampled(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, params, recent_tokens, drafts, draft_probs),
         else => unreachable,
-    }
+    };
 }
 
 fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !void {
@@ -649,7 +649,12 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
         } else if (ctrl.mode == .dflash2 and use_draft) {
             var df = &state.draft.?;
             var drafts: [7]u32 = undefined;
-            try df.draftBlock(anchor, cur_pos, drafts[0..n_max]);
+            var draft_probs: [7]f32 = @splat(1.0);
+            if (use_sampling and sparams.temperature > 0.0) {
+                try df.draftBlockSampled(anchor, cur_pos, sparams.temperature, state.samp.prng.random(), drafts[0..n_max], draft_probs[0..n_max]);
+            } else {
+                try df.draftBlock(anchor, cur_pos, drafts[0..n_max]);
+            }
 
             var block_in: [8]u32 = undefined;
             block_in[0] = anchor;
@@ -659,21 +664,11 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             var n_accept: usize = 0;
             var next_tok: u32 = 0;
             if (use_sampling and (m_verify == 4 or m_verify == 5 or m_verify == 6 or m_verify == 8)) {
-                var tk_ids: [8 * 64]u32 = undefined;
-                var tk_vals: [8 * 64]f32 = undefined;
-                var tk_sum_exp: [8]f32 = undefined;
-                try verifyDispatchTop64(&state.eng, m_verify, cur_pos, &block_in, sparams.temperature, &tk_ids, &tk_vals, &tk_sum_exp);
-                const res = try state.samp.verifyAndSampleDFlash2Top64(
-                    drafts[0..n_max],
-                    tk_ids[0 .. m_verify * 64],
-                    tk_vals[0 .. m_verify * 64],
-                    tk_sum_exp[0..m_verify],
-                    &recent_tokens,
-                    alloc,
-                    sparams,
-                );
+                const res = try verifyDispatchSampled(&state.eng, m_verify, cur_pos, &block_in, sparams, recent_tokens.items, drafts[0..n_max], draft_probs[0..n_max]);
                 n_accept = res.n_accept;
                 next_tok = res.next_tok;
+                try recent_tokens.appendSlice(alloc, drafts[0..n_accept]);
+                try recent_tokens.append(alloc, next_tok);
             } else if (use_sampling) {
                 try state.eng.runBlock(cur_pos, block_in[0..m_verify], true, state.eng.k.gemm_m4_q6_k, verify_out[0..m_verify]);
                 for (0..m_verify) |m| {

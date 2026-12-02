@@ -539,4 +539,91 @@ pub const DFlash2Draft = struct {
             out_drafts[i] = h_cand[i][path_idx[i]];
         }
     }
+
+    /// Probabilistic DFlash2 drafting over top-16 bilinear selector scores with NaN/-inf guard (vLLM #70538).
+    pub fn draftBlockSampled(
+        self: *DFlash2Draft,
+        anchor_tok: u32,
+        pos_anchor: u32,
+        draft_temp: f32,
+        rng: std.Random,
+        out_drafts: []u32,
+        out_probs: []f32,
+    ) !void {
+        if (draft_temp <= 0.0) {
+            try self.draftBlock(anchor_tok, pos_anchor, out_drafts);
+            for (out_probs) |*p| p.* = 1.0;
+            return;
+        }
+        const rt = &self.eng.rt;
+        const stream = self.eng.stream;
+        const M: u32 = 8;
+
+        self.h_stage.tok_ids = .{ anchor_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok };
+        self.h_stage.pos_pair = .{ pos_anchor, self.ctx_start_pos };
+        try hip.check(rt.hipMemcpyAsync(self.d_tok_ids, &self.h_stage.tok_ids, 8 * 4, hip.hipMemcpyHostToDevice, stream));
+        try hip.check(rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos_pair, 8, hip.hipMemcpyHostToDevice, stream));
+        if (self.draft_graph_exec == null) {
+            try self.draftBlock(anchor_tok, pos_anchor, out_drafts);
+            for (out_probs) |*p| p.* = 1.0;
+            return;
+        }
+        try hip.check(rt.hipGraphLaunch(self.draft_graph_exec, stream));
+        try hip.check(rt.hipMemcpyAsync(&self.h_stage.cand, self.d_cand, 7 * 16 * 4, hip.hipMemcpyDeviceToHost, stream));
+        try hip.check(rt.hipMemcpyAsync(&self.h_stage.scores, self.d_scores, 7 * 16 * 16 * 4, hip.hipMemcpyDeviceToHost, stream));
+        try hip.check(rt.hipStreamSynchronize(stream));
+
+        const h_cand = &self.h_stage.cand;
+        const h_scores = &self.h_stage.scores;
+        const n_out = @min(out_drafts.len, 7);
+        const inv_t = 1.0 / @max(draft_temp, 1e-6);
+
+        var prev_idx: usize = 0;
+        for (0..n_out) |p| {
+            var max_s: f32 = -std.math.inf(f32);
+            var any_finite = false;
+            for (0..16) |s| {
+                const v = h_scores[p][prev_idx][s];
+                if (std.math.isFinite(v)) {
+                    if (!any_finite or v > max_s) max_s = v;
+                    any_finite = true;
+                }
+            }
+            var probs: [16]f32 = @splat(0.0);
+            var sum: f32 = 0.0;
+            if (any_finite) {
+                for (0..16) |s| {
+                    const v = h_scores[p][prev_idx][s];
+                    if (std.math.isFinite(v)) {
+                        const pr = @exp((v - max_s) * inv_t);
+                        probs[s] = pr;
+                        sum += pr;
+                    }
+                }
+            }
+            if (!any_finite or sum <= 0.0 or !std.math.isFinite(sum)) {
+                out_drafts[p] = h_cand[p][0];
+                out_probs[p] = 1.0;
+                prev_idx = 0;
+                continue;
+            }
+            const inv_sum = 1.0 / sum;
+            for (0..16) |s| probs[s] *= inv_sum;
+
+            const u = rng.float(f32);
+            var acc: f32 = 0.0;
+            var chosen: usize = 15;
+            for (0..16) |s| {
+                acc += probs[s];
+                if (u <= acc) {
+                    chosen = s;
+                    break;
+                }
+            }
+            out_drafts[p] = h_cand[p][chosen];
+            out_probs[p] = probs[chosen];
+            prev_idx = chosen;
+        }
+        _ = M;
+    }
 };

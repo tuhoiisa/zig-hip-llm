@@ -132,3 +132,15 @@
 - **Verified (Gate P0):**
   - `main.zig` (`64.77 tok/s` median `c1`), `run_niah.zig -- 8192` (`1091.2 tok/s`, `pass=true`, `15,109 MiB`), `bench_dflash2.zig` (`128/128` Code parity, `14,426 MiB`), `tokenizer` round-trip (`Code`, Python indent, Turkish UTF-8 `true`), and 10-turn OpenCode stress test (`4.6K–5.3K` main turns + isolated `Aux Slot 1`, `14,682 MiB < 15,565 MiB`, zero OOB/TDR) **PASS**.
   - Built `zig-out/server.exe`, `zig-out/launcher.exe`, and `zig-out/server-linux` (`x86_64-linux-gnu`) **PASS**.
+
+---
+
+## P1: Multi-WG GPU Sampling + Probabilistic DFlash2 Drafting — **COMPLETE**
+- **P1.1 3-Pass Multi-WG GPU Sampler (`kernels/inkling_decode.c`, `src/engine.zig`, `src/server.zig`):**
+  - Replaced single-WG `topk64_softcap_f32` and removed redundant `argmax_f32` from `decode_graph_exec_sampled` and `verify_graph_execs_sampled[M]`.
+  - Implemented `sample_max_pass1_f32` (`32` WGs/row `float4` raw max), `sample_filter_pass2_f32` (`min_p` raw-domain threshold filter + top-16/WG fallback), and `sample_reduce_pass3_f32` (in-graph `repeat_penalty`, `softcap`, `min_p`, `top_k`, renormalized `top_p`, and stateless Philox rejection sampling with fixed `rng_counter += n_max + 2`, copying only `8 B` D2H).
+- **P1.2 Lossless Probabilistic DFlash2 Drafting (`src/dflash2.zig`, `src/server.zig`):**
+  - Added `draftBlockSampled` with `NaN`/`-inf` score sanitization (`vLLM #70538` guard) and sequential conditional softmax sampling over the top-16 bilinear selector scores, passing realized `q_{T_d}(d_i)` into GPU rejection sampling while leaving `T=0.0` greedy untouched.
+- **Verified (Gate P1):**
+  - `c1` `T=0.70` **`65.7 tok/s`** vs `c1` `T=0.00` `61.3 tok/s`.
+  - 4.7K Code `T=0.70`: **`74.5 tok/s`** (`spec_acc=82/156 = 52.6%`); 4.1K Chat `T=0.70`: **`60.6 tok/s`** (`spec_acc=67/136 = 49.3%`), zero `!!!!` degeneration, `14,682 MiB` VRAM.

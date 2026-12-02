@@ -4437,6 +4437,401 @@ void attn_rel_split_m_f16(const float* __restrict__ Q,
     }
 }
 
+// ============================================================================
+// P1.1: 3-Pass Multi-WG <0.10 ms GPU Top-K / Min-P / Top-P / Rejection Sampler
+// ============================================================================
+
+typedef struct __attribute__((aligned(8))) {
+    float temp;
+    float inv_temp;
+    float min_p;
+    float top_p;
+    uint32_t top_k;
+    float repeat_penalty;
+    uint32_t repeat_last_n;
+    uint32_t n_recent;
+    uint64_t rng_seed;
+    uint64_t rng_counter;
+    uint32_t n_drafts;
+    uint32_t apply_softcap;
+    float softcap;
+    uint32_t _pad0;
+    uint32_t drafts[8];
+    float draft_probs[8];
+    uint32_t recent_tokens[64];
+} SampleCfg;
+
+typedef struct {
+    uint32_t n_accept;
+    uint32_t tokens[8];
+} SampleOut;
+
+static __attribute__((address_space(3), loader_uninitialized)) float lds_samp_v[512];
+static __attribute__((address_space(3), loader_uninitialized)) uint32_t lds_samp_i[512];
+static __attribute__((address_space(3), loader_uninitialized)) float lds_samp_p[512];
+
+static inline float philox_f32(uint64_t seed, uint64_t counter) {
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return (float)(uint32_t)(z >> 40) * (1.0f / 16777216.0f);
+}
+
+// Pass 1: Grid (32, M, 1), Block (256, 1, 1) -> find max_raw per WG across 32 CUs
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void sample_max_pass1_f32(const float* __restrict__ logits,
+                          float* __restrict__ wg_max,
+                          uint32_t* __restrict__ cand_cnt,
+                          uint32_t n_vocab) {
+    uint32_t wg = __builtin_amdgcn_workgroup_id_x();
+    uint32_t row = __builtin_amdgcn_workgroup_id_y();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+
+    const float* lr = logits + (uint64_t)row * n_vocab;
+    const float4* lr4 = (const float4*)lr;
+    uint32_t vec_n = n_vocab >> 2;
+
+    float mx = -1e30f;
+    for (uint32_t vi = wg * 256 + tid; vi < vec_n; vi += 32u * 256u) {
+        float4 v4 = lr4[vi];
+        mx = __builtin_fmaxf(mx, __builtin_fmaxf(__builtin_fmaxf(v4.x, v4.y), __builtin_fmaxf(v4.z, v4.w)));
+    }
+    if (wg == 31u) {
+        for (uint32_t i = (vec_n << 2) + tid; i < n_vocab; i += 256u) {
+            mx = __builtin_fmaxf(mx, lr[i]);
+        }
+    }
+    mx = wave64_max(mx);
+    if (lane == 0) lds_red[warp] = mx;
+    LDS_BARRIER();
+    if (tid == 0) {
+        float m = __builtin_fmaxf(__builtin_fmaxf(lds_red[0], lds_red[1]), __builtin_fmaxf(lds_red[2], lds_red[3]));
+        wg_max[row * 32u + wg] = m;
+        if (wg == 0u) cand_cnt[row] = 0u;
+    }
+}
+
+// Pass 2: Grid (32, M, 1), Block (256, 1, 1) -> min_p raw threshold filter (or fallback top-16/WG)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void sample_filter_pass2_f32(const float* __restrict__ logits,
+                             const float* __restrict__ wg_max,
+                             uint32_t* __restrict__ cand_ids,
+                             float* __restrict__ cand_vals,
+                             uint32_t* __restrict__ cand_cnt,
+                             const SampleCfg* __restrict__ cfg,
+                             uint32_t n_vocab) {
+    uint32_t wg = __builtin_amdgcn_workgroup_id_x();
+    uint32_t row = __builtin_amdgcn_workgroup_id_y();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+
+    if (tid < 32u) {
+        lds_samp_v[tid] = wg_max[row * 32u + tid];
+    }
+    LDS_BARRIER();
+    if (tid == 0) {
+        float m = -1e30f;
+        for (uint32_t i = 0; i < 32u; i++) m = __builtin_fmaxf(m, lds_samp_v[i]);
+        lds_samp_v[0] = m;
+    }
+    LDS_BARRIER();
+    float max_raw = lds_samp_v[0];
+
+    float cap = cfg->softcap;
+    float max_sc = cfg->apply_softcap ? (cap * fast_tanhf(max_raw / cap)) : max_raw;
+
+    int use_minp_fast = (cfg->min_p > 0.0f && cfg->min_p < 1.0f && cfg->temp > 0.0f && cfg->repeat_penalty == 1.0f);
+    float raw_thresh = -1e30f;
+    if (use_minp_fast) {
+        float sc_thresh = max_sc + cfg->temp * __builtin_logf(cfg->min_p);
+        if (cfg->apply_softcap) {
+            if (sc_thresh <= -cap + 0.01f) {
+                use_minp_fast = 0;
+            } else {
+                float r = sc_thresh / cap;
+                if (r > 0.99999f) r = 0.99999f;
+                if (r < -0.99999f) r = -0.99999f;
+                raw_thresh = cap * 0.5f * __builtin_logf((1.0f + r) / (1.0f - r));
+            }
+        } else {
+            raw_thresh = sc_thresh;
+        }
+    }
+
+    const float* lr = logits + (uint64_t)row * n_vocab;
+    const float4* lr4 = (const float4*)lr;
+    uint32_t vec_n = n_vocab >> 2;
+
+    if (use_minp_fast) {
+        for (uint32_t vi = wg * 256u + tid; vi < vec_n; vi += 32u * 256u) {
+            float4 v4 = lr4[vi];
+            uint32_t base = vi << 2;
+            if (v4.x >= raw_thresh) {
+                uint32_t pos = __scoped_atomic_fetch_add(&cand_cnt[row], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                if (pos < 512u) { cand_ids[row * 512u + pos] = base; cand_vals[row * 512u + pos] = v4.x; }
+            }
+            if (v4.y >= raw_thresh) {
+                uint32_t pos = __scoped_atomic_fetch_add(&cand_cnt[row], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                if (pos < 512u) { cand_ids[row * 512u + pos] = base + 1u; cand_vals[row * 512u + pos] = v4.y; }
+            }
+            if (v4.z >= raw_thresh) {
+                uint32_t pos = __scoped_atomic_fetch_add(&cand_cnt[row], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                if (pos < 512u) { cand_ids[row * 512u + pos] = base + 2u; cand_vals[row * 512u + pos] = v4.z; }
+            }
+            if (v4.w >= raw_thresh) {
+                uint32_t pos = __scoped_atomic_fetch_add(&cand_cnt[row], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                if (pos < 512u) { cand_ids[row * 512u + pos] = base + 3u; cand_vals[row * 512u + pos] = v4.w; }
+            }
+        }
+        if (wg == 31u) {
+            for (uint32_t i = (vec_n << 2) + tid; i < n_vocab; i += 256u) {
+                float v = lr[i];
+                if (v >= raw_thresh) {
+                    uint32_t pos = __scoped_atomic_fetch_add(&cand_cnt[row], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                    if (pos < 512u) { cand_ids[row * 512u + pos] = i; cand_vals[row * 512u + pos] = v; }
+                }
+            }
+        }
+        return;
+    }
+
+    // Fallback: extract top-16 per WG -> 512 candidates total
+    float tv[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+    uint32_t ti[4] = { 0, 0, 0, 0 };
+    float thresh = -1e30f;
+    for (uint32_t vi = wg * 256u + tid; vi < vec_n; vi += 32u * 256u) {
+        float4 v4 = lr4[vi];
+        float vals[4] = { v4.x, v4.y, v4.z, v4.w };
+        for (int j = 0; j < 4; j++) {
+            float v = vals[j];
+            if (v > thresh) {
+                uint32_t idx = (vi << 2) + (uint32_t)j;
+                int p = 3;
+                while (p > 0 && (v > tv[p - 1] || (v == tv[p - 1] && idx < ti[p - 1]))) {
+                    tv[p] = tv[p - 1]; ti[p] = ti[p - 1]; p--;
+                }
+                tv[p] = v; ti[p] = idx; thresh = tv[3];
+            }
+        }
+    }
+    if (wg == 31u) {
+        for (uint32_t i = (vec_n << 2) + tid; i < n_vocab; i += 256u) {
+            float v = lr[i];
+            if (v > thresh) {
+                int p = 3;
+                while (p > 0 && (v > tv[p - 1] || (v == tv[p - 1] && i < ti[p - 1]))) {
+                    tv[p] = tv[p - 1]; ti[p] = ti[p - 1]; p--;
+                }
+                tv[p] = v; ti[p] = i; thresh = tv[3];
+            }
+        }
+    }
+    int head = 0;
+    for (int k = 0; k < 16; k++) {
+        lds_samp_v[tid] = (head < 4) ? tv[head] : -1e30f;
+        lds_samp_i[tid] = (head < 4) ? ti[head] : 0u;
+        LDS_BARRIER();
+        for (uint32_t s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                float ov = lds_samp_v[tid + s];
+                uint32_t oi = lds_samp_i[tid + s];
+                if (ov > lds_samp_v[tid] || (ov == lds_samp_v[tid] && oi < lds_samp_i[tid])) {
+                    lds_samp_v[tid] = ov; lds_samp_i[tid] = oi;
+                }
+            }
+            LDS_BARRIER();
+        }
+        uint32_t win_id = lds_samp_i[0];
+        float win_v = lds_samp_v[0];
+        if (tid == 0) {
+            cand_ids[row * 512u + wg * 16u + (uint32_t)k] = win_id;
+            cand_vals[row * 512u + wg * 16u + (uint32_t)k] = win_v;
+        }
+        if (head < 4 && ti[head] == win_id) head++;
+        LDS_BARRIER();
+    }
+    if (wg == 0u && tid == 0u) cand_cnt[row] = 512u;
+}
+
+// Pass 3: Grid (1, 1, 1), Block (256, 1, 1) -> repeat_penalty, softcap, min_p, top_k, top_p, Philox rejection sampling
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void sample_reduce_pass3_f32(const uint32_t* __restrict__ cand_ids,
+                             const float* __restrict__ cand_vals,
+                             const uint32_t* __restrict__ cand_cnt,
+                             const SampleCfg* __restrict__ cfg,
+                             SampleOut* __restrict__ out) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t M = (cfg->n_drafts > 0u) ? (cfg->n_drafts + 1u) : 1u;
+
+    for (uint32_t m = 0; m < M; m++) {
+        uint32_t cnt = cand_cnt[m];
+        if (cnt > 512u) cnt = 512u;
+        for (uint32_t i = tid; i < cnt; i += 256u) {
+            uint32_t id = cand_ids[m * 512u + i];
+            float raw = cand_vals[m * 512u + i];
+            float v = cfg->apply_softcap ? (cfg->softcap * fast_tanhf(raw / cfg->softcap)) : raw;
+            if (cfg->repeat_penalty != 1.0f && cfg->repeat_last_n > 0u) {
+                int found = 0;
+                for (uint32_t r = 0; r < cfg->n_recent; r++) {
+                    if (cfg->recent_tokens[r] == id) { found = 1; break; }
+                }
+                if (!found && m > 0u) {
+                    for (uint32_t d = 0; d < m; d++) {
+                        if (cfg->drafts[d] == id) { found = 1; break; }
+                    }
+                }
+                if (found) {
+                    v = (v > 0.0f) ? (v / cfg->repeat_penalty) : (v * cfg->repeat_penalty);
+                }
+            }
+            lds_samp_i[i] = id;
+            lds_samp_v[i] = v;
+        }
+        LDS_BARRIER();
+
+        if (tid == 0u) {
+            if (cnt == 0u) {
+                out->n_accept = m;
+                out->tokens[0] = 0u;
+                lds_samp_i[511] = 1u;
+            } else if (cfg->temp <= 0.0f) {
+                uint32_t best_id = lds_samp_i[0];
+                float best_v = lds_samp_v[0];
+                for (uint32_t i = 1u; i < cnt; i++) {
+                    if (lds_samp_v[i] > best_v || (lds_samp_v[i] == best_v && lds_samp_i[i] < best_id)) {
+                        best_v = lds_samp_v[i];
+                        best_id = lds_samp_i[i];
+                    }
+                }
+                if (cfg->n_drafts > 0u && m < cfg->n_drafts) {
+                    if (best_id == cfg->drafts[m]) {
+                        lds_samp_i[511] = 0u;
+                    } else {
+                        out->n_accept = m;
+                        out->tokens[0] = best_id;
+                        lds_samp_i[511] = 1u;
+                    }
+                } else {
+                    out->n_accept = cfg->n_drafts;
+                    out->tokens[0] = best_id;
+                    lds_samp_i[511] = 1u;
+                }
+            } else {
+                float max_v = lds_samp_v[0];
+                for (uint32_t i = 1u; i < cnt; i++) {
+                    if (lds_samp_v[i] > max_v) max_v = lds_samp_v[i];
+                }
+                float min_p_thresh = (cfg->min_p > 0.0f && cfg->min_p < 1.0f)
+                    ? (max_v + cfg->temp * __builtin_logf(cfg->min_p))
+                    : -1e30f;
+
+                uint32_t surv = 0u;
+                for (uint32_t i = 0u; i < cnt; i++) {
+                    float v = lds_samp_v[i];
+                    if (v >= min_p_thresh) {
+                        lds_samp_i[surv] = lds_samp_i[i];
+                        lds_samp_p[surv] = __builtin_expf((v - max_v) * cfg->inv_temp);
+                        surv++;
+                    }
+                }
+                if (surv == 0u) {
+                    lds_samp_p[0] = 1.0f;
+                    surv = 1u;
+                }
+                // Insertion sort descending by probability
+                for (uint32_t i = 1u; i < surv; i++) {
+                    float kp = lds_samp_p[i];
+                    uint32_t ki = lds_samp_i[i];
+                    int j = (int)i - 1;
+                    while (j >= 0 && (lds_samp_p[j] < kp || (lds_samp_p[j] == kp && lds_samp_i[j] > ki))) {
+                        lds_samp_p[j + 1] = lds_samp_p[j];
+                        lds_samp_i[j + 1] = lds_samp_i[j];
+                        j--;
+                    }
+                    lds_samp_p[j + 1] = kp;
+                    lds_samp_i[j + 1] = ki;
+                }
+                if (cfg->top_k > 0u && surv > cfg->top_k) surv = cfg->top_k;
+                float surv_sum = 0.0f;
+                for (uint32_t i = 0u; i < surv; i++) surv_sum += lds_samp_p[i];
+                if (cfg->top_p > 0.0f && cfg->top_p < 1.0f && surv_sum > 0.0f) {
+                    float cutoff = cfg->top_p * surv_sum;
+                    float cum = 0.0f;
+                    uint32_t keep = 0u;
+                    for (uint32_t i = 0u; i < surv; i++) {
+                        cum += lds_samp_p[i];
+                        keep = i + 1u;
+                        if (cum >= cutoff) break;
+                    }
+                    surv = keep > 0u ? keep : 1u;
+                }
+                float norm_sum = 0.0f;
+                for (uint32_t i = 0u; i < surv; i++) norm_sum += lds_samp_p[i];
+                float inv_sum = (norm_sum > 0.0f) ? (1.0f / norm_sum) : 1.0f;
+                for (uint32_t i = 0u; i < surv; i++) lds_samp_p[i] *= inv_sum;
+
+                if (cfg->n_drafts > 0u && m < cfg->n_drafts) {
+                    uint32_t d_tok = cfg->drafts[m];
+                    float q_m = cfg->draft_probs[m];
+                    if (q_m <= 0.0f) q_m = 1e-6f;
+                    float p_d = 0.0f;
+                    int d_idx = -1;
+                    for (uint32_t i = 0u; i < surv; i++) {
+                        if (lds_samp_i[i] == d_tok) {
+                            p_d = lds_samp_p[i];
+                            d_idx = (int)i;
+                            break;
+                        }
+                    }
+                    float u = philox_f32(cfg->rng_seed, cfg->rng_counter + m);
+                    if (u * q_m < p_d) {
+                        lds_samp_i[511] = 0u; // accepted
+                    } else {
+                        if (d_idx >= 0) {
+                            float rem = p_d - q_m;
+                            lds_samp_p[d_idx] = (rem > 0.0f) ? rem : 0.0f;
+                        }
+                        float rem_sum = 0.0f;
+                        for (uint32_t i = 0u; i < surv; i++) rem_sum += lds_samp_p[i];
+                        uint32_t rep_tok = d_tok;
+                        if (rem_sum > 0.0f) {
+                            float u2 = philox_f32(cfg->rng_seed, cfg->rng_counter + cfg->n_drafts);
+                            float target = u2 * rem_sum;
+                            float acc = 0.0f;
+                            rep_tok = lds_samp_i[surv - 1u];
+                            for (uint32_t i = 0u; i < surv; i++) {
+                                acc += lds_samp_p[i];
+                                if (target <= acc) { rep_tok = lds_samp_i[i]; break; }
+                            }
+                        }
+                        out->n_accept = m;
+                        out->tokens[0] = rep_tok;
+                        lds_samp_i[511] = 1u; // rejected -> done
+                    }
+                } else {
+                    float u = philox_f32(cfg->rng_seed, cfg->rng_counter + (cfg->n_drafts > 0u ? cfg->n_drafts : 0u));
+                    float acc = 0.0f;
+                    uint32_t tok = lds_samp_i[surv - 1u];
+                    for (uint32_t i = 0u; i < surv; i++) {
+                        acc += lds_samp_p[i];
+                        if (u <= acc) { tok = lds_samp_i[i]; break; }
+                    }
+                    out->n_accept = cfg->n_drafts;
+                    out->tokens[0] = tok;
+                    lds_samp_i[511] = 1u;
+                }
+            }
+        }
+        LDS_BARRIER();
+        if (lds_samp_i[511] != 0u) return;
+    }
+}
+
 
 
 

@@ -149,6 +149,9 @@ pub const Kernels = struct {
     situ_mul_q8_1_f32: hip.hipFunction_t,
     rmsnorm_q8_1_m8_f32: hip.hipFunction_t,
     topk64_softcap_f32: hip.hipFunction_t,
+    sample_max_pass1_f32: hip.hipFunction_t,
+    sample_filter_pass2_f32: hip.hipFunction_t,
+    sample_reduce_pass3_f32: hip.hipFunction_t,
     attn_rel_split_m_q4_0: hip.hipFunction_t,
     attn_rel_split_m_f16: hip.hipFunction_t,
     attn_rel_combine_m_f32: hip.hipFunction_t,
@@ -240,6 +243,9 @@ pub const Kernels = struct {
             .situ_mul_q8_1_f32 = try getF(rt, hmod, "situ_mul_q8_1_f32"),
             .rmsnorm_q8_1_m8_f32 = try getF(rt, hmod, "rmsnorm_q8_1_m8_f32"),
             .topk64_softcap_f32 = try getF(rt, hmod, "topk64_softcap_f32"),
+            .sample_max_pass1_f32 = try getF(rt, hmod, "sample_max_pass1_f32"),
+            .sample_filter_pass2_f32 = try getF(rt, hmod, "sample_filter_pass2_f32"),
+            .sample_reduce_pass3_f32 = try getF(rt, hmod, "sample_reduce_pass3_f32"),
             .attn_rel_split_m_q4_0 = try getF(rt, hmod, "attn_rel_split_m_q4_0"),
             .attn_rel_split_m_f16 = try getF(rt, hmod, "attn_rel_split_m_f16"),
             .attn_rel_combine_m_f32 = try getF(rt, hmod, "attn_rel_combine_m_f32"),
@@ -531,11 +537,43 @@ pub const Engine = struct {
     d_tk_vals: ?*anyopaque = null,
     d_tk_sum_exp: ?*anyopaque = null,
     d_p_attn_split: ?*anyopaque = null,
+    d_sample_wg_max: ?*anyopaque = null,
+    d_sample_cand_ids: ?*anyopaque = null,
+    d_sample_cand_vals: ?*anyopaque = null,
+    d_sample_cand_cnt: ?*anyopaque = null,
+    d_sample_cfg: ?*anyopaque = null,
+    d_sample_out: ?*anyopaque = null,
+    rng_counter: u64 = 0,
 
     h_stage: *HostStaging = undefined,
     kv_slots: [2]KvSlot = .{ .{}, .{} },
     active_slot: u8 = 0,
     aux_slot_allocated: bool = false,
+
+    pub const SampleCfg = extern struct {
+        temp: f32 = 0.7,
+        inv_temp: f32 = 1.0 / 0.7,
+        min_p: f32 = 0.05,
+        top_p: f32 = 0.95,
+        top_k: u32 = 64,
+        repeat_penalty: f32 = 1.0,
+        repeat_last_n: u32 = 64,
+        n_recent: u32 = 0,
+        rng_seed: u64 = 0,
+        rng_counter: u64 = 0,
+        n_drafts: u32 = 0,
+        apply_softcap: u32 = 1,
+        softcap: f32 = 30.0,
+        _pad0: u32 = 0,
+        drafts: [8]u32 = @splat(0),
+        draft_probs: [8]f32 = @splat(1.0),
+        recent_tokens: [64]u32 = @splat(0),
+    };
+
+    pub const SampleOut = extern struct {
+        n_accept: u32 = 0,
+        tokens: [8]u32 = @splat(0),
+    };
 
     pub const HostStaging = struct {
         pos: u32 = 0,
@@ -546,6 +584,8 @@ pub const Engine = struct {
         verify_out_ids: [8]u32 = @splat(0),
         tk_ids: [8 * 64]u32 = @splat(0),
         tk_vals: [8 * 64]f32 = @splat(0),
+        sample_cfg: SampleCfg = .{},
+        sample_out: SampleOut = .{},
     };
 
     pub const KvSlot = struct {
@@ -1410,8 +1450,9 @@ pub const Engine = struct {
         }
     }
 
-    fn captureDecodeGraphTo(self: *Engine, out_graph: *hip.hipGraph_t, out_exec: *hip.hipGraphExec_t) !void {
+    fn captureDecodeGraphTo(self: *Engine, out_graph: *hip.hipGraph_t, out_exec: *hip.hipGraphExec_t, sampled: bool) !void {
         const dim = self.n_embd;
+        if (sampled) try self.ensureSampleScratch();
         try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
 
         // 1. Embedding lookup + tok_norm + compute tau
@@ -1476,8 +1517,10 @@ pub const Engine = struct {
         // Output
         try self.launchMixRmsNorm(blocks.items, self.d_cur, self.output_res_query, self.output_norm, null, null, self.d_cur, null, 1);
         try self.launchGemv(self.output, self.output_type, self.d_cur, self.d_logits, self.n_vocab_unpadded, dim);
-        // Greedy decode: monotonic cap * tanh(x / cap) preserves argmax identically.
-        {
+        if (sampled) {
+            try self.launchGpuSample(self.d_logits, 1);
+        } else {
+            // Greedy decode: monotonic cap * tanh(x / cap) preserves argmax identically.
             var l_arg = self.d_logits;
             var o_arg = self.d_out_id;
             var n_arg = self.n_vocab_unpadded;
@@ -1495,7 +1538,7 @@ pub const Engine = struct {
     }
 
     fn captureDecodeGraph(self: *Engine) !void {
-        try self.captureDecodeGraphTo(&self.decode_graph, &self.decode_graph_exec);
+        try self.captureDecodeGraphTo(&self.decode_graph, &self.decode_graph_exec, false);
     }
 
     pub fn resetState(self: *Engine) !void {
@@ -1558,7 +1601,71 @@ pub const Engine = struct {
         try self.rt.launch(self.k.topk64_softcap_f32, m_rows, 1, 1, 256, 1, 1, 0, self.stream, &args);
     }
 
-    /// Sampled c1 step using n_splits=16 SWA + GPU top-64 + inline softcap + exact sum_exp (516 bytes D2H).
+    fn ensureSampleScratch(self: *Engine) !void {
+        if (self.d_sample_cfg != null) return;
+        self.d_sample_wg_max = try self.rt.alloc(8 * 32 * 4);
+        self.d_sample_cand_ids = try self.rt.alloc(8 * 512 * 4);
+        self.d_sample_cand_vals = try self.rt.alloc(8 * 512 * 4);
+        self.d_sample_cand_cnt = try self.rt.alloc(8 * 4);
+        self.d_sample_cfg = try self.rt.alloc(@sizeOf(SampleCfg));
+        self.d_sample_out = try self.rt.alloc(@sizeOf(SampleOut));
+    }
+
+    fn launchGpuSample(self: *Engine, logits_ptr: ?*anyopaque, m_rows: u32) !void {
+        try self.ensureSampleScratch();
+        var l_arg = logits_ptr;
+        var wg_arg = self.d_sample_wg_max;
+        var cnt_arg = self.d_sample_cand_cnt;
+        var nv_arg = self.n_vocab_unpadded;
+        var p1_args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&wg_arg), @ptrCast(&cnt_arg), @ptrCast(&nv_arg) };
+        try self.rt.launch(self.k.sample_max_pass1_f32, 32, m_rows, 1, 256, 1, 1, 0, self.stream, &p1_args);
+
+        var ids_arg = self.d_sample_cand_ids;
+        var vals_arg = self.d_sample_cand_vals;
+        var cfg_arg = self.d_sample_cfg;
+        var p2_args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&wg_arg), @ptrCast(&ids_arg), @ptrCast(&vals_arg), @ptrCast(&cnt_arg), @ptrCast(&cfg_arg), @ptrCast(&nv_arg) };
+        try self.rt.launch(self.k.sample_filter_pass2_f32, 32, m_rows, 1, 256, 1, 1, 0, self.stream, &p2_args);
+
+        var out_arg = self.d_sample_out;
+        var p3_args = [_]?*anyopaque{ @ptrCast(&ids_arg), @ptrCast(&vals_arg), @ptrCast(&cnt_arg), @ptrCast(&cfg_arg), @ptrCast(&out_arg) };
+        try self.rt.launch(self.k.sample_reduce_pass3_f32, 1, 1, 1, 256, 1, 1, 0, self.stream, &p3_args);
+    }
+
+    pub fn prepareSampleCfg(
+        self: *Engine,
+        params: sampler.SamplerParams,
+        recent_tokens: []const u32,
+        drafts: []const u32,
+        draft_probs: []const f32,
+        apply_softcap: u32,
+        rng_step_stride: u64,
+    ) void {
+        var cfg = &self.h_stage.sample_cfg;
+        cfg.temp = params.temperature;
+        cfg.inv_temp = if (params.temperature > 0.0) 1.0 / @max(params.temperature, 1e-6) else 0.0;
+        cfg.min_p = params.min_p;
+        cfg.top_p = params.top_p;
+        cfg.top_k = params.top_k;
+        cfg.repeat_penalty = params.repeat_penalty;
+        cfg.repeat_last_n = params.repeat_last_n;
+        const win = @min(recent_tokens.len, @min(@as(usize, params.repeat_last_n), 64));
+        cfg.n_recent = @intCast(win);
+        if (win > 0) {
+            @memcpy(cfg.recent_tokens[0..win], recent_tokens[recent_tokens.len - win ..]);
+        }
+        cfg.rng_seed = if (params.seed != 0) params.seed else 0x5EED_CAFE_BABE_1234;
+        cfg.rng_counter = self.rng_counter;
+        self.rng_counter +%= rng_step_stride;
+        cfg.n_drafts = @intCast(@min(drafts.len, 7));
+        cfg.apply_softcap = apply_softcap;
+        cfg.softcap = self.final_logit_softcap;
+        for (0..cfg.n_drafts) |i| {
+            cfg.drafts[i] = drafts[i];
+            cfg.draft_probs[i] = if (i < draft_probs.len) draft_probs[i] else 1.0;
+        }
+    }
+
+    /// Sampled c1 step using n_splits=16 SWA + 3-pass multi-WG GPU sampler inside HIP Graph (8 B D2H).
     pub fn stepTokenSampled(
         self: *Engine,
         tok_id: u32,
@@ -1566,23 +1673,23 @@ pub const Engine = struct {
         recent_tokens: []const u32,
         params: sampler.SamplerParams,
     ) !u32 {
+        _ = samp;
         if (params.temperature <= 0.0 and params.repeat_penalty == 1.0) {
             return self.stepToken(tok_id);
         }
         if (self.decode_graph_exec_sampled == null) {
             self.swa_n_splits = 16;
             defer self.swa_n_splits = 4;
-            try self.captureDecodeGraphTo(&self.decode_graph_sampled, &self.decode_graph_exec_sampled);
+            try self.captureDecodeGraphTo(&self.decode_graph_sampled, &self.decode_graph_exec_sampled, true);
         }
+        self.prepareSampleCfg(params, recent_tokens, &.{}, &.{}, 1, 6);
         self.h_stage.tok_id = tok_id;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_sample_cfg, &self.h_stage.sample_cfg, @sizeOf(SampleCfg), hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &self.h_stage.tok_id, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.decode_graph_exec_sampled, self.stream));
-        try self.runTopK64(self.d_logits, 1, params.temperature, 1);
-        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sum_exp[0], self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sample_out, self.d_sample_out, 8, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
-        return samp.sampleTop64(self.h_stage.tk_ids[0..64], self.h_stage.tk_vals[0..64], self.h_stage.sum_exp[0], recent_tokens, params);
+        return self.h_stage.sample_out.tokens[0];
     }
 
     /// Graphed M=1 step that also captures d_p_taps for DFlash2 re-seeding.
@@ -1594,10 +1701,12 @@ pub const Engine = struct {
         recent_tokens: []const u32,
         params: sampler.SamplerParams,
     ) !u32 {
+        _ = samp;
         const use_samp = (params.temperature > 0.0 or params.repeat_penalty != 1.0);
         const exec_ptr = if (use_samp) &self.verify_graph_execs_sampled[1] else &self.verify_graph_execs[1];
         const graph_ptr = if (use_samp) &self.verify_graphs_sampled[1] else &self.verify_graphs[1];
         if (exec_ptr.* == null) {
+            if (use_samp) try self.ensureSampleScratch();
             self.swa_n_splits = if (use_samp) 16 else 4;
             self.save_conv_ckpts = true;
             defer {
@@ -1605,22 +1714,23 @@ pub const Engine = struct {
                 self.save_conv_ckpts = false;
             }
             try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
-            try self.runBlockBody(1, self.k.gemm_m4_q6_k);
+            try self.runBlockBody(1, self.k.gemm_m4_q6_k, use_samp);
             try hip.check(self.rt.hipStreamEndCapture(self.stream, graph_ptr));
             try hip.check(self.rt.hipGraphInstantiate(exec_ptr, graph_ptr.*, null, null, 0));
         }
         self.h_stage.pos = pos;
         self.h_stage.p_tok_ids[0] = tok_id;
+        if (use_samp) {
+            self.prepareSampleCfg(params, recent_tokens, &.{}, &.{}, 1, 6);
+            try hip.check(self.rt.hipMemcpyAsync(self.d_sample_cfg, &self.h_stage.sample_cfg, @sizeOf(SampleCfg), hip.hipMemcpyHostToDevice, self.stream));
+        }
         try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &self.h_stage.p_tok_ids, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(exec_ptr.*, self.stream));
         if (use_samp) {
-            try self.runTopK64(self.d_p_logits, 1, params.temperature, 1);
-            try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-            try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-            try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sum_exp[0], self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
+            try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sample_out, self.d_sample_out, 8, hip.hipMemcpyDeviceToHost, self.stream));
             try hip.check(self.rt.hipStreamSynchronize(self.stream));
-            return samp.sampleTop64(self.h_stage.tk_ids[0..64], self.h_stage.tk_vals[0..64], self.h_stage.sum_exp[0], recent_tokens, params);
+            return self.h_stage.sample_out.tokens[0];
         } else {
             try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.out_id, self.d_verify_out_ids, 4, hip.hipMemcpyDeviceToHost, self.stream));
             try hip.check(self.rt.hipStreamSynchronize(self.stream));
@@ -2799,7 +2909,7 @@ pub const Engine = struct {
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 
-    fn runBlockBody(self: *Engine, M: u32, gemm_q6_k_m8_fn: hip.hipFunction_t) !void {
+    fn runBlockBody(self: *Engine, M: u32, gemm_q6_k_m8_fn: hip.hipFunction_t, sampled: bool) !void {
         const pk = &self.pk.?;
         const dim = self.n_embd;
         {
@@ -2881,9 +2991,11 @@ pub const Engine = struct {
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&y_arg), @ptrCast(&m_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
             try self.rt.launch(gemm_q6_k_m8_fn, (self.n_vocab_unpadded + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
-        for (0..M) |m| {
-            const row_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_logits.?) + m * self.n_vocab_unpadded * 4);
-            {
+        if (sampled) {
+            try self.launchGpuSample(self.d_p_logits, M);
+        } else {
+            for (0..M) |m| {
+                const row_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_logits.?) + m * self.n_vocab_unpadded * 4);
                 var l_arg = row_ptr;
                 var o_arg: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_verify_out_ids.?) + m * 4);
                 var n_arg = self.n_vocab_unpadded;
@@ -2898,7 +3010,7 @@ pub const Engine = struct {
         if (self.verify_graph_execs[M] == null) {
             self.save_conv_ckpts = true;
             try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
-            try self.runBlockBody(M, gemm_q6_k_m8_fn);
+            try self.runBlockBody(M, gemm_q6_k_m8_fn, false);
             try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graphs[M]));
             try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs[M], self.verify_graphs[M], null, null, 0));
             self.save_conv_ckpts = false;
@@ -2920,7 +3032,7 @@ pub const Engine = struct {
         if (self.verify_graph_execs[M] == null) {
             self.save_conv_ckpts = true;
             try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
-            try self.runBlockBody(M, gemm_q6_k_m8_fn);
+            try self.runBlockBody(M, gemm_q6_k_m8_fn, false);
             try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graphs[M]));
             try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs[M], self.verify_graphs[M], null, null, 0));
             self.save_conv_ckpts = false;
@@ -2941,20 +3053,21 @@ pub const Engine = struct {
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 
-    /// Verify M tokens via HIP Graph (n_splits=16 SWA) and extract top-64 softcapped candidates + exact sum_exp (~2.6 KB D2H).
-    pub fn verifyBlockNGraphTop64(
+    /// Verify M tokens + 3-pass multi-WG GPU sampler + rejection sampling inside HIP Graph (8 B D2H).
+    pub fn verifyBlockNGraphSampled(
         self: *Engine,
         comptime M: u32,
         start_pos: u32,
         tokens: *const [M]u32,
         gemm_q6_k_m8_fn: hip.hipFunction_t,
-        temp: f32,
-        out_ids: []u32,
-        out_vals: []f32,
-        out_sum_exp: []f32,
-    ) !void {
+        params: sampler.SamplerParams,
+        recent_tokens: []const u32,
+        drafts: []const u32,
+        draft_probs: []const f32,
+    ) !sampler.SpecVerifyResult {
         comptime std.debug.assert(M >= 1 and M <= 8);
         if (self.verify_graph_execs_sampled[M] == null) {
+            try self.ensureSampleScratch();
             self.swa_n_splits = 16;
             self.save_conv_ckpts = true;
             defer {
@@ -2962,23 +3075,23 @@ pub const Engine = struct {
                 self.save_conv_ckpts = false;
             }
             try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
-            try self.runBlockBody(M, gemm_q6_k_m8_fn);
+            try self.runBlockBody(M, gemm_q6_k_m8_fn, true);
             try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graphs_sampled[M]));
             try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs_sampled[M], self.verify_graphs_sampled[M], null, null, 0));
         }
+        self.prepareSampleCfg(params, recent_tokens, drafts, draft_probs, 1, @as(u64, drafts.len) + 2);
         self.h_stage.pos = start_pos;
         @memcpy(self.h_stage.p_tok_ids[0..M], tokens);
+        try hip.check(self.rt.hipMemcpyAsync(self.d_sample_cfg, &self.h_stage.sample_cfg, @sizeOf(SampleCfg), hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &self.h_stage.p_tok_ids, M * 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs_sampled[M], self.stream));
-        try self.runTopK64(self.d_p_logits, M, temp, 1);
-        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_ids, self.d_tk_ids, @as(usize, M) * 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_vals, self.d_tk_vals, @as(usize, M) * 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sum_exp, self.d_tk_sum_exp, @as(usize, M) * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sample_out, self.d_sample_out, 8, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
-        @memcpy(out_ids[0 .. @as(usize, M) * 64], self.h_stage.tk_ids[0 .. @as(usize, M) * 64]);
-        @memcpy(out_vals[0 .. @as(usize, M) * 64], self.h_stage.tk_vals[0 .. @as(usize, M) * 64]);
-        @memcpy(out_sum_exp[0..M], self.h_stage.sum_exp[0..M]);
+        return .{
+            .n_accept = self.h_stage.sample_out.n_accept,
+            .next_tok = self.h_stage.sample_out.tokens[0],
+        };
     }
 
     pub fn verifyBlock4Graph(self: *Engine, start_pos: u32, tokens: *const [4]u32, gemm_q6_k_m8_fn: hip.hipFunction_t, out_next_toks: *[4]u32) !void {
