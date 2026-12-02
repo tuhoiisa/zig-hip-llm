@@ -1148,6 +1148,46 @@ void rmsnorm3_m4_f32(const float* __restrict__ x0, const float* __restrict__ w0,
     }
 }
 
+// Batched 3-way RMSNorm + Q8_1 quantization for M <= 8: Grid (3, M, 1), Block (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void rmsnorm3_q8_1_m8_f32(const float* __restrict__ x0, const float* __restrict__ w0, float* __restrict__ y0, block_q8_1_exact* __restrict__ yq0,
+                          const float* __restrict__ x1, const float* __restrict__ w1, float* __restrict__ y1, block_q8_1_exact* __restrict__ yq1,
+                          const float* __restrict__ x2, const float* __restrict__ w2, float* __restrict__ y2, block_q8_1_exact* __restrict__ yq2,
+                          uint32_t dim, float eps) {
+    uint32_t wg = __builtin_amdgcn_workgroup_id_x();
+    uint32_t t = __builtin_amdgcn_workgroup_id_y();
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63;
+
+    uint64_t off = (uint64_t)t * dim;
+    uint64_t qoff = (uint64_t)t * (dim >> 5);
+    const float* xr = ((wg == 0) ? x0 : ((wg == 1) ? x1 : x2)) + off;
+    const float* wr = (wg == 0) ? w0 : ((wg == 1) ? w1 : w2);
+    float* yr = ((wg == 0) ? y0 : ((wg == 1) ? y1 : y2)) + off;
+    block_q8_1_exact* yq = ((wg == 0) ? yq0 : ((wg == 1) ? yq1 : yq2)) + qoff;
+
+    float ss = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 256) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    ss = wave64_sum(ss);
+    if (lane == 0) lds_red[warp] = ss;
+    LDS_BARRIER();
+    if (tid == 0) {
+        lds_red[0] = lds_red[0] + lds_red[1] + lds_red[2] + lds_red[3];
+    }
+    LDS_BARRIER();
+    float scale = 1.0f / __builtin_sqrtf(lds_red[0] / (float)dim + eps);
+    for (uint32_t i = tid; i < dim; i += 256) {
+        float val = xr[i] * scale * wr[i];
+        yr[i] = val;
+        q8_1_store_sub32(val, tid, &yq[i >> 5]);
+    }
+}
+
 // Clip: optional per-element scale, then L2-norm clamp per row of `dim`
 // Grid: (n_rows, 1, 1), Block: (256, 1, 1)
 __attribute__((amdgpu_kernel))

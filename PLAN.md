@@ -115,3 +115,20 @@
   - `zig build-exe -O ReleaseFast src/server.zig` (Windows & `-target x86_64-linux-gnu` Linux) **PASS**.
   - `main.zig` (`65.25 tok/s` median, `14,783 MiB`), `bench_dflash2.zig` (`Code 94.20 tok/s 128/128`, `Boiler 74.66 tok/s 128/128`, `14,298 MiB`), `bench_spec.zig` (`128/128` on `JSON/Code n_max=2`) **PASS**.
   - Live HTTP `/health`, `/v1/models`, `/v1/chat/completions` (`T=0.0` JSON, `T=0.7` SSE), prefix cache hit, adaptive `dflash2 <-> c1` switching, and 15s idle WDDM keep-alive **PASS**.
+
+---
+
+## P0: Critical Correctness, Memory & Server State Fixes — **COMPLETE**
+- **P0.1 Loop Message Bank Ping-Pong (`src/engine.zig`):** Fixed `ip == 12` `b_slot` aliasing across `pass 1`/`pass 2` using 4-slot ping-pong (`slot 2` on even pass, `slot 3` on odd pass, `0` extra VRAM).
+- **P0.2 DFlash2 & Server State (`src/server.zig`, `src/prefix_cache.zig`):** Fixed `injectContext` off-by-1 hole (`n_accept + 1`), separated `committed_tokens` (`== cur_pos`) from `anchor` for `PrefixCache`, added `errdefer` cache invalidation on cancelled streams, capped `preparePrefill` reuse at `min(lcp, new_tokens.len - 1)` for fresh logits/taps, added `StopStringFilter` across streaming/non-streaming `c1` and `dflash2`, and warned/ignored dead `--kv-f16`.
+- **P0.3 SWA-2048 & Aux Slot Isolation (`src/engine.zig`, `src/prefix_cache.zig`, `src/server.zig`):** Doubled Main Slot 0 SWA ring capacity (`1024 -> 2048`, `swa_cap=2048` while keeping `n_swa=1024` attention window), updated rollback guard to `(cached.len - s.len) <= (swa_cap - 1024)`, and added isolated Aux Slot 1 (`2K` Full Q4_0 + `1K` SWA + `conv_hist`) with per-slot HIP Graph arrays so short unrelated title/summary requests never evict Main Slot 0.
+- **P0.4 Kernel, Staging, Sampler, Launcher & Tokenizer Fixes:**
+  - Re-enabled `M=5..8` `Q/K/V/R` `sudot4` via `rmsnorm3_q8_1_m8_f32` (`0` spills) + `gemm_m8_q4_k_qkvr_q8_1`.
+  - Verified `global_inv scope:SCOPE_DEV` in `moe_router_fused32_f32` (`inkling_decode.s`).
+  - Replaced unpinned stack `hipMemcpyAsync` transfers with persistent `hipHostMalloc` `HostStaging` in `Engine` and `DFlash2Draft`.
+  - Fixed `prepareCandidatesTop64` `top_p` normalization against surviving `min_p`/`top_k` mass (`top_p * surv_sum`).
+  - Replaced `page_allocator` log leaks in `src/launcher.zig` with static `[400][512]u8` ring, added `kernels/*.c -> *.hsaco` freshness checks with `-mwavefrontsize64`/`-mno-wavefrontsize64`, `childWaiterThread` crash detection, and `op_mutex` locking.
+  - Implemented `o200k_base` UTF-8 pre-tokenization in `src/tokenizer.zig` (preserving indentation and Turkish UTF-8 `ÇçĞğİıÖöŞşÜü`).
+- **Verified (Gate P0):**
+  - `main.zig` (`64.77 tok/s` median `c1`), `run_niah.zig -- 8192` (`1091.2 tok/s`, `pass=true`, `15,109 MiB`), `bench_dflash2.zig` (`128/128` Code parity, `14,426 MiB`), `tokenizer` round-trip (`Code`, Python indent, Turkish UTF-8 `true`), and 10-turn OpenCode stress test (`4.6K–5.3K` main turns + isolated `Aux Slot 1`, `14,682 MiB < 15,565 MiB`, zero OOB/TDR) **PASS**.
+  - Built `zig-out/server.exe`, `zig-out/launcher.exe`, and `zig-out/server-linux` (`x86_64-linux-gnu`) **PASS**.

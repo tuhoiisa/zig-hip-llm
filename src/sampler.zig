@@ -335,14 +335,17 @@ pub const Sampler = struct {
             cands = cands[0..params.top_k];
         }
         if (params.top_p > 0.0 and params.top_p < 1.0) {
+            var surv_sum: f32 = 0.0;
+            for (cands) |c| surv_sum += c.prob;
+            const cutoff = params.top_p * surv_sum;
             var cum: f32 = 0.0;
             var keep: usize = 0;
             for (cands, 0..) |c, idx| {
                 cum += c.prob;
                 keep = idx + 1;
-                if (cum >= params.top_p) break;
+                if (cum >= cutoff) break;
             }
-            cands = cands[0..keep];
+            cands = cands[0..@max(keep, 1)];
         }
 
         var sum: f32 = 0.0;

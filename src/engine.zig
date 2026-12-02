@@ -99,6 +99,7 @@ pub const Kernels = struct {
     rmsnorm3_f32: hip.hipFunction_t,
     rmsnorm3_q8_1_f32: hip.hipFunction_t,
     rmsnorm3_m4_f32: hip.hipFunction_t,
+    rmsnorm3_q8_1_m8_f32: hip.hipFunction_t,
     clip_l2_f32: hip.hipFunction_t,
     mix_attn_f32: hip.hipFunction_t,
     mix_attn_fused_f32: hip.hipFunction_t,
@@ -180,6 +181,7 @@ pub const Kernels = struct {
             .rmsnorm3_f32 = try getF(rt, hmod, "rmsnorm3_f32"),
             .rmsnorm3_q8_1_f32 = try getF(rt, hmod, "rmsnorm3_q8_1_f32"),
             .rmsnorm3_m4_f32 = try getF(rt, hmod, "rmsnorm3_m4_f32"),
+            .rmsnorm3_q8_1_m8_f32 = try getF(rt, hmod, "rmsnorm3_q8_1_m8_f32"),
             .clip_l2_f32 = try getF(rt, hmod, "clip_l2_f32"),
             .mix_attn_f32 = try getF(rt, hmod, "mix_attn_f32"),
             .mix_attn_fused_f32 = try getF(rt, hmod, "mix_attn_fused_f32"),
@@ -377,6 +379,7 @@ pub const Engine = struct {
     n_rel: u32 = 16,
     n_rel_extent: u32 = 1024,
     n_swa: u32 = 1024,
+    swa_cap: u32 = 2048,
     n_vocab_padded: u32 = 201024,
     n_vocab_unpadded: u32 = 200058,
     n_phys: u32 = 24,
@@ -529,6 +532,38 @@ pub const Engine = struct {
     d_tk_sum_exp: ?*anyopaque = null,
     d_p_attn_split: ?*anyopaque = null,
 
+    h_stage: *HostStaging = undefined,
+    kv_slots: [2]KvSlot = .{ .{}, .{} },
+    active_slot: u8 = 0,
+    aux_slot_allocated: bool = false,
+
+    pub const HostStaging = struct {
+        pos: u32 = 0,
+        tok_id: u32 = 0,
+        out_id: u32 = 0,
+        sum_exp: [8]f32 = @splat(0),
+        p_tok_ids: [512]u32 = @splat(0),
+        verify_out_ids: [8]u32 = @splat(0),
+        tk_ids: [8 * 64]u32 = @splat(0),
+        tk_vals: [8 * 64]f32 = @splat(0),
+    };
+
+    pub const KvSlot = struct {
+        k_caches: [MAX_LOGICAL_LAYERS]?*anyopaque = @splat(null),
+        v_caches: [MAX_LOGICAL_LAYERS]?*anyopaque = @splat(null),
+        conv_hist: [MAX_LOGICAL_LAYERS]?*anyopaque = @splat(null),
+        full_ctx_cap: u32 = 0,
+        swa_cap: u32 = 1024,
+        decode_graph: hip.hipGraph_t = null,
+        decode_graph_exec: hip.hipGraphExec_t = null,
+        decode_graph_sampled: hip.hipGraph_t = null,
+        decode_graph_exec_sampled: hip.hipGraphExec_t = null,
+        verify_graphs: [9]hip.hipGraph_t = @splat(null),
+        verify_graph_execs: [9]hip.hipGraphExec_t = @splat(null),
+        verify_graphs_sampled: [9]hip.hipGraph_t = @splat(null),
+        verify_graph_execs_sampled: [9]hip.hipGraphExec_t = @splat(null),
+    };
+
     pub fn init(alloc: std.mem.Allocator, model_path: [*:0]const u8, hsaco_path: [*:0]const u8, full_ctx_cap: u32) !Engine {
         var rt = try hip.HipRuntime.init();
         errdefer rt.deinit();
@@ -567,7 +602,7 @@ pub const Engine = struct {
         for (0..MAX_LOGICAL_LAYERS) |slot| {
             const phys = if (slot < eng.n_phys) slot else eng.core_start + (slot - eng.n_phys) % (eng.core_end - eng.core_start);
             const is_swa = eng.is_swa[phys];
-            const cap = if (is_swa) eng.n_swa else eng.full_ctx_cap;
+            const cap = if (is_swa) eng.swa_cap else eng.full_ctx_cap;
             // SWA uses FP16 (2 B/elem), Full-Attention uses Q4_0 (18 B per 32 elems = 0.5625 B/elem)
             const kv_bytes = if (is_swa) @as(usize, cap) * kv_dim * 2 else @as(usize, cap) * (kv_dim / 32) * 18;
             eng.k_caches[slot] = try eng.rt.alloc(kv_bytes);
@@ -633,8 +668,76 @@ pub const Engine = struct {
         eng.d_ffn_post = try eng.rt.alloc(eng.n_embd * 4);
         eng.d_logits = try eng.rt.alloc(eng.n_vocab_padded * 4);
 
+        var h_stage_ptr: ?*anyopaque = null;
+        try hip.check(eng.rt.hipHostMalloc(&h_stage_ptr, @sizeOf(HostStaging), hip.hipHostMallocPortable | hip.hipHostMallocMapped));
+        eng.h_stage = @ptrCast(@alignCast(h_stage_ptr.?));
+        eng.h_stage.* = .{};
+
         try eng.captureDecodeGraph();
         return eng;
+    }
+
+    pub fn hasAuxSlot(self: *const Engine) bool {
+        return self.aux_slot_allocated;
+    }
+
+    pub fn initAuxSlot(self: *Engine) !void {
+        if (self.aux_slot_allocated) return;
+        const kv_dim = self.n_head_kv * self.head_dim;
+        const conv_bytes: usize = (2 * kv_dim + 2 * self.n_embd) * 3 * 4;
+        var s = &self.kv_slots[1];
+        s.full_ctx_cap = 2048;
+        s.swa_cap = 1024;
+        for (0..MAX_LOGICAL_LAYERS) |slot| {
+            const phys = if (slot < self.n_phys) slot else self.core_start + (slot - self.n_phys) % (self.core_end - self.core_start);
+            const is_swa = self.is_swa[phys];
+            const cap = if (is_swa) s.swa_cap else s.full_ctx_cap;
+            const kv_bytes = if (is_swa) @as(usize, cap) * kv_dim * 2 else @as(usize, cap) * (kv_dim / 32) * 18;
+            s.k_caches[slot] = try self.rt.alloc(kv_bytes);
+            s.v_caches[slot] = try self.rt.alloc(kv_bytes);
+            try hip.check(self.rt.hipMemset(s.k_caches[slot], 0, kv_bytes));
+            try hip.check(self.rt.hipMemset(s.v_caches[slot], 0, kv_bytes));
+            s.conv_hist[slot] = try self.rt.alloc(conv_bytes);
+            try hip.check(self.rt.hipMemset(s.conv_hist[slot], 0, conv_bytes));
+        }
+        self.aux_slot_allocated = true;
+    }
+
+    pub fn switchSlot(self: *Engine, slot_idx: u8) !void {
+        if (slot_idx >= 2) return error.InvalidSlot;
+        if (slot_idx == 1 and !self.aux_slot_allocated) return error.AuxSlotNotAllocated;
+        if (slot_idx == self.active_slot) return;
+
+        var cur = &self.kv_slots[self.active_slot];
+        cur.k_caches = self.k_caches;
+        cur.v_caches = self.v_caches;
+        cur.conv_hist = self.conv_hist;
+        cur.full_ctx_cap = self.full_ctx_cap;
+        cur.swa_cap = self.swa_cap;
+        cur.decode_graph = self.decode_graph;
+        cur.decode_graph_exec = self.decode_graph_exec;
+        cur.decode_graph_sampled = self.decode_graph_sampled;
+        cur.decode_graph_exec_sampled = self.decode_graph_exec_sampled;
+        cur.verify_graphs = self.verify_graphs;
+        cur.verify_graph_execs = self.verify_graph_execs;
+        cur.verify_graphs_sampled = self.verify_graphs_sampled;
+        cur.verify_graph_execs_sampled = self.verify_graph_execs_sampled;
+
+        const next = &self.kv_slots[slot_idx];
+        self.k_caches = next.k_caches;
+        self.v_caches = next.v_caches;
+        self.conv_hist = next.conv_hist;
+        self.full_ctx_cap = next.full_ctx_cap;
+        self.swa_cap = next.swa_cap;
+        self.decode_graph = next.decode_graph;
+        self.decode_graph_exec = next.decode_graph_exec;
+        self.decode_graph_sampled = next.decode_graph_sampled;
+        self.decode_graph_exec_sampled = next.decode_graph_exec_sampled;
+        self.verify_graphs = next.verify_graphs;
+        self.verify_graph_execs = next.verify_graph_execs;
+        self.verify_graphs_sampled = next.verify_graphs_sampled;
+        self.verify_graph_execs_sampled = next.verify_graph_execs_sampled;
+        self.active_slot = slot_idx;
     }
 
     fn uploadTensor(self: *Engine, gf: *const gguf.GgufFile, name: []const u8, out_type: ?*gguf.GgmlType) !?*anyopaque {
@@ -1096,7 +1199,7 @@ pub const Engine = struct {
         }
 
         // Fused Clip Q, K, R (with tau_ptr for full-attn), RMSNorm V, and FP16 KV store (when SWA)
-        const cap: u32 = if (swa) self.n_swa else self.full_ctx_cap;
+        const cap: u32 = if (swa) self.swa_cap else self.full_ctx_cap;
         const tau_ptr: ?*anyopaque = if (swa) null else self.d_tau;
         {
             var q_arg = self.d_q;
@@ -1217,7 +1320,8 @@ pub const Engine = struct {
         // Residual stream or push block (fuse residual add into shortconv_decode_f32!)
         // Write directly into d_ffn_inp so in_cur is preserved as residual and no D2D copy is needed.
         if (ip % self.attn_res_block_size == 0) {
-            const b_slot = blocks.items.len;
+            const pass_idx: usize = if (slot < self.n_phys) 0 else 1 + (slot - self.n_phys) / (self.core_end - self.core_start);
+            const b_slot: usize = if (ip == 12) (if (pass_idx % 2 == 0) 2 else 3) else blocks.items.len;
             try self.launchRmsNorm(in_cur, null, self.d_normed_blocks[b_slot], 1, dim);
             try blocks.append(self.alloc, self.d_normed_blocks[b_slot]);
             try self.launchShortConv(self.d_attn_proj, lw.attn_post_conv, null, hist_ao, null, self.d_ffn_inp, dim, 1);
@@ -1400,25 +1504,25 @@ pub const Engine = struct {
         for (0..MAX_LOGICAL_LAYERS) |slot| {
             try hip.check(self.rt.hipMemsetAsync(self.conv_hist[slot], 0, conv_bytes, self.stream));
         }
-        var zero: u32 = 0;
-        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &zero, 4, hip.hipMemcpyHostToDevice, self.stream));
+        self.h_stage.pos = 0;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 
     pub fn setPos(self: *Engine, pos: u32) !void {
-        var p = pos;
-        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &p, 4, hip.hipMemcpyHostToDevice, self.stream));
+        self.h_stage.pos = pos;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
     }
 
     pub fn stepToken(self: *Engine, tok_id: u32) !u32 {
-        var tid = tok_id;
-        try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &tid, 4, hip.hipMemcpyHostToDevice, self.stream));
+        if (self.decode_graph_exec == null) try self.captureDecodeGraph();
+        self.h_stage.tok_id = tok_id;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &self.h_stage.tok_id, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.decode_graph_exec, self.stream));
-        var next_id: u32 = 0;
-        try hip.check(self.rt.hipMemcpyAsync(&next_id, self.d_out_id, 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.out_id, self.d_out_id, 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
-        return next_id;
+        return self.h_stage.out_id;
     }
 
     fn ensureTopKScratch(self: *Engine) !void {
@@ -1470,18 +1574,15 @@ pub const Engine = struct {
             defer self.swa_n_splits = 4;
             try self.captureDecodeGraphTo(&self.decode_graph_sampled, &self.decode_graph_exec_sampled);
         }
-        var tid = tok_id;
-        try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &tid, 4, hip.hipMemcpyHostToDevice, self.stream));
+        self.h_stage.tok_id = tok_id;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &self.h_stage.tok_id, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.decode_graph_exec_sampled, self.stream));
         try self.runTopK64(self.d_logits, 1, params.temperature, 1);
-        var ids: [64]u32 = undefined;
-        var vals: [64]f32 = undefined;
-        var sum_exp: f32 = 1.0;
-        try hip.check(self.rt.hipMemcpyAsync(&ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(&vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(&sum_exp, self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sum_exp[0], self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
-        return samp.sampleTop64(&ids, &vals, sum_exp, recent_tokens, params);
+        return samp.sampleTop64(self.h_stage.tk_ids[0..64], self.h_stage.tk_vals[0..64], self.h_stage.sum_exp[0], recent_tokens, params);
     }
 
     /// Graphed M=1 step that also captures d_p_taps for DFlash2 re-seeding.
@@ -1508,26 +1609,22 @@ pub const Engine = struct {
             try hip.check(self.rt.hipStreamEndCapture(self.stream, graph_ptr));
             try hip.check(self.rt.hipGraphInstantiate(exec_ptr, graph_ptr.*, null, null, 0));
         }
-        var pos_mut = pos;
-        var tid = tok_id;
-        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &tid, 4, hip.hipMemcpyHostToDevice, self.stream));
+        self.h_stage.pos = pos;
+        self.h_stage.p_tok_ids[0] = tok_id;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &self.h_stage.p_tok_ids, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(exec_ptr.*, self.stream));
         if (use_samp) {
             try self.runTopK64(self.d_p_logits, 1, params.temperature, 1);
-            var ids: [64]u32 = undefined;
-            var vals: [64]f32 = undefined;
-            var sum_exp: f32 = 1.0;
-            try hip.check(self.rt.hipMemcpyAsync(&ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-            try hip.check(self.rt.hipMemcpyAsync(&vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-            try hip.check(self.rt.hipMemcpyAsync(&sum_exp, self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
+            try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+            try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+            try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sum_exp[0], self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
             try hip.check(self.rt.hipStreamSynchronize(self.stream));
-            return samp.sampleTop64(&ids, &vals, sum_exp, recent_tokens, params);
+            return samp.sampleTop64(self.h_stage.tk_ids[0..64], self.h_stage.tk_vals[0..64], self.h_stage.sum_exp[0], recent_tokens, params);
         } else {
-            var next_id: u32 = 0;
-            try hip.check(self.rt.hipMemcpyAsync(&next_id, self.d_verify_out_ids, 4, hip.hipMemcpyDeviceToHost, self.stream));
+            try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.out_id, self.d_verify_out_ids, 4, hip.hipMemcpyDeviceToHost, self.stream));
             try hip.check(self.rt.hipStreamSynchronize(self.stream));
-            return next_id;
+            return self.h_stage.out_id;
         }
     }
 
@@ -1538,14 +1635,11 @@ pub const Engine = struct {
         params: sampler.SamplerParams,
     ) !u32 {
         try self.runTopK64(self.d_logits, 1, params.temperature, 0);
-        var ids: [64]u32 = undefined;
-        var vals: [64]f32 = undefined;
-        var sum_exp: f32 = 1.0;
-        try hip.check(self.rt.hipMemcpyAsync(&ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(&vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(&sum_exp, self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sum_exp[0], self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
-        return samp.sampleTop64(&ids, &vals, sum_exp, recent_tokens, params);
+        return samp.sampleTop64(self.h_stage.tk_ids[0..64], self.h_stage.tk_vals[0..64], self.h_stage.sum_exp[0], recent_tokens, params);
     }
 
     pub fn samplePrefillRowTop64(
@@ -1557,14 +1651,11 @@ pub const Engine = struct {
     ) !u32 {
         const row_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_logits.?) + row_idx * self.n_vocab_unpadded * 4);
         try self.runTopK64(row_ptr, 1, params.temperature, 0);
-        var ids: [64]u32 = undefined;
-        var vals: [64]f32 = undefined;
-        var sum_exp: f32 = 1.0;
-        try hip.check(self.rt.hipMemcpyAsync(&ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(&vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(&sum_exp, self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_ids, self.d_tk_ids, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_vals, self.d_tk_vals, 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sum_exp[0], self.d_tk_sum_exp, 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
-        return samp.sampleTop64(&ids, &vals, sum_exp, recent_tokens, params);
+        return samp.sampleTop64(self.h_stage.tk_ids[0..64], self.h_stage.tk_vals[0..64], self.h_stage.sum_exp[0], recent_tokens, params);
     }
 
     pub fn copyPrefillLogitsRow(self: *Engine, row_idx: usize, dst: []f32) !void {
@@ -1898,30 +1989,51 @@ pub const Engine = struct {
         const use_m8_q8_1 = (M > 4 and M <= 8);
         if (swa) {
             if (use_m8_q8_1) {
-                var x_a = inp_q; var w_a = lw.attn_norm; var y_a = self.d_p_inp_q; var yq_a = self.d_p_q8_q;
-                var d_a = dim; var eps_a = self.rms_eps;
-                var args = [_]?*anyopaque{ @ptrCast(&x_a), @ptrCast(&w_a), @ptrCast(&y_a), @ptrCast(&yq_a), @ptrCast(&d_a), @ptrCast(&eps_a) };
-                try self.rt.launch(self.k.rmsnorm_q8_1_m8_f32, M, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                if (lp != null) {
+                    var x0 = inp_q; var w0 = lw.attn_norm; var y0 = self.d_p_inp_q; var yq0 = self.d_p_q8_q;
+                    var x1 = inp_k; var w1 = lw.attn_norm; var y1 = self.d_p_inp_k; var yq1 = self.d_p_q8_k;
+                    var x2 = inp_v; var w2 = lw.attn_norm; var y2 = self.d_p_inp_v; var yq2 = self.d_p_q8_v;
+                    var d_arg = dim; var eps_arg = self.rms_eps;
+                    var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&yq0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&yq1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&yq2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+                    try self.rt.launch(self.k.rmsnorm3_q8_1_m8_f32, 3, M, 1, 256, 1, 1, 0, self.stream, &args);
+                    inp_q = self.d_p_inp_q;
+                    inp_k = self.d_p_inp_k;
+                    inp_v = self.d_p_inp_v;
+                } else {
+                    var x_a = inp_q; var w_a = lw.attn_norm; var y_a = self.d_p_inp_q; var yq_a = self.d_p_q8_q;
+                    var d_a = dim; var eps_a = self.rms_eps;
+                    var args = [_]?*anyopaque{ @ptrCast(&x_a), @ptrCast(&w_a), @ptrCast(&y_a), @ptrCast(&yq_a), @ptrCast(&d_a), @ptrCast(&eps_a) };
+                    try self.rt.launch(self.k.rmsnorm_q8_1_m8_f32, M, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                    inp_q = self.d_p_inp_q;
+                    inp_k = self.d_p_inp_q;
+                    inp_v = self.d_p_inp_q;
+                }
             } else {
                 try self.launchRmsNorm(inp_q, lw.attn_norm, self.d_p_inp_q, M, dim);
-            }
-            inp_q = self.d_p_inp_q;
-            if (lp != null) {
-                try self.launchRmsNorm(inp_k, lw.attn_norm, self.d_p_inp_k, M, dim);
-                try self.launchRmsNorm(inp_v, lw.attn_norm, self.d_p_inp_v, M, dim);
-                inp_k = self.d_p_inp_k;
-                inp_v = self.d_p_inp_v;
-            } else {
-                inp_k = self.d_p_inp_q;
-                inp_v = self.d_p_inp_q;
+                inp_q = self.d_p_inp_q;
+                if (lp != null) {
+                    try self.launchRmsNorm(inp_k, lw.attn_norm, self.d_p_inp_k, M, dim);
+                    try self.launchRmsNorm(inp_v, lw.attn_norm, self.d_p_inp_v, M, dim);
+                    inp_k = self.d_p_inp_k;
+                    inp_v = self.d_p_inp_v;
+                } else {
+                    inp_k = self.d_p_inp_q;
+                    inp_v = self.d_p_inp_q;
+                }
             }
         } else if (M <= 8) {
             var x0 = inp_q; var w0 = lw.attn_q_inp_norm; var y0 = self.d_p_inp_q;
             var x1 = inp_k; var w1 = lw.attn_k_inp_norm; var y1 = self.d_p_inp_k;
             var x2 = inp_v; var w2 = lw.attn_v_inp_norm; var y2 = self.d_p_inp_v;
             var d_arg = dim; var eps_arg = self.rms_eps;
-            var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
-            try self.rt.launch(self.k.rmsnorm3_m4_f32, 3, M, 1, 256, 1, 1, 0, self.stream, &args);
+            if (use_m8_q8_1) {
+                var yq0 = self.d_p_q8_q; var yq1 = self.d_p_q8_k; var yq2 = self.d_p_q8_v;
+                var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&yq0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&yq1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&yq2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+                try self.rt.launch(self.k.rmsnorm3_q8_1_m8_f32, 3, M, 1, 256, 1, 1, 0, self.stream, &args);
+            } else {
+                var args = [_]?*anyopaque{ @ptrCast(&x0), @ptrCast(&w0), @ptrCast(&y0), @ptrCast(&x1), @ptrCast(&w1), @ptrCast(&y1), @ptrCast(&x2), @ptrCast(&w2), @ptrCast(&y2), @ptrCast(&d_arg), @ptrCast(&eps_arg) };
+                try self.rt.launch(self.k.rmsnorm3_m4_f32, 3, M, 1, 256, 1, 1, 0, self.stream, &args);
+            }
             inp_q = self.d_p_inp_q;
             inp_k = self.d_p_inp_k;
             inp_v = self.d_p_inp_v;
@@ -1937,22 +2049,15 @@ pub const Engine = struct {
         // Wave32 WMMA GEMMs (or horizontal M<=4 GEMVs) for Q, K, V, R, sinks, gate
         const r_dim = self.n_head * self.n_rel;
         const did_qkvr = (M <= 8 and lw.wq_type == .Q4_K and lw.wk_type == .Q4_K and lw.wv_type == .Q4_K and lw.attn_rel_type == .Q4_K);
-        if (use_m8_q8_1 and !swa) {
-            var x_arg = inp_q;
-            var y_arg = self.d_p_q8_q;
-            var n_arg: u32 = M * dim;
-            var args = [_]?*anyopaque{ @ptrCast(&x_arg), @ptrCast(&y_arg), @ptrCast(&n_arg) };
-            try self.rt.launch(self.k.quantize_q8_1_f32, (n_arg / 32 + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
-        }
         if (did_qkvr) {
             var wq_a = lw.wq; var wk_a = lw.wk; var wv_a = lw.wv; var wr_a = lw.attn_rel;
             var yq_a = self.d_p_q; var yk_a = self.d_p_k; var yv_a = self.d_p_v; var yr_a = self.d_p_r;
             var m_a = M; var qd_a = q_dim; var kvd_a = kv_dim; var rd_a = r_dim; var id_a = dim;
             const tot_rows = q_dim + 2 * kv_dim + r_dim;
-            if (false and use_m8_q8_1) {
+            if (use_m8_q8_1) {
                 var xq_a = self.d_p_q8_q;
-                var xk_a = if (swa) self.d_p_q8_q else self.d_p_q8_k;
-                var xv_a = if (swa) self.d_p_q8_q else self.d_p_q8_v;
+                var xk_a = if (swa and lp == null) self.d_p_q8_q else self.d_p_q8_k;
+                var xv_a = if (swa and lp == null) self.d_p_q8_q else self.d_p_q8_v;
                 var args = [_]?*anyopaque{
                     @ptrCast(&wq_a), @ptrCast(&wk_a), @ptrCast(&wv_a), @ptrCast(&wr_a),
                     @ptrCast(&xq_a), @ptrCast(&xk_a), @ptrCast(&xv_a),
@@ -2111,7 +2216,7 @@ pub const Engine = struct {
         }
 
         // Batched KV Store
-        const cap: u32 = if (swa) self.n_swa else self.full_ctx_cap;
+        const cap: u32 = if (swa) self.swa_cap else self.full_ctx_cap;
         if (!swa and self.kv_q4rot) {
             var q_arg = self.d_p_q;
             var nq_arg = M * self.n_head;
@@ -2252,7 +2357,8 @@ pub const Engine = struct {
         }
 
         if (ip % self.attn_res_block_size == 0) {
-            const b_slot = blocks.items.len;
+            const pass_idx: usize = if (slot < self.n_phys) 0 else 1 + (slot - self.n_phys) / (self.core_end - self.core_start);
+            const b_slot: usize = if (ip == 12) (if (pass_idx % 2 == 0) 2 else 3) else blocks.items.len;
             try self.launchRmsNorm(in_cur, null, self.d_p_normed_blocks[b_slot], M, dim);
             try blocks.append(self.alloc, self.d_p_normed_blocks[b_slot]);
             var c_arg = self.d_p_attn_proj;
@@ -2454,9 +2560,12 @@ pub const Engine = struct {
         while (pos < tokens.len) {
             const M: u32 = @intCast(@min(512, tokens.len - pos));
             const chunk = tokens[pos .. pos + M];
+            if (pos > 0) try hip.check(self.rt.hipStreamSynchronize(self.stream));
             const abs_pos: u32 = start_pos + pos;
-            try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &abs_pos, 4, hip.hipMemcpyHostToDevice, self.stream));
-            try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, chunk.ptr, M * 4, hip.hipMemcpyHostToDevice, self.stream));
+            self.h_stage.pos = abs_pos;
+            @memcpy(self.h_stage.p_tok_ids[0..M], chunk);
+            try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
+            try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &self.h_stage.p_tok_ids, M * 4, hip.hipMemcpyHostToDevice, self.stream));
 
             {
                 var e_arg = self.tok_embd;
@@ -2532,13 +2641,15 @@ pub const Engine = struct {
                     var args = [_]?*anyopaque{ @ptrCast(&l_arg), @ptrCast(&o_arg), @ptrCast(&n_arg) };
                     try self.rt.launch(self.k.argmax_f32, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
                 }
-                try hip.check(self.rt.hipMemcpyAsync(&last_next_tok, self.d_out_id, 4, hip.hipMemcpyDeviceToHost, self.stream));
+                try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.out_id, self.d_out_id, 4, hip.hipMemcpyDeviceToHost, self.stream));
             }
         }
 
         // Update d_pos = start_pos + tokens.len for subsequent decode steps
-        var end_pos: u32 = start_pos + @as(u32, @intCast(tokens.len));
-        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &end_pos, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        if (tokens.len > 0) last_next_tok = self.h_stage.out_id;
+        self.h_stage.pos = start_pos + @as(u32, @intCast(tokens.len));
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
         return last_next_tok;
     }
@@ -2581,9 +2692,10 @@ pub const Engine = struct {
         const M: u32 = @intCast(tokens.len);
         std.debug.assert(M >= 1 and M <= 8);
 
-        var pos_mut = start_pos;
-        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens.ptr, M * 4, hip.hipMemcpyHostToDevice, self.stream));
+        self.h_stage.pos = start_pos;
+        @memcpy(self.h_stage.p_tok_ids[0..M], tokens);
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &self.h_stage.p_tok_ids, M * 4, hip.hipMemcpyHostToDevice, self.stream));
         {
             var e_arg = self.tok_embd;
             var id_arg = self.d_p_tok_ids;
@@ -2791,12 +2903,14 @@ pub const Engine = struct {
             try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs[M], self.verify_graphs[M], null, null, 0));
             self.save_conv_ckpts = false;
         }
-        var pos_mut = start_pos;
-        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, M * 4, hip.hipMemcpyHostToDevice, self.stream));
+        self.h_stage.pos = start_pos;
+        @memcpy(self.h_stage.p_tok_ids[0..M], tokens);
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &self.h_stage.p_tok_ids, M * 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs[M], self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(out_next_toks, self.d_verify_out_ids, M * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.verify_out_ids, self.d_verify_out_ids, M * 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        @memcpy(out_next_toks, self.h_stage.verify_out_ids[0..M]);
     }
 
     /// Verify M tokens via HIP Graph and return softcapped logits [M * n_vocab_unpadded] for rejection sampling.
@@ -2811,9 +2925,10 @@ pub const Engine = struct {
             try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs[M], self.verify_graphs[M], null, null, 0));
             self.save_conv_ckpts = false;
         }
-        var pos_mut = start_pos;
-        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, M * 4, hip.hipMemcpyHostToDevice, self.stream));
+        self.h_stage.pos = start_pos;
+        @memcpy(self.h_stage.p_tok_ids[0..M], tokens);
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &self.h_stage.p_tok_ids, M * 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs[M], self.stream));
         for (0..M) |m| {
             var row_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_p_logits.?) + m * self.n_vocab_unpadded * 4);
@@ -2851,15 +2966,19 @@ pub const Engine = struct {
             try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graphs_sampled[M]));
             try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs_sampled[M], self.verify_graphs_sampled[M], null, null, 0));
         }
-        var pos_mut = start_pos;
-        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, tokens, M * 4, hip.hipMemcpyHostToDevice, self.stream));
+        self.h_stage.pos = start_pos;
+        @memcpy(self.h_stage.p_tok_ids[0..M], tokens);
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &self.h_stage.p_tok_ids, M * 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs_sampled[M], self.stream));
         try self.runTopK64(self.d_p_logits, M, temp, 1);
-        try hip.check(self.rt.hipMemcpyAsync(out_ids.ptr, self.d_tk_ids, @as(usize, M) * 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(out_vals.ptr, self.d_tk_vals, @as(usize, M) * 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipMemcpyAsync(out_sum_exp.ptr, self.d_tk_sum_exp, @as(usize, M) * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_ids, self.d_tk_ids, @as(usize, M) * 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.tk_vals, self.d_tk_vals, @as(usize, M) * 64 * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sum_exp, self.d_tk_sum_exp, @as(usize, M) * 4, hip.hipMemcpyDeviceToHost, self.stream));
         try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        @memcpy(out_ids[0 .. @as(usize, M) * 64], self.h_stage.tk_ids[0 .. @as(usize, M) * 64]);
+        @memcpy(out_vals[0 .. @as(usize, M) * 64], self.h_stage.tk_vals[0 .. @as(usize, M) * 64]);
+        @memcpy(out_sum_exp[0..M], self.h_stage.sum_exp[0..M]);
     }
 
     pub fn verifyBlock4Graph(self: *Engine, start_pos: u32, tokens: *const [4]u32, gemm_q6_k_m8_fn: hip.hipFunction_t, out_next_toks: *[4]u32) !void {

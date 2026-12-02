@@ -121,41 +121,164 @@ pub const Tokenizer = struct {
         return false;
     }
 
+    const Cp = struct { val: u21, len: usize };
+
+    fn nextCp(text: []const u8, i: usize) Cp {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch return .{ .val = text[i], .len = 1 };
+        if (i + seq_len > text.len) return .{ .val = text[i], .len = 1 };
+        const val = std.unicode.utf8Decode(text[i .. i + seq_len]) catch return .{ .val = text[i], .len = 1 };
+        return .{ .val = val, .len = seq_len };
+    }
+
+    fn isSpecialAt(self: *const Tokenizer, text: []const u8, i: usize) ?usize {
+        if (i + 4 <= text.len and text[i] == '<' and text[i + 1] == '|') {
+            const max_end = @min(i + 64, text.len);
+            if (std.mem.indexOf(u8, text[i + 2 .. max_end], "|>")) |rel_close| {
+                const close_end = i + 2 + rel_close + 2;
+                if (self.token_to_id.get(text[i..close_end]) != null) return close_end;
+            }
+        }
+        return null;
+    }
+
+    fn isUnicodeUpper(cp: u21) bool {
+        if (cp >= 'A' and cp <= 'Z') return true;
+        if (cp >= 0xC0 and cp <= 0xD6) return true;
+        if (cp >= 0xD8 and cp <= 0xDE) return true;
+        if (cp >= 0x100 and cp <= 0x17E) return (cp % 2 == 0);
+        if (cp >= 0x0410 and cp <= 0x042F) return true; // Cyrillic upper
+        return false;
+    }
+
+    fn isUnicodeLower(cp: u21) bool {
+        if (cp >= 'a' and cp <= 'z') return true;
+        if (cp >= 0xDF and cp <= 0xF6) return true;
+        if (cp >= 0xF8 and cp <= 0xFF) return true;
+        if (cp >= 0x101 and cp <= 0x17F) return (cp % 2 == 1);
+        if (cp >= 0x0430 and cp <= 0x044F) return true; // Cyrillic lower
+        return false;
+    }
+
+    fn isUnicodeLetter(cp: u21) bool {
+        if (isUnicodeUpper(cp) or isUnicodeLower(cp)) return true;
+        if (cp >= 0xC0 and cp <= 0x02AF and cp != 0xD7 and cp != 0xF7) return true;
+        if (cp >= 0x0370 and cp <= 0x1FFF) return true;
+        if (cp >= 0x4E00 and cp <= 0x9FFF) return true; // CJK
+        if (cp >= 0x3040 and cp <= 0x30FF) return true; // Kana
+        if (cp >= 0xAC00 and cp <= 0xD7AF) return true; // Hangul
+        return false;
+    }
+
+    fn isDigit(cp: u21) bool {
+        return cp >= '0' and cp <= '9';
+    }
+
+    fn isSpace(cp: u21) bool {
+        return cp == ' ' or cp == '\t' or cp == '\r' or cp == '\n' or cp == 0x0B or cp == 0x0C;
+    }
+
+    fn isNewline(cp: u21) bool {
+        return cp == '\r' or cp == '\n';
+    }
+
+    fn matchContraction(text: []const u8, pos: usize) usize {
+        if (pos + 2 > text.len or text[pos] != '\'') return 0;
+        const c1 = std.ascii.toLower(text[pos + 1]);
+        if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') return 2;
+        if (pos + 3 <= text.len) {
+            const c2 = std.ascii.toLower(text[pos + 2]);
+            if ((c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')) return 3;
+        }
+        return 0;
+    }
+
     pub fn encode(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
-        // GPT-2 byte-level BPE encode with atomic <|...|> special-token matching
+        // o200k_base byte-level BPE encode with atomic <|...|> special-token matching
         var out: std.ArrayList(u32) = .empty;
         var i: usize = 0;
         while (i < text.len) {
-            if (i + 4 <= text.len and text[i] == '<' and text[i + 1] == '|') {
-                const max_end = @min(i + 64, text.len);
-                if (std.mem.indexOf(u8, text[i + 2 .. max_end], "|>")) |rel_close| {
-                    const close_end = i + 2 + rel_close + 2;
-                    if (self.token_to_id.get(text[i..close_end])) |sid| {
-                        try out.append(allocator, sid);
-                        i = close_end;
-                        continue;
-                    }
+            if (self.isSpecialAt(text, i)) |close_end| {
+                const sid = self.token_to_id.get(text[i..close_end]).?;
+                try out.append(allocator, sid);
+                i = close_end;
+                continue;
+            }
+
+            const c0 = nextCp(text, i);
+            var end: usize = i + c0.len;
+
+            // Rule 1: [^\r\n\p{L}\p{N}]? + letters (stopping on lower->upper boundary) + optional contraction
+            const starts_with_letter = isUnicodeLetter(c0.val);
+            const has_prefix_then_letter = !starts_with_letter and !isNewline(c0.val) and !isDigit(c0.val) and
+                end < text.len and self.isSpecialAt(text, end) == null and isUnicodeLetter(nextCp(text, end).val);
+
+            if (starts_with_letter or has_prefix_then_letter) {
+                var cur = if (starts_with_letter) i else end;
+                var seen_lower = false;
+                while (cur < text.len) {
+                    if (self.isSpecialAt(text, cur) != null) break;
+                    const cp = nextCp(text, cur);
+                    if (!isUnicodeLetter(cp.val)) break;
+                    if (seen_lower and isUnicodeUpper(cp.val)) break;
+                    if (isUnicodeLower(cp.val)) seen_lower = true;
+                    cur += cp.len;
+                }
+                cur += matchContraction(text, cur);
+                end = cur;
+            } else if (isDigit(c0.val)) {
+                // Rule 2: \p{N}{1,3}
+                var count: usize = 1;
+                while (count < 3 and end < text.len and self.isSpecialAt(text, end) == null) {
+                    const cp = nextCp(text, end);
+                    if (!isDigit(cp.val)) break;
+                    end += cp.len;
+                    count += 1;
+                }
+            } else if ((!isSpace(c0.val) and !isUnicodeLetter(c0.val) and !isDigit(c0.val)) or
+                (c0.val == ' ' and end < text.len and self.isSpecialAt(text, end) == null and
+                !isSpace(nextCp(text, end).val) and !isUnicodeLetter(nextCp(text, end).val) and !isDigit(nextCp(text, end).val)))
+            {
+                // Rule 3:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+                var cur = if (c0.val == ' ') end else i;
+                while (cur < text.len) {
+                    if (self.isSpecialAt(text, cur) != null) break;
+                    const cp = nextCp(text, cur);
+                    if (isSpace(cp.val) or isUnicodeLetter(cp.val) or isDigit(cp.val)) break;
+                    cur += cp.len;
+                }
+                while (cur < text.len) {
+                    if (self.isSpecialAt(text, cur) != null) break;
+                    const b = text[cur];
+                    if (b == '\r' or b == '\n' or b == '/') {
+                        cur += 1;
+                    } else break;
+                }
+                end = cur;
+            } else if (isSpace(c0.val)) {
+                // Rule 4: \s*[\r\n]+ | \s+(?!\S) | \s+
+                var cur = i;
+                var last_nl_end: ?usize = null;
+                while (cur < text.len) {
+                    if (self.isSpecialAt(text, cur) != null) break;
+                    const cp = nextCp(text, cur);
+                    if (!isSpace(cp.val)) break;
+                    cur += cp.len;
+                    if (isNewline(cp.val)) last_nl_end = cur;
+                }
+                if (last_nl_end) |nl_end| {
+                    end = nl_end;
+                } else if (cur < text.len and self.isSpecialAt(text, cur) == null and cur > i + c0.len) {
+                    // \s+(?!\S): leave last space before non-whitespace
+                    end = cur - 1;
+                } else {
+                    end = cur;
                 }
             }
-            // Split into chunks: optional leading space + word/non-space, or single newline/punct
-            var end = i + 1;
-            if (text[i] == ' ' and end < text.len and text[end] != ' ' and text[end] != '\n' and !(end + 1 < text.len and text[end] == '<' and text[end + 1] == '|')) {
-                end += 1;
-                while (end < text.len and isWordChar(text[end])) : (end += 1) {}
-            } else if (isWordChar(text[i])) {
-                while (end < text.len and isWordChar(text[end])) : (end += 1) {}
-            } else if (text[i] >= 0x80) {
-                const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-                end = @min(i + seq_len, text.len);
-            }
+
             try self.encodeChunk(allocator, text[i..end], &out);
             i = end;
         }
         return out.toOwnedSlice(allocator);
-    }
-
-    fn isWordChar(c: u8) bool {
-        return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
     }
 
     fn encodeChunk(self: *const Tokenizer, allocator: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {

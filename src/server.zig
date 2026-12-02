@@ -269,6 +269,95 @@ fn sendSseFinish(bw: *std.http.BodyWriter, model_name: []const u8, reason: []con
     try bw.end();
 }
 
+const StopStringFilter = struct {
+    stop_strings: []const []const u8,
+    max_stop_len: usize = 0,
+    holdback: std.ArrayList(u8) = .empty,
+
+    fn init(stop_strings: []const []const u8) StopStringFilter {
+        var m: usize = 0;
+        for (stop_strings) |ss| {
+            if (ss.len > m) m = ss.len;
+        }
+        return .{ .stop_strings = stop_strings, .max_stop_len = m };
+    }
+
+    fn deinit(self: *StopStringFilter, alloc: std.mem.Allocator) void {
+        self.holdback.deinit(alloc);
+    }
+
+    fn emitBytes(
+        bytes: []const u8,
+        is_reasoning: bool,
+        bw_opt: *?std.http.BodyWriter,
+        model_name: []const u8,
+        content_acc: *std.ArrayList(u8),
+        reasoning_acc: *std.ArrayList(u8),
+        alloc: std.mem.Allocator,
+    ) !void {
+        if (bytes.len == 0) return;
+        if (bw_opt.*) |*bw| {
+            try sendSseDelta(bw, model_name, bytes, is_reasoning);
+        } else if (is_reasoning) {
+            try reasoning_acc.appendSlice(alloc, bytes);
+        } else {
+            try content_acc.appendSlice(alloc, bytes);
+        }
+    }
+
+    /// Push a decoded piece. Returns true if a stop string matched.
+    fn push(
+        self: *StopStringFilter,
+        alloc: std.mem.Allocator,
+        text: []const u8,
+        is_reasoning: bool,
+        bw_opt: *?std.http.BodyWriter,
+        model_name: []const u8,
+        content_acc: *std.ArrayList(u8),
+        reasoning_acc: *std.ArrayList(u8),
+    ) !bool {
+        if (is_reasoning or self.max_stop_len == 0) {
+            try emitBytes(text, is_reasoning, bw_opt, model_name, content_acc, reasoning_acc, alloc);
+            return false;
+        }
+        try self.holdback.appendSlice(alloc, text);
+        var earliest: ?usize = null;
+        for (self.stop_strings) |ss| {
+            if (ss.len == 0) continue;
+            if (std.mem.indexOf(u8, self.holdback.items, ss)) |idx| {
+                if (earliest == null or idx < earliest.?) earliest = idx;
+            }
+        }
+        if (earliest) |match_idx| {
+            try emitBytes(self.holdback.items[0..match_idx], false, bw_opt, model_name, content_acc, reasoning_acc, alloc);
+            self.holdback.clearRetainingCapacity();
+            return true;
+        }
+        const keep_tail = self.max_stop_len - 1;
+        if (self.holdback.items.len > keep_tail) {
+            const flush_len = self.holdback.items.len - keep_tail;
+            try emitBytes(self.holdback.items[0..flush_len], false, bw_opt, model_name, content_acc, reasoning_acc, alloc);
+            std.mem.copyForwards(u8, self.holdback.items[0..keep_tail], self.holdback.items[flush_len..]);
+            self.holdback.shrinkRetainingCapacity(keep_tail);
+        }
+        return false;
+    }
+
+    fn flush(
+        self: *StopStringFilter,
+        alloc: std.mem.Allocator,
+        bw_opt: *?std.http.BodyWriter,
+        model_name: []const u8,
+        content_acc: *std.ArrayList(u8),
+        reasoning_acc: *std.ArrayList(u8),
+    ) !void {
+        if (self.holdback.items.len > 0) {
+            try emitBytes(self.holdback.items, false, bw_opt, model_name, content_acc, reasoning_acc, alloc);
+            self.holdback.clearRetainingCapacity();
+        }
+    }
+};
+
 fn verifyDispatchGreedy(
     eng: *engine.Engine,
     m_verify: usize,
@@ -394,19 +483,40 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
 
     if (sparams.seed != 0) state.samp.reseed(sparams.seed);
 
+    const use_aux_slot = state.eng.hasAuxSlot() and
+        state.cache.cached_tokens.items.len >= 1024 and
+        prompt_ids.len <= 2048 and
+        state.cache.commonPrefixLen(prompt_ids) < 256;
+    if (use_aux_slot) {
+        try state.eng.switchSlot(1);
+        std.debug.print("[aux-slot] routing {d}-tok request to isolated Slot 1\n", .{prompt_ids.len});
+    }
+    defer if (use_aux_slot) {
+        state.eng.switchSlot(0) catch {};
+    };
+
+    var cache_clean = use_aux_slot;
+    errdefer if (!cache_clean) state.cache.invalidate();
+
     const t_prefill0 = nowNs();
-    const lookup = try state.cache.preparePrefill(&state.eng, prompt_ids);
+    const lookup: prefix_cache.LookupResult = if (use_aux_slot) blk: {
+        try state.eng.resetState();
+        break :blk .{ .start_pos = 0, .exact_hit = false, .cached_next_tok = 0 };
+    } else try state.cache.preparePrefill(&state.eng, prompt_ids);
     const prefix_cache_hit = lookup.start_pos;
 
+    var committed_tokens: std.ArrayList(u32) = .empty;
+    try committed_tokens.appendSlice(alloc, prompt_ids);
     var recent_tokens: std.ArrayList(u32) = .empty;
     try recent_tokens.appendSlice(alloc, prompt_ids);
 
     var first_tok: u32 = 0;
     const use_sampling = (sparams.temperature > 0.0 or sparams.repeat_penalty != 1.0);
+    const use_draft = !use_aux_slot and state.draft != null;
 
     if (lookup.exact_hit) {
-        if (state.draft) |*df| {
-            try df.resetAt(@intCast(prompt_ids.len));
+        if (use_draft) {
+            try state.draft.?.resetAt(@intCast(prompt_ids.len));
         }
         first_tok = lookup.cached_next_tok;
         if (use_sampling) {
@@ -415,13 +525,14 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
         try state.eng.setPos(@intCast(prompt_ids.len));
     } else {
         var cur_start: usize = lookup.start_pos;
-        if (cur_start == 0 and sys_tok_len > 0 and sys_tok_len < prompt_ids.len) {
+        if (!use_aux_slot and cur_start == 0 and sys_tok_len > 0 and sys_tok_len < prompt_ids.len) {
             _ = try state.eng.prefillFrom(prompt_ids[0..sys_tok_len], 0);
             try state.cache.saveCheckpoint(&state.eng, 0, sys_tok_len, 0);
             cur_start = sys_tok_len;
         }
 
-        if (state.draft) |*df| {
+        if (use_draft) {
+            var df = &state.draft.?;
             const rem = prompt_ids.len - cur_start;
             const tail: usize = @min(16, rem);
             if (rem > tail) {
@@ -479,6 +590,8 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
 
     var router = TokenStreamRouter{};
     defer router.deinit(alloc);
+    var stop_filter = StopStringFilter.init(stop_strings.items);
+    defer stop_filter.deinit(alloc);
 
     var content_acc: std.ArrayList(u8) = .empty;
     var reasoning_acc: std.ArrayList(u8) = .empty;
@@ -488,7 +601,7 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
     var completion_tokens: usize = 0;
     var finish_reason: []const u8 = "length";
 
-    var ctrl = adaptive.AdaptiveController.init(state.spec_mode, state.draft != null);
+    var ctrl = adaptive.AdaptiveController.init(state.spec_mode, use_draft);
     var total_spec_accepted: usize = 0;
     var total_spec_drafted: usize = 0;
     var reseed_warmup: usize = 0;
@@ -500,12 +613,8 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
         try recent_tokens.append(alloc, anchor);
         completion_tokens += 1;
         if (try router.processToken(alloc, &state.tok, anchor)) |ep| {
-            if (bw_opt) |*bw| {
-                try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
-            } else if (ep.is_reasoning) {
-                try reasoning_acc.appendSlice(alloc, ep.text);
-            } else {
-                try content_acc.appendSlice(alloc, ep.text);
+            if (try stop_filter.push(alloc, ep.text, ep.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc)) {
+                finish_reason = "stop";
             }
         }
     } else {
@@ -517,9 +626,10 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
     const n_vocab = state.eng.n_vocab_unpadded;
 
     while (completion_tokens < max_tokens and !std.mem.eql(u8, finish_reason, "stop")) {
-        if (reseed_warmup > 0 and state.draft != null) {
+        if (reseed_warmup > 0 and use_draft) {
             var df = &state.draft.?;
             const next_tok = try state.eng.stepTokenCaptureTaps(anchor, cur_pos, &state.samp, recent_tokens.items, sparams);
+            try committed_tokens.append(alloc, anchor);
             try df.injectContext(state.eng.d_p_taps, 1, 1, cur_pos);
             cur_pos += 1;
             try state.eng.setPos(cur_pos);
@@ -531,16 +641,12 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             try recent_tokens.append(alloc, next_tok);
             completion_tokens += 1;
             if (try router.processToken(alloc, &state.tok, next_tok)) |ep| {
-                if (bw_opt) |*bw| {
-                    try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
-                } else if (ep.is_reasoning) {
-                    try reasoning_acc.appendSlice(alloc, ep.text);
-                } else {
-                    try content_acc.appendSlice(alloc, ep.text);
+                if (try stop_filter.push(alloc, ep.text, ep.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc)) {
+                    finish_reason = "stop";
                 }
             }
             anchor = next_tok;
-        } else if (ctrl.mode == .dflash2 and state.draft != null) {
+        } else if (ctrl.mode == .dflash2 and use_draft) {
             var df = &state.draft.?;
             var drafts: [7]u32 = undefined;
             try df.draftBlock(anchor, cur_pos, drafts[0..n_max]);
@@ -595,11 +701,11 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             total_spec_drafted += n_max;
             ctrl.recordVerifyStep(n_accept, n_max);
 
-            // Rollback conv_hist to checkpoint `n_accept`
+            // Rollback conv_hist to checkpoint `n_accept` and inject all n_accept + 1 committed target taps
             try state.eng.restoreConvHistCheckpoint(n_accept);
-            if (n_accept > 0) {
-                try df.injectContext(state.eng.d_p_taps, @intCast(n_accept), @intCast(m_verify), cur_pos);
-            }
+            try committed_tokens.append(alloc, anchor);
+            try committed_tokens.appendSlice(alloc, drafts[0..n_accept]);
+            try df.injectContext(state.eng.d_p_taps, @intCast(n_accept + 1), @intCast(m_verify), cur_pos);
             cur_pos += @intCast(n_accept + 1);
             try state.eng.setPos(cur_pos);
 
@@ -613,12 +719,9 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
                 if (completion_tokens >= max_tokens) break;
                 completion_tokens += 1;
                 if (try router.processToken(alloc, &state.tok, dt)) |ep| {
-                    if (bw_opt) |*bw| {
-                        try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
-                    } else if (ep.is_reasoning) {
-                        try reasoning_acc.appendSlice(alloc, ep.text);
-                    } else {
-                        try content_acc.appendSlice(alloc, ep.text);
+                    if (try stop_filter.push(alloc, ep.text, ep.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc)) {
+                        finish_reason = "stop";
+                        break;
                     }
                 }
             }
@@ -630,26 +733,15 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             }
             completion_tokens += 1;
             if (try router.processToken(alloc, &state.tok, next_tok)) |ep| {
-                if (bw_opt) |*bw| {
-                    try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
-                } else if (ep.is_reasoning) {
-                    try reasoning_acc.appendSlice(alloc, ep.text);
-                } else {
-                    try content_acc.appendSlice(alloc, ep.text);
+                if (try stop_filter.push(alloc, ep.text, ep.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc)) {
+                    finish_reason = "stop";
                 }
             }
             anchor = next_tok;
-
-            // Check stop strings
-            for (stop_strings.items) |ss| {
-                if (content_acc.items.len >= ss.len and std.mem.endsWith(u8, content_acc.items, ss)) {
-                    finish_reason = "stop";
-                    break;
-                }
-            }
         } else {
             // c1 decode path
             const next_tok = try state.eng.stepTokenSampled(anchor, &state.samp, recent_tokens.items, sparams);
+            try committed_tokens.append(alloc, anchor);
             cur_pos += 1;
             if (state.tok.isStopToken(next_tok)) {
                 finish_reason = "stop";
@@ -661,23 +753,23 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             var piece_for_cue: []const u8 = "";
             if (try router.processToken(alloc, &state.tok, next_tok)) |ep| {
                 piece_for_cue = ep.text;
-                if (bw_opt) |*bw| {
-                    try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
-                } else if (ep.is_reasoning) {
-                    try reasoning_acc.appendSlice(alloc, ep.text);
-                } else {
-                    try content_acc.appendSlice(alloc, ep.text);
+                if (try stop_filter.push(alloc, ep.text, ep.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc)) {
+                    finish_reason = "stop";
                 }
             }
             anchor = next_tok;
 
             // Check adaptive promotion c1 -> dflash2 with clean 4-token graphed warm-up re-seed
-            if (state.draft != null and ctrl.onC1Token(piece_for_cue)) {
+            if (use_draft and !std.mem.eql(u8, finish_reason, "stop") and ctrl.onC1Token(piece_for_cue)) {
                 var df = &state.draft.?;
                 try df.resetAt(cur_pos);
                 reseed_warmup = 4;
             }
         }
+    }
+
+    if (!std.mem.eql(u8, finish_reason, "stop")) {
+        try stop_filter.flush(alloc, &bw_opt, state.model_name, &content_acc, &reasoning_acc);
     }
 
     const dec_ns = nowNs() - t_dec0;
@@ -708,9 +800,12 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
         },
     );
 
-    // Update prefix cache for next turn
-    try state.cache.updateCachedTokens(recent_tokens.items, anchor);
-    try state.cache.saveCheckpoint(&state.eng, 1, recent_tokens.items.len, anchor);
+    // Update prefix cache for next turn (only on Main Slot 0)
+    if (!use_aux_slot) {
+        try state.cache.updateCachedTokens(committed_tokens.items, anchor);
+        try state.cache.saveCheckpoint(&state.eng, 1, committed_tokens.items.len, anchor);
+        cache_clean = true;
+    }
 
     if (bw_opt) |*bw| {
         try sendSseFinish(bw, state.model_name, finish_reason);
@@ -851,8 +946,11 @@ pub fn main(init: std.process.Init) !void {
 
     var eng = try engine.Engine.init(alloc, model_path, hsaco_path, full_ctx_cap);
     eng.fp8_prefill = fp8_prefill;
-    if (kv_f16) eng.kv_q4rot = false;
+    if (kv_f16) {
+        std.debug.print("[server] Warning: --kv-f16 is not supported (full-attention KV uses Q4_0); ignoring --kv-f16\n", .{});
+    }
     try eng.initPrefill(prefill_hsaco_path);
+    try eng.initAuxSlot();
 
     var draft_opt: ?dflash2.DFlash2Draft = null;
     if (!no_draft and spec_mode != .off) {
@@ -869,7 +967,7 @@ pub fn main(init: std.process.Init) !void {
         .eng = eng,
         .tok = tok,
         .draft = draft_opt,
-        .cache = try prefix_cache.PrefixCache.init(alloc, eng.totalConvHistBytes()),
+        .cache = try prefix_cache.PrefixCache.init(alloc, eng.totalConvHistBytes(), eng.swa_cap),
         .samp = try sampler.Sampler.init(alloc, n_vocab, 0),
         .verify_logits_buf = try alloc.alloc(f32, 8 * n_vocab),
         .n_max = @min(@max(n_max, 1), 7),

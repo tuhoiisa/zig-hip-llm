@@ -104,10 +104,12 @@ const LauncherState = struct {
     req_history: [MAX_REQ_HISTORY]ReqRecord = @splat(.{}),
     req_count: usize = 0,
 
-    // Log ring buffer
-    logs: [MAX_LOG_LINES][]u8 = @splat(&.{}),
+    // Log ring buffer (fixed static storage, zero heap leaks)
+    log_lines: [MAX_LOG_LINES][512]u8 = undefined,
+    log_lens: [MAX_LOG_LINES]u16 = @splat(0),
     log_head: usize = 0,
     log_count: usize = 0,
+    op_mutex: std.Io.Mutex = .init,
 };
 
 fn appendLog(state: *LauncherState, line_raw: []const u8) void {
@@ -117,15 +119,15 @@ fn appendLog(state: *LauncherState, line_raw: []const u8) void {
     state.mutex.lockUncancelable(state.io);
     defer state.mutex.unlock(state.io);
 
-    const copy = state.alloc.dupe(u8, trimmed) catch return;
     const idx = (state.log_head + state.log_count) % MAX_LOG_LINES;
     if (state.log_count == MAX_LOG_LINES) {
-        if (state.logs[state.log_head].len > 0) state.alloc.free(state.logs[state.log_head]);
         state.log_head = (state.log_head + 1) % MAX_LOG_LINES;
     } else {
         state.log_count += 1;
     }
-    state.logs[idx] = copy;
+    const copy_len = @min(trimmed.len, 512);
+    @memcpy(state.log_lines[idx][0..copy_len], trimmed[0..copy_len]);
+    state.log_lens[idx] = @intCast(copy_len);
 
     parseLogLineLocked(state, trimmed);
 }
@@ -204,10 +206,34 @@ fn parseLogLineLocked(state: *LauncherState, line: []const u8) void {
     }
 }
 
+const KernelTarget = struct {
+    src: []const u8,
+    obj: []const u8,
+    hsaco: []const u8,
+    wave_flag: []const u8,
+};
+
+const kernel_targets = [_]KernelTarget{
+    .{ .src = "kernels\\inkling_decode.c", .obj = "kernels\\inkling_decode.o", .hsaco = "kernels\\inkling_decode.hsaco", .wave_flag = "-mwavefrontsize64" },
+    .{ .src = "kernels\\inkling_prefill.c", .obj = "kernels\\inkling_prefill.o", .hsaco = "kernels\\inkling_prefill.hsaco", .wave_flag = "-mno-wavefrontsize64" },
+    .{ .src = "kernels\\dflash2.c", .obj = "kernels\\dflash2.o", .hsaco = "kernels\\dflash2.hsaco", .wave_flag = "-mwavefrontsize64" },
+};
+
+fn isKernelStale(io: std.Io, kt: KernelTarget) bool {
+    const cwd = std.Io.Dir.cwd();
+    const h_stat = cwd.statFile(io, kt.hsaco, .{}) catch return true;
+    const c_stat = cwd.statFile(io, kt.src, .{}) catch return false;
+    return c_stat.mtime.toNanoseconds() > h_stat.mtime.toNanoseconds();
+}
+
 fn checkBuildFreshness(state: *LauncherState) BuildFreshness {
     const cwd = std.Io.Dir.cwd();
     const exe_stat = cwd.statFile(state.io, "zig-out/server.exe", .{}) catch return .missing;
     const exe_ns = exe_stat.mtime.toNanoseconds();
+
+    for (kernel_targets) |kt| {
+        if (isKernelStale(state.io, kt)) return .outdated;
+    }
 
     var src_dir = cwd.openDir(state.io, "src", .{ .iterate = true }) catch return .up_to_date;
     defer src_dir.close(state.io);
@@ -261,58 +287,60 @@ fn resolveZigExe(state: *LauncherState) []const u8 {
     return "zig";
 }
 
-fn runBuildSync(state: *LauncherState) bool {
+fn runCmdSync(state: *LauncherState, argv: []const []const u8) bool {
+    var child = std.process.spawn(state.io, .{
+        .argv = argv,
+        .environ_map = &state.base_env,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .create_no_window = true,
+    }) catch |err| {
+        var msg_buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "[launcher] Spawn failed: {}", .{err}) catch "[launcher] Spawn failed";
+        appendLog(state, msg);
+        return false;
+    };
+    var t_out: ?std.Thread = null;
+    var t_err: ?std.Thread = null;
+    if (child.stdout) |f| t_out = std.Thread.spawn(.{}, pipeReaderThread, .{ state, f }) catch null;
+    if (child.stderr) |f| t_err = std.Thread.spawn(.{}, pipeReaderThread, .{ state, f }) catch null;
+    const term = child.wait(state.io) catch return false;
+    if (t_out) |t| t.join();
+    if (t_err) |t| t.join();
+    return term.success();
+}
+
+fn runBuildSyncLocked(state: *LauncherState) bool {
     state.mutex.lockUncancelable(state.io);
     const prev_status = state.status;
     state.build_in_progress = true;
     if (state.status == .stopped) state.status = .building;
     state.mutex.unlock(state.io);
 
-    appendLog(state, "[launcher] Building zig-out/server.exe (-O ReleaseFast)...");
-    std.Io.Dir.cwd().createDir(state.io, "zig-out", .default_dir) catch {};
-
     const zig_exe = resolveZigExe(state);
-    const argv = [_][]const u8{
-        zig_exe,
-        "build-exe",
-        "-O",
-        "ReleaseFast",
-        "src\\server.zig",
-        "-femit-bin=zig-out\\server.exe",
-    };
+    var kernels_ok = true;
+    for (kernel_targets) |kt| {
+        if (isKernelStale(state.io, kt)) {
+            var msg_buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "[launcher] Rebuilding {s}...", .{kt.hsaco}) catch "[launcher] Rebuilding hsaco...";
+            appendLog(state, msg);
+            const clang_argv = [_][]const u8{ zig_exe, "clang", "-target", "amdgcn-amd-amdhsa", "-mcpu=gfx1200", kt.wave_flag, "-O3", "-c", kt.src, "-o", kt.obj };
+            const lld_argv = [_][]const u8{ zig_exe, "ld.lld", "-shared", kt.obj, "-o", kt.hsaco };
+            if (!runCmdSync(state, &clang_argv) or !runCmdSync(state, &lld_argv)) {
+                kernels_ok = false;
+                break;
+            }
+        }
+    }
 
-    var child = std.process.spawn(state.io, .{
-        .argv = &argv,
-        .environ_map = &state.base_env,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .create_no_window = true,
-    }) catch |err| {
-        const msg = std.fmt.allocPrint(state.alloc, "[launcher] Build spawn failed: {}", .{err}) catch "[launcher] Build spawn failed";
-        appendLog(state, msg);
-        state.mutex.lockUncancelable(state.io);
-        state.build_in_progress = false;
-        state.status = prev_status;
-        state.mutex.unlock(state.io);
-        return false;
-    };
+    var ok = kernels_ok;
+    if (ok) {
+        appendLog(state, "[launcher] Building zig-out/server.exe (-O ReleaseFast)...");
+        std.Io.Dir.cwd().createDir(state.io, "zig-out", .default_dir) catch {};
+        const argv = [_][]const u8{ zig_exe, "build-exe", "-O", "ReleaseFast", "src\\server.zig", "-femit-bin=zig-out\\server.exe" };
+        ok = runCmdSync(state, &argv);
+    }
 
-    var t_out: ?std.Thread = null;
-    var t_err: ?std.Thread = null;
-    if (child.stdout) |f| t_out = std.Thread.spawn(.{}, pipeReaderThread, .{ state, f }) catch null;
-    if (child.stderr) |f| t_err = std.Thread.spawn(.{}, pipeReaderThread, .{ state, f }) catch null;
-
-    const term = child.wait(state.io) catch {
-        state.mutex.lockUncancelable(state.io);
-        state.build_in_progress = false;
-        state.status = prev_status;
-        state.mutex.unlock(state.io);
-        return false;
-    };
-    if (t_out) |t| t.join();
-    if (t_err) |t| t.join();
-
-    const ok = term.success();
     appendLog(state, if (ok) "[launcher] Build succeeded." else "[launcher] Build failed!");
 
     state.mutex.lockUncancelable(state.io);
@@ -322,7 +350,13 @@ fn runBuildSync(state: *LauncherState) bool {
     return ok;
 }
 
-fn stopServer(state: *LauncherState) void {
+fn runBuildSync(state: *LauncherState) bool {
+    state.op_mutex.lockUncancelable(state.io);
+    defer state.op_mutex.unlock(state.io);
+    return runBuildSyncLocked(state);
+}
+
+fn stopServerLocked(state: *LauncherState) void {
     state.mutex.lockUncancelable(state.io);
     var child_opt = state.child;
     state.child = null;
@@ -338,55 +372,86 @@ fn stopServer(state: *LauncherState) void {
     state.mutex.unlock(state.io);
 }
 
-fn childWaiterThread(state: *LauncherState) void {
-    while (true) {
-        state.io.sleep(.fromMilliseconds(250), .awake) catch {};
-        state.mutex.lockUncancelable(state.io);
-        const still_has = state.child != null;
-        state.mutex.unlock(state.io);
-        if (!still_has) break;
+fn stopServer(state: *LauncherState) void {
+    state.op_mutex.lockUncancelable(state.io);
+    defer state.op_mutex.unlock(state.io);
+    stopServerLocked(state);
+}
+
+fn childWaiterThread(state: *LauncherState, child_val: std.process.Child) void {
+    var child = child_val;
+    _ = child.wait(state.io) catch {};
+    state.mutex.lockUncancelable(state.io);
+    if (state.child != null) {
+        state.child = null;
+        state.status = .stopped;
     }
+    state.mutex.unlock(state.io);
+    appendLog(state, "[launcher] server.exe exited.");
 }
 
 const StartConfig = struct {
-    mode: []const u8 = "auto",
-    ctx: []const u8 = "131072",
-    port: []const u8 = "8080",
+    mode_buf: [16]u8 = undefined,
+    mode_len: usize = 0,
+    ctx_buf: [16]u8 = undefined,
+    ctx_len: usize = 0,
+    port_buf: [16]u8 = undefined,
+    port_len: usize = 0,
     fp8_prefill: bool = false,
     auto_build: bool = true,
+
+    fn setStr(buf: []u8, len_out: *usize, s: []const u8) void {
+        const n = @min(s.len, buf.len);
+        @memcpy(buf[0..n], s[0..n]);
+        len_out.* = n;
+    }
+    fn mode(self: *const StartConfig) []const u8 {
+        return if (self.mode_len > 0) self.mode_buf[0..self.mode_len] else "auto";
+    }
+    fn ctx(self: *const StartConfig) []const u8 {
+        return if (self.ctx_len > 0) self.ctx_buf[0..self.ctx_len] else "131072";
+    }
+    fn port(self: *const StartConfig) []const u8 {
+        return if (self.port_len > 0) self.port_buf[0..self.port_len] else "8080";
+    }
 };
 
 fn startServer(state: *LauncherState, cfg: StartConfig) void {
-    stopServer(state);
+    state.op_mutex.lockUncancelable(state.io);
+    defer state.op_mutex.unlock(state.io);
+
+    stopServerLocked(state);
 
     if (cfg.auto_build and checkBuildFreshness(state) != .up_to_date) {
-        if (!runBuildSync(state)) return;
+        if (!runBuildSyncLocked(state)) return;
     } else if (checkBuildFreshness(state) == .missing) {
-        if (!runBuildSync(state)) return;
+        if (!runBuildSyncLocked(state)) return;
     }
+
+    var arena = std.heap.ArenaAllocator.init(state.alloc);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     var argv_list: std.ArrayList([]const u8) = .empty;
-    defer argv_list.deinit(state.alloc);
+    argv_list.append(alloc, "zig-out\\server.exe") catch return;
+    argv_list.append(alloc, "--host") catch return;
+    argv_list.append(alloc, "127.0.0.1") catch return;
+    argv_list.append(alloc, "--port") catch return;
+    argv_list.append(alloc, cfg.port()) catch return;
+    argv_list.append(alloc, "--ctx") catch return;
+    argv_list.append(alloc, cfg.ctx()) catch return;
 
-    argv_list.append(state.alloc, "zig-out\\server.exe") catch return;
-    argv_list.append(state.alloc, "--host") catch return;
-    argv_list.append(state.alloc, "127.0.0.1") catch return;
-    argv_list.append(state.alloc, "--port") catch return;
-    argv_list.append(state.alloc, cfg.port) catch return;
-    argv_list.append(state.alloc, "--ctx") catch return;
-    argv_list.append(state.alloc, cfg.ctx) catch return;
-
-    if (std.mem.eql(u8, cfg.mode, "off")) {
-        argv_list.append(state.alloc, "--no-draft") catch return;
+    if (std.mem.eql(u8, cfg.mode(), "off")) {
+        argv_list.append(alloc, "--no-draft") catch return;
     } else {
-        argv_list.append(state.alloc, "--spec-mode") catch return;
-        argv_list.append(state.alloc, cfg.mode) catch return;
+        argv_list.append(alloc, "--spec-mode") catch return;
+        argv_list.append(alloc, cfg.mode()) catch return;
     }
     if (cfg.fp8_prefill) {
-        argv_list.append(state.alloc, "--fp8-prefill") catch return;
+        argv_list.append(alloc, "--fp8-prefill") catch return;
     }
 
-    var env_map = state.base_env.clone(state.alloc) catch return;
+    var env_map = state.base_env.clone(alloc) catch return;
     defer env_map.deinit();
     env_map.put("HIP_VISIBLE_DEVICES", "0") catch return;
 
@@ -403,7 +468,8 @@ fn startServer(state: *LauncherState, cfg: StartConfig) void {
         .stderr = .pipe,
         .create_no_window = true,
     }) catch |err| {
-        const msg = std.fmt.allocPrint(state.alloc, "[launcher] Failed to spawn server.exe: {}", .{err}) catch "[launcher] Spawn failed";
+        var msg_buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "[launcher] Failed to spawn server.exe: {}", .{err}) catch "[launcher] Spawn failed";
         appendLog(state, msg);
         state.mutex.lockUncancelable(state.io);
         state.status = .stopped;
@@ -421,6 +487,7 @@ fn startServer(state: *LauncherState, cfg: StartConfig) void {
     if (child.stderr) |f| {
         if (std.Thread.spawn(.{}, pipeReaderThread, .{ state, f })) |t| t.detach() else |_| {}
     }
+    if (std.Thread.spawn(.{}, childWaiterThread, .{ state, child })) |t| t.detach() else |_| {}
 }
 
 const BufWriter = struct {
@@ -513,7 +580,7 @@ fn handleApiStatus(state: *LauncherState, req: *std.http.Server.Request) !void {
     for (0..state.log_count) |i| {
         const idx = (state.log_head + i) % MAX_LOG_LINES;
         if (i > 0) try w.writeByte(',');
-        try writeJsonString(&w, state.logs[idx]);
+        try writeJsonString(&w, state.log_lines[idx][0..state.log_lens[idx]]);
     }
     try w.writeAll("]}");
     state.mutex.unlock(state.io);
@@ -526,15 +593,9 @@ fn parseStartConfig(alloc: std.mem.Allocator, body: []const u8) StartConfig {
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return cfg;
     if (parsed.value != .object) return cfg;
     const obj = parsed.value.object;
-    if (obj.get("mode")) |v| if (v == .string) {
-        cfg.mode = alloc.dupe(u8, v.string) catch "auto";
-    };
-    if (obj.get("ctx")) |v| if (v == .string) {
-        cfg.ctx = alloc.dupe(u8, v.string) catch "131072";
-    };
-    if (obj.get("port")) |v| if (v == .string) {
-        cfg.port = alloc.dupe(u8, v.string) catch "8080";
-    };
+    if (obj.get("mode")) |v| if (v == .string) StartConfig.setStr(&cfg.mode_buf, &cfg.mode_len, v.string);
+    if (obj.get("ctx")) |v| if (v == .string) StartConfig.setStr(&cfg.ctx_buf, &cfg.ctx_len, v.string);
+    if (obj.get("port")) |v| if (v == .string) StartConfig.setStr(&cfg.port_buf, &cfg.port_len, v.string);
     if (obj.get("fp8_prefill")) |v| if (v == .bool) {
         cfg.fp8_prefill = v.bool;
     };
@@ -574,11 +635,13 @@ fn handleConnection(state: *LauncherState, stream: std.Io.net.Stream) void {
             req.respond("{\"ok\":true}", .{ .status = .ok, .extra_headers = &json_headers }) catch return;
             continue;
         }
-        if (method == .POST and std.mem.eql(u8, target, "/api/start")) {
+        if (method == .POST and (std.mem.eql(u8, target, "/api/start") or std.mem.eql(u8, target, "/api/restart"))) {
+            var arena = std.heap.ArenaAllocator.init(state.alloc);
+            defer arena.deinit();
             var bbuf: [2048]u8 = undefined;
             const br = req.readerExpectContinue(&bbuf) catch return;
-            const body = br.allocRemaining(state.alloc, .limited(64 * 1024)) catch "";
-            const cfg = parseStartConfig(state.alloc, body);
+            const body = br.allocRemaining(arena.allocator(), .limited(64 * 1024)) catch "";
+            const cfg = parseStartConfig(arena.allocator(), body);
             if (std.Thread.spawn(.{}, struct {
                 fn run(s: *LauncherState, c: StartConfig) void {
                     startServer(s, c);
@@ -589,19 +652,6 @@ fn handleConnection(state: *LauncherState, stream: std.Io.net.Stream) void {
         }
         if (method == .POST and std.mem.eql(u8, target, "/api/stop")) {
             stopServer(state);
-            req.respond("{\"ok\":true}", .{ .status = .ok, .extra_headers = &json_headers }) catch return;
-            continue;
-        }
-        if (method == .POST and std.mem.eql(u8, target, "/api/restart")) {
-            var bbuf: [2048]u8 = undefined;
-            const br = req.readerExpectContinue(&bbuf) catch return;
-            const body = br.allocRemaining(state.alloc, .limited(64 * 1024)) catch "";
-            const cfg = parseStartConfig(state.alloc, body);
-            if (std.Thread.spawn(.{}, struct {
-                fn run(s: *LauncherState, c: StartConfig) void {
-                    startServer(s, c);
-                }
-            }.run, .{ state, cfg })) |t| t.detach() else |_| {}
             req.respond("{\"ok\":true}", .{ .status = .ok, .extra_headers = &json_headers }) catch return;
             continue;
         }

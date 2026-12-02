@@ -21,11 +21,13 @@ pub const PrefixCache = struct {
     has_cached_next_tok: bool = false,
     slots: [2]Checkpoint = .{ .{}, .{} },
     conv_bytes: usize,
+    swa_cap: usize = 2048,
 
-    pub fn init(alloc: std.mem.Allocator, conv_bytes: usize) !PrefixCache {
+    pub fn init(alloc: std.mem.Allocator, conv_bytes: usize, swa_cap: usize) !PrefixCache {
         var self = PrefixCache{
             .alloc = alloc,
             .conv_bytes = conv_bytes,
+            .swa_cap = swa_cap,
         };
         for (&self.slots) |*s| {
             s.conv_hist_host = try alloc.alloc(u8, conv_bytes);
@@ -55,22 +57,21 @@ pub const PrefixCache = struct {
         self.slots[slot_idx].valid = true;
     }
 
-    /// Check prefix cache and prepare GPU state (either pure continuation, checkpoint restore, or full reset).
-    pub fn preparePrefill(self: *PrefixCache, eng: *engine.Engine, new_tokens: []const u32) !LookupResult {
+    pub fn commonPrefixLen(self: *const PrefixCache, new_tokens: []const u32) usize {
         const cached = self.cached_tokens.items;
         var lcp: usize = 0;
         const max_cmp = @min(cached.len, new_tokens.len);
         while (lcp < max_cmp and cached[lcp] == new_tokens[lcp]) : (lcp += 1) {}
+        return lcp;
+    }
 
-        // Exact match with entire cached sequence
-        if (lcp == cached.len and lcp == new_tokens.len and cached.len > 0 and self.has_cached_next_tok) {
-            std.debug.print("[prefix-cache] hit {d}/{d} tokens (prefilling 0 new tokens)\n", .{ lcp, new_tokens.len });
-            return .{
-                .start_pos = lcp,
-                .exact_hit = true,
-                .cached_next_tok = self.cached_next_tok,
-            };
-        }
+    /// Check prefix cache and prepare GPU state (either pure continuation, checkpoint restore, or full reset).
+    pub fn preparePrefill(self: *PrefixCache, eng: *engine.Engine, new_tokens: []const u32) !LookupResult {
+        const cached = self.cached_tokens.items;
+        const raw_lcp = self.commonPrefixLen(new_tokens);
+        // Cap prefix reuse to min(lcp, new_tokens.len - 1) so at least the final prompt token
+        // is freshly evaluated, guaranteeing fresh d_logits and d_p_taps for both T=0 and T>0.
+        const lcp = if (new_tokens.len > 1) @min(raw_lcp, new_tokens.len - 1) else 0;
 
         // Pure continuation: new prompt starts with the entire cached_tokens sequence
         if (lcp == cached.len and cached.len > 0 and new_tokens.len > cached.len) {
@@ -86,12 +87,13 @@ pub const PrefixCache = struct {
             };
         }
 
-        // Branching hit via checkpoint slots (only valid if (cached_len - L) < 1024 so SWA-1024 ring buffer is intact)
+        // Branching hit via checkpoint slots (valid iff (cached_len - s.len) <= (swa_cap - 1024) so SWA-1024 ring is intact)
+        const swa_slack: usize = if (self.swa_cap > 1024) self.swa_cap - 1024 else 0;
         var best_slot: ?usize = null;
         var best_len: usize = 0;
         for (self.slots, 0..) |s, idx| {
             if (!s.valid or s.len == 0) continue;
-            if (s.len <= lcp and s.len < new_tokens.len and (cached.len - s.len) < 1024) {
+            if (s.len <= lcp and s.len < new_tokens.len and (cached.len - s.len) <= swa_slack) {
                 if (s.len > best_len) {
                     best_len = s.len;
                     best_slot = idx;

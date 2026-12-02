@@ -117,8 +117,16 @@ pub const DFlash2Draft = struct {
     d_scores: ?*anyopaque,
     d_xq: ?*anyopaque,
     d_xd: ?*anyopaque,
+    h_stage: *HostStaging = undefined,
     draft_graph: hip.hipGraph_t = null,
     draft_graph_exec: hip.hipGraphExec_t = null,
+
+    pub const HostStaging = struct {
+        pos_pair: [2]u32 = .{ 0, 0 },
+        tok_ids: [8]u32 = @splat(0),
+        cand: [7][16]u32 = undefined,
+        scores: [7][16][16]f32 = undefined,
+    };
 
     fn uploadQ8SoA(alloc: std.mem.Allocator, rt: *const hip.HipRuntime, gf: *const gguf.GgufFile, name: []const u8) !?*anyopaque {
         const idx = gf.tensor_map.get(name) orelse return error.MissingTensor;
@@ -196,6 +204,10 @@ pub const DFlash2Draft = struct {
 
         const dim: usize = 2304;
         const max_m: usize = 8;
+        var h_stage_ptr: ?*anyopaque = null;
+        try hip.check(rt.hipHostMalloc(&h_stage_ptr, @sizeOf(HostStaging), 0));
+        const h_stage: *HostStaging = @ptrCast(@alignCast(h_stage_ptr.?));
+        h_stage.* = .{};
         return .{
             .eng = eng,
             .dk = dk,
@@ -231,6 +243,7 @@ pub const DFlash2Draft = struct {
             .d_scores = try rt.alloc(7 * 16 * 16 * 4),
             .d_xq = try rt.alloc(max_m * 4 * dim),
             .d_xd = try rt.alloc(max_m * (4 * dim / 32) * 4),
+            .h_stage = h_stage,
         };
     }
 
@@ -300,16 +313,16 @@ pub const DFlash2Draft = struct {
             try hip.check(self.eng.rt.hipMemsetAsync(self.v_caches[l], 0, kv_bytes, self.eng.stream));
         }
         self.ctx_start_pos = start_pos;
-        var pos_pair = [2]u32{ start_pos, start_pos };
-        try hip.check(self.eng.rt.hipMemcpyAsync(self.d_pos, &pos_pair, 8, hip.hipMemcpyHostToDevice, self.eng.stream));
+        self.h_stage.pos_pair = .{ start_pos, start_pos };
+        try hip.check(self.eng.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos_pair, 8, hip.hipMemcpyHostToDevice, self.eng.stream));
         try hip.check(self.eng.rt.hipStreamSynchronize(self.eng.stream));
     }
 
     pub fn injectContext(self: *DFlash2Draft, d_taps: ?*anyopaque, n_tokens: u32, tap_stride: u32, pos_start: u32) !void {
         const rt = &self.eng.rt;
         const stream = self.eng.stream;
-        var pos_mut = pos_start;
-        try hip.check(rt.hipMemcpyAsync(self.d_pos, &pos_mut, 4, hip.hipMemcpyHostToDevice, stream));
+        self.h_stage.pos_pair[0] = pos_start;
+        try hip.check(rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos_pair[0], 4, hip.hipMemcpyHostToDevice, stream));
 
         {
             var t_arg = d_taps;
@@ -347,10 +360,10 @@ pub const DFlash2Draft = struct {
         const stream = self.eng.stream;
         const M: u32 = 8;
 
-        var toks: [8]u32 = .{ anchor_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok };
-        var pos_pair = [2]u32{ pos_anchor, self.ctx_start_pos };
-        try hip.check(rt.hipMemcpyAsync(self.d_tok_ids, &toks, 8 * 4, hip.hipMemcpyHostToDevice, stream));
-        try hip.check(rt.hipMemcpyAsync(self.d_pos, &pos_pair, 8, hip.hipMemcpyHostToDevice, stream));
+        self.h_stage.tok_ids = .{ anchor_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok, self.mask_tok };
+        self.h_stage.pos_pair = .{ pos_anchor, self.ctx_start_pos };
+        try hip.check(rt.hipMemcpyAsync(self.d_tok_ids, &self.h_stage.tok_ids, 8 * 4, hip.hipMemcpyHostToDevice, stream));
+        try hip.check(rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos_pair, 8, hip.hipMemcpyHostToDevice, stream));
 
         if (self.draft_graph_exec == null) {
             try hip.check(rt.hipStreamBeginCapture(stream, 0));
@@ -478,11 +491,11 @@ pub const DFlash2Draft = struct {
         }
         try hip.check(rt.hipGraphLaunch(self.draft_graph_exec, stream));
 
-        var h_cand: [7][16]u32 = undefined;
-        var h_scores: [7][16][16]f32 = undefined;
-        try hip.check(rt.hipMemcpyAsync(&h_cand, self.d_cand, 7 * 16 * 4, hip.hipMemcpyDeviceToHost, stream));
-        try hip.check(rt.hipMemcpyAsync(&h_scores, self.d_scores, 7 * 16 * 16 * 4, hip.hipMemcpyDeviceToHost, stream));
+        try hip.check(rt.hipMemcpyAsync(&self.h_stage.cand, self.d_cand, 7 * 16 * 4, hip.hipMemcpyDeviceToHost, stream));
+        try hip.check(rt.hipMemcpyAsync(&self.h_stage.scores, self.d_scores, 7 * 16 * 16 * 4, hip.hipMemcpyDeviceToHost, stream));
         try hip.check(rt.hipStreamSynchronize(stream));
+        const h_cand = &self.h_stage.cand;
+        const h_scores = &self.h_stage.scores;
 
         // 4. Viterbi / max-sum path walk over 7 x 16 x 16
         var dp: [7][16]f32 = undefined;

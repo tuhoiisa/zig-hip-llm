@@ -79,7 +79,7 @@ zig run -O ReleaseFast src/bench_dflash2.zig
 
 ## OpenAI-Compatible HTTP Server
 
-Zero-dependency OpenAI-compatible server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with SSE streaming, real sampling, lossless DFlash2 rejection sampling, SWA-1024-safe multi-turn prefix caching, adaptive DFlash2 <-> `c1` switching, and Windows WDDM 8-second VRAM keep-alive):
+Zero-dependency OpenAI-compatible server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with SSE streaming, real sampling, lossless DFlash2 rejection sampling, SWA-2048-safe multi-turn prefix caching, isolated Aux Slot 1 for short title/summary requests, adaptive DFlash2 <-> `c1` switching, `o200k_base` UTF-8 tokenization, and Windows WDDM 8-second VRAM keep-alive):
 
 ```powershell
 $env:HIP_VISIBLE_DEVICES = "0"
