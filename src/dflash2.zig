@@ -123,6 +123,7 @@ pub const DFlash2Draft = struct {
 
     pub const HostStaging = struct {
         pos_pair: [2]u32 = .{ 0, 0 },
+        inj_pos: u32 = 0,
         tok_ids: [8]u32 = @splat(0),
         cand: [7][16]u32 = undefined,
         scores: [7][16][16]f32 = undefined,
@@ -321,8 +322,9 @@ pub const DFlash2Draft = struct {
     pub fn injectContext(self: *DFlash2Draft, d_taps: ?*anyopaque, n_tokens: u32, tap_stride: u32, pos_start: u32) !void {
         const rt = &self.eng.rt;
         const stream = self.eng.stream;
-        self.h_stage.pos_pair[0] = pos_start;
-        try hip.check(rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos_pair[0], 4, hip.hipMemcpyHostToDevice, stream));
+        try hip.check(rt.hipStreamSynchronize(stream));
+        self.h_stage.inj_pos = pos_start;
+        try hip.check(rt.hipMemcpyAsync(self.d_pos, &self.h_stage.inj_pos, 4, hip.hipMemcpyHostToDevice, stream));
 
         {
             var t_arg = d_taps;

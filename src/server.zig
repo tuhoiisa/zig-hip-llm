@@ -965,9 +965,6 @@ pub fn main(init: std.process.Init) !void {
     if (kv_f16) {
         std.debug.print("[server] Warning: --kv-f16 is not supported (full-attention KV uses Q4_0); ignoring --kv-f16\n", .{});
     }
-    try eng.initPrefill(prefill_hsaco_path);
-    try eng.initAuxSlot();
-
     var draft_opt: ?dflash2.DFlash2Draft = null;
     if (!no_draft and spec_mode != .off) {
         draft_opt = dflash2.DFlash2Draft.init(alloc, &eng, draft_path, draft_hsaco_path) catch |err| blk: {
@@ -975,6 +972,8 @@ pub fn main(init: std.process.Init) !void {
             break :blk null;
         };
     }
+    try eng.initPrefill(prefill_hsaco_path);
+    try eng.initAuxSlot();
 
     const n_vocab = eng.n_vocab_unpadded;
     var state = ServerState{

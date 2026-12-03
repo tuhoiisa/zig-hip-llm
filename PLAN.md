@@ -190,3 +190,17 @@
   - `bench_dflash2.zig`: `Code 128/128` greedy parity (`verify = 31.37 ms`, `43.18 tok/s` at `0.97/4` accept, `14,622 MiB` VRAM < `15,565 MiB`).
   - Rebuilt `zig-out/server.exe`, `zig-out/launcher.exe`, and `zig-out/server-linux` (`x86_64-linux-gnu`).
   - Live `server.exe` (`T=0.70`, `14,814 MiB` VRAM): `prompt=23` (`76.9 tok/s`, `spec_acc=25/32 = 78.1%`), `prompt=6761` (`prefill=1,154.1 tok/s`, `gen=128` `31.2 tok/s`, `spec_acc=45/112 = 40.2%`, `suffix_hits=4`).
+
+---
+
+## DFlash2 `draft_ms` & `mean_accept` Regression Fix — **COMPLETE**
+- **Root Causes:**
+  1. **`mean_accept` collapse (`64.6% -> 24.2%`):** In `src/dflash2.zig` (`P0`), `injectContext` mutated pinned `h_stage.pos_pair[0]` before calling `hipMemcpyAsync(..., HostToDevice, stream)` without synchronizing against subsequent `injectContext` or `draftBlock` writes to `h_stage.pos_pair[0]`, causing the host to overwrite `pos_start` before the async H2D DMA executed. Fixed by giving `injectContext` a dedicated `h_stage.inj_pos` field in `HostStaging` with `hipStreamSynchronize(stream)` before mutating it.
+  2. **`draft_ms` regression (`5.0 ms -> 13.15 ms`):** `DFlash2Draft.init` was called *after* `eng.initPrefill` (`C=1024`), pushing allocations past `14.5 GiB` and causing Windows WDDM to spill DFlash2 weights to host RAM. Moving `DFlash2Draft.init` before `eng.initPrefill` in `src/bench_dflash2.zig` and `src/server.zig` keeps DFlash2 weights in dedicated VRAM (`~5.5 ms` draft).
+  3. **`ip == 12` `b_slot` collision (`src/engine.zig`):** Fixed `ip == 12` ping-pong slot from `2/3` (which collided with `ip == 8` at slot `2`) to `3/6`.
+- **Verified:**
+  - `bench_dflash2.zig` (`n_max=4`, `14,622 MiB` VRAM):
+    - `Code`: **`88.95 tok/s`** (`draft=5.51ms`, `verify=32.91ms`, `mean_accept=2.51/4 = 62.8%`, **`128/128` greedy parity**).
+    - `JSON`: **`80.13 tok/s`** (`draft=5.45ms`, `verify=33.00ms`, `mean_accept=2.10/4 = 52.4%`).
+    - `Boiler`: **`83.82 tok/s`** (`draft=5.54ms`, `verify=34.13ms`, `mean_accept=2.37/4 = 59.2%`).
+  - Rebuilt `zig-out/server.exe`, `zig-out/launcher.exe`, and `zig-out/server-linux` (`x86_64-linux-gnu`); live `server.exe` (`T=0.70`, `14,814 MiB` VRAM): `prompt=23` (`spec_acc=26/28 = 92.9%`, `55.3 tok/s`), `prompt=5513` (`gen=128` `39.0 tok/s`, `spec_acc=78/148 = 52.7%`, `suffix_hits=4`).

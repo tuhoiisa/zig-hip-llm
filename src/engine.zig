@@ -1394,7 +1394,7 @@ pub const Engine = struct {
         // Write directly into d_ffn_inp so in_cur is preserved as residual and no D2D copy is needed.
         if (ip % self.attn_res_block_size == 0) {
             const pass_idx: usize = if (slot < self.n_phys) 0 else 1 + (slot - self.n_phys) / (self.core_end - self.core_start);
-            const b_slot: usize = if (ip == 12) (if (pass_idx % 2 == 0) 2 else 3) else blocks.items.len;
+            const b_slot: usize = if (ip == 12) (if (pass_idx % 2 == 0) @as(usize, 3) else 6) else blocks.items.len;
             try self.launchRmsNorm(in_cur, null, self.d_normed_blocks[b_slot], 1, dim);
             try blocks.append(self.alloc, self.d_normed_blocks[b_slot]);
             try self.launchShortConv(self.d_attn_proj, lw.attn_post_conv, null, hist_ao, null, self.d_ffn_inp, dim, 1);
@@ -2526,7 +2526,7 @@ pub const Engine = struct {
 
         if (ip % self.attn_res_block_size == 0) {
             const pass_idx: usize = if (slot < self.n_phys) 0 else 1 + (slot - self.n_phys) / (self.core_end - self.core_start);
-            const b_slot: usize = if (ip == 12) (if (pass_idx % 2 == 0) 2 else 3) else blocks.items.len;
+            const b_slot: usize = if (ip == 12) (if (pass_idx % 2 == 0) @as(usize, 3) else 6) else blocks.items.len;
             try self.launchRmsNorm(in_cur, null, self.d_p_normed_blocks[b_slot], M, dim);
             try blocks.append(self.alloc, self.d_p_normed_blocks[b_slot]);
             var c_arg = self.d_p_attn_proj;
