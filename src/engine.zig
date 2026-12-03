@@ -2441,22 +2441,6 @@ pub const Engine = struct {
                 };
                 const fn_wmma = if (swa) pk.attn_rel_prefill_wmma_f16 else pk.attn_rel_prefill_wmma_q4_0;
                 try self.rt.launch(fn_wmma, self.n_head_kv, (M + 15) / 16, 1, 96, 1, 1, 0, self.stream, &args);
-            } else if (swa and M >= 2 and M <= 8) {
-                var n_splits: u32 = self.swa_n_splits;
-                var sp_arg = self.d_p_attn_split;
-                var sp_args = [_]?*anyopaque{
-                    @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
-                    @ptrCast(&rb_arg),  @ptrCast(&sp_arg), @ptrCast(&ps_arg),
-                    @ptrCast(&nh_arg),  @ptrCast(&nhkv_arg), @ptrCast(&hd_arg), @ptrCast(&c_arg),
-                    @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg),
-                    @ptrCast(&n_splits), @ptrCast(&m_arg),
-                };
-                try self.rt.launch(pk.attn_rel_split_m_wmma_f16, self.n_head_kv, n_splits, 1, 64, 1, 1, 0, self.stream, &sp_args);
-                var cb_args = [_]?*anyopaque{
-                    @ptrCast(&sp_arg), @ptrCast(&s_arg), @ptrCast(&o_arg),
-                    @ptrCast(&nh_arg), @ptrCast(&hd_arg), @ptrCast(&n_splits),
-                };
-                try self.rt.launch(self.k.attn_rel_combine_m_f32, self.n_head, M, 1, 64, 1, 1, 0, self.stream, &cb_args);
             } else if (swa and M <= 8) {
                 var n_splits: u32 = self.swa_n_splits;
                 var sp_arg = self.d_p_attn_split;
@@ -2481,22 +2465,6 @@ pub const Engine = struct {
                     @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg),
                 };
                 try self.rt.launch(pk.attn_rel_prefill_f16, self.n_head, M, 1, 32, 1, 1, 0, self.stream, &args);
-            } else if (M >= 2 and M <= 8) {
-                var n_splits: u32 = 32;
-                var sp_arg = self.d_p_attn_split;
-                var sp_args = [_]?*anyopaque{
-                    @ptrCast(&q_arg),   @ptrCast(&kc_arg), @ptrCast(&vc_arg), @ptrCast(&r_arg),
-                    @ptrCast(&rb_arg),  @ptrCast(&sp_arg), @ptrCast(&ps_arg),
-                    @ptrCast(&nh_arg),  @ptrCast(&nhkv_arg), @ptrCast(&hd_arg), @ptrCast(&c_arg),
-                    @ptrCast(&w_arg),   @ptrCast(&nr_arg), @ptrCast(&ne_arg), @ptrCast(&sc_arg),
-                    @ptrCast(&n_splits), @ptrCast(&m_arg),
-                };
-                try self.rt.launch(pk.attn_rel_split_m_wmma_q4_0, self.n_head_kv, n_splits, 1, 64, 1, 1, 0, self.stream, &sp_args);
-                var cb_args = [_]?*anyopaque{
-                    @ptrCast(&sp_arg), @ptrCast(&s_arg), @ptrCast(&o_arg),
-                    @ptrCast(&nh_arg), @ptrCast(&hd_arg), @ptrCast(&n_splits),
-                };
-                try self.rt.launch(self.k.attn_rel_combine_m_f32, self.n_head, M, 1, 64, 1, 1, 0, self.stream, &cb_args);
             } else if (M <= 8) {
                 var n_splits: u32 = 32;
                 var sp_arg = self.d_p_attn_split;

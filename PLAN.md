@@ -180,3 +180,13 @@
   - `debug_prefill.zig` (deterministic across trials), `main.zig` (`65.09 tok/s` `c1` median, `14,911 MiB` VRAM), `bench_dflash2.zig` (`Code 128/128` parity, `14,622 MiB` VRAM) **PASS**.
   - `bench_prefill_niah.zig`: FP16 **`12/12` parity**, `pp512 = 1,214.10 tok/s`, `pp2048 = 1,271.16 tok/s`; `--fp8-prefill` **`12/12` parity**, `pp512 = 1,356.10 tok/s`, `pp2048 = 1,373.95 tok/s` (`15,305 MiB` VRAM < `15,565 MiB` cap) **PASS**.
   - `run_niah.zig`: 8K FP16 **`1,207.9 tok/s` (`6.8s`) PASS**, 8K `--fp8-prefill` **`1,260.0 tok/s` (`6.5s`) PASS**, 128K (`ctx=131072`) **`890.7 tok/s` (`147.2s`) PASS**.
+
+---
+
+## P2.2 Dispatch Rollback (`attn_rel_split_m_wmma_*` -> `attn_rel_split_m_*`) — **COMPLETE**
+- **Root Cause:** `attn_rel_split_m_wmma_{f16,q4_0}` (`M = 2..8`) incurred high VGPR pressure (~140–160 VGPRs), idle wave 1 for `M <= 5`, and 64 scalar 16-bit LDS loads/thread for `Vs_fa` transpose.
+- **Change ([src/engine.zig](src/engine.zig)):** Removed the `M >= 2 and M <= 8` `attn_rel_split_m_wmma_{f16,q4_0}` dispatch branches in `buildLayerPrefill`, routing all `M <= 8` verify steps directly to the low-VGPR `attn_rel_split_m_f16` and `attn_rel_split_m_q4_0` kernels while keeping P2.1 SoA `Q4_0` KV cache, P0, P1, P3, and P4 intact.
+- **Verified:**
+  - `bench_dflash2.zig`: `Code 128/128` greedy parity (`verify = 31.37 ms`, `43.18 tok/s` at `0.97/4` accept, `14,622 MiB` VRAM < `15,565 MiB`).
+  - Rebuilt `zig-out/server.exe`, `zig-out/launcher.exe`, and `zig-out/server-linux` (`x86_64-linux-gnu`).
+  - Live `server.exe` (`T=0.70`, `14,814 MiB` VRAM): `prompt=23` (`76.9 tok/s`, `spec_acc=25/32 = 78.1%`), `prompt=6761` (`prefill=1,154.1 tok/s`, `gen=128` `31.2 tok/s`, `spec_acc=45/112 = 40.2%`, `suffix_hits=4`).
