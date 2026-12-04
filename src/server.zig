@@ -916,6 +916,7 @@ pub fn main(init: std.process.Init) !void {
     var spec_mode: adaptive.SpecMode = .auto;
     var fp8_prefill = false;
     var kv_f16 = false;
+    var spin_wait = true;
 
     var args_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     _ = args_it.next();
@@ -944,6 +945,8 @@ pub fn main(init: std.process.Init) !void {
             fp8_prefill = true;
         } else if (std.mem.eql(u8, arg, "--kv-f16")) {
             kv_f16 = true;
+        } else if (std.mem.eql(u8, arg, "--no-spin-wait")) {
+            spin_wait = false;
         } else if (std.mem.eql(u8, arg, "--hsaco")) {
             if (args_it.next()) |v| hsaco_path = v;
         } else if (std.mem.eql(u8, arg, "--prefill-hsaco")) {
@@ -962,6 +965,7 @@ pub fn main(init: std.process.Init) !void {
 
     var eng = try engine.Engine.init(alloc, model_path, hsaco_path, full_ctx_cap);
     eng.fp8_prefill = fp8_prefill;
+    eng.spin_wait = spin_wait;
     if (kv_f16) {
         std.debug.print("[server] Warning: --kv-f16 is not supported (full-attention KV uses Q4_0); ignoring --kv-f16\n", .{});
     }

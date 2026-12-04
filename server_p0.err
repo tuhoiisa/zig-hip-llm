@@ -1,0 +1,32 @@
+Loaded Inkling-2-Mini in 6181 ms | VRAM: 14682 MiB | ctx=131072 | spec=auto (n_max=4)
+[wddm] 8s VRAM keep-alive thread started
+OpenAI-compatible server listening on http://127.0.0.1:8080
+[adaptive] dflash2 -> c1 (mean_accept=6/24 = 25.0%, cooldown=32)
+[adaptive] c1 -> dflash2 (code cue)
+[adaptive] dflash2 -> c1 (mean_accept=4/24 = 16.7%, cooldown=64)
+[adaptive] c1 -> dflash2 (code cue)
+[req] prompt=4668 (cached=0, prefill=4668 in 4614.7 ms = 1011.5 tok/s) | gen=64 in 1251.1 ms = 51.2 tok/s | temp=0.70 | spec_acc=23/76 (30.3%)
+[aux-slot] routing 476-tok request to isolated Slot 1
+[req] prompt=476 (cached=0, prefill=476 in 456.1 ms = 1043.6 tok/s) | gen=20 in 378.6 ms = 52.8 tok/s | temp=0.00 | spec_acc=0/0 (0.0%)
+[adaptive] dflash2 -> c1 (mean_accept=7/24 = 29.2%, cooldown=32)
+[req] prompt=4758 (cached=0, prefill=4758 in 4444.6 ms = 1070.5 tok/s) | gen=64 in 1047.7 ms = 61.1 tok/s | temp=0.70 | spec_acc=26/56 (46.4%)
+[adaptive] dflash2 -> c1 (mean_accept=5/24 = 20.8%, cooldown=32)
+[req] prompt=4848 (cached=0, prefill=4848 in 4548.4 ms = 1065.9 tok/s) | gen=64 in 1368.9 ms = 46.8 tok/s | temp=0.00 | spec_acc=22/48 (45.8%)
+[adaptive] dflash2 -> c1 (mean_accept=5/24 = 20.8%, cooldown=32)
+[adaptive] c1 -> dflash2 (cooldown)
+[req] prompt=4938 (cached=0, prefill=4938 in 4589.1 ms = 1076.0 tok/s) | gen=64 in 1208.4 ms = 53.0 tok/s | temp=0.70 | spec_acc=16/44 (36.4%)
+[adaptive] dflash2 -> c1 (mean_accept=5/24 = 20.8%, cooldown=32)
+[req] prompt=5028 (cached=0, prefill=5028 in 4793.3 ms = 1049.0 tok/s) | gen=64 in 1276.6 ms = 50.1 tok/s | temp=0.00 | spec_acc=27/60 (45.0%)
+[adaptive] dflash2 -> c1 (mean_accept=4/24 = 16.7%, cooldown=32)
+[adaptive] c1 -> dflash2 (code cue)
+[req] prompt=5118 (cached=0, prefill=5118 in 4838.6 ms = 1057.7 tok/s) | gen=64 in 1111.0 ms = 57.6 tok/s | temp=0.70 | spec_acc=23/52 (44.2%)
+[adaptive] dflash2 -> c1 (mean_accept=5/24 = 20.8%, cooldown=32)
+[adaptive] c1 -> dflash2 (cooldown)
+[adaptive] dflash2 -> c1 (mean_accept=3/24 = 12.5%, cooldown=64)
+[req] prompt=5208 (cached=0, prefill=5208 in 4895.7 ms = 1063.8 tok/s) | gen=64 in 1747.9 ms = 36.6 tok/s | temp=0.00 | spec_acc=8/48 (16.7%)
+[adaptive] dflash2 -> c1 (mean_accept=7/24 = 29.2%, cooldown=32)
+[req] prompt=5298 (cached=0, prefill=5298 in 4967.8 ms = 1066.5 tok/s) | gen=64 in 1106.4 ms = 57.8 tok/s | temp=0.70 | spec_acc=23/52 (44.2%)
+[aux-slot] routing 40-tok request to isolated Slot 1
+[req] prompt=40 (cached=0, prefill=40 in 116.4 ms = 343.7 tok/s) | gen=32 in 496.1 ms = 64.5 tok/s | temp=0.00 | spec_acc=0/0 (0.0%)
+[aux-slot] routing 476-tok request to isolated Slot 1
+[req] prompt=476 (cached=0, prefill=476 in 418.8 ms = 1136.5 tok/s) | gen=16 in 297.8 ms = 53.7 tok/s | temp=0.00 | spec_acc=0/0 (0.0%)

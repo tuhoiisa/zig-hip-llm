@@ -1,0 +1,2328 @@
+=== FILE: src/sampler.zig ===
+const std = @import("std");
+
+pub const SamplerParams = struct {
+    temperature: f32 = 0.7,
+    top_p: f32 = 0.95,
+    min_p: f32 = 0.05,
+    top_k: u32 = 0, // 0 = disabled
+    repeat_penalty: f32 = 1.0,
+    repeat_last_n: u32 = 64,
+    seed: u64 = 0,
+};
+
+pub const Candidate = struct {
+    id: u32,
+    prob: f32,
+};
+
+pub const SpecVerifyResult = struct {
+    n_accept: usize,
+    next_tok: u32,
+};
+
+pub const Sampler = struct {
+    alloc: std.mem.Allocator,
+    n_vocab: usize,
+    prng: std.Random.DefaultPrng,
+    logits_buf: []f32,
+    cand_buf: []Candidate,
+
+    pub fn init(alloc: std.mem.Allocator, n_vocab: usize, seed: u64) !Sampler {
+        const actual_seed: u64 = if (seed != 0) seed else 0x9E3779B97F4A7C15;
+        return .{
+            .alloc = alloc,
+            .n_vocab = n_vocab,
+            .prng = std.Random.DefaultPrng.init(actual_seed),
+            .logits_buf = try alloc.alloc(f32, n_vocab),
+            .cand_buf = try alloc.alloc(Candidate, n_vocab),
+        };
+    }
+
+    pub fn deinit(self: *Sampler) void {
+        self.alloc.free(self.logits_buf);
+        self.alloc.free(self.cand_buf);
+    }
+
+    pub fn reseed(self: *Sampler, seed: u64) void {
+        if (seed != 0) {
+            self.prng = std.Random.DefaultPrng.init(seed);
+        }
+    }
+
+    fn descByProb(_: void, a: Candidate, b: Candidate) bool {
+        return a.prob > b.prob;
+    }
+
+    fn applyRepeatPenalty(logits: []f32, recent_tokens: []const u32, params: SamplerParams) void {
+        if (params.repeat_penalty == 1.0 or params.repeat_last_n == 0 or recent_tokens.len == 0) return;
+        const win_len = @min(recent_tokens.len, @as(usize, params.repeat_last_n));
+        const window = recent_tokens[recent_tokens.len - win_len ..];
+        for (window, 0..) |tid, i| {
+            if (tid >= logits.len) continue;
+            // Deduplicate within window so a token is penalized once
+            var seen = false;
+            for (window[0..i]) |prev| {
+                if (prev == tid) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            if (logits[tid] > 0.0) {
+                logits[tid] /= params.repeat_penalty;
+            } else {
+                logits[tid] *= params.repeat_penalty;
+            }
+        }
+    }
+
+    pub fn prepareCandidates(
+        self: *Sampler,
+        logits: []f32,
+        recent_tokens: []const u32,
+        params: SamplerParams,
+    ) []Candidate {
+        const n = @min(logits.len, self.n_vocab);
+        applyRepeatPenalty(logits[0..n], recent_tokens, params);
+
+        var max_logit: f32 = -std.math.inf(f32);
+        for (logits[0..n]) |v| {
+            if (v > max_logit) max_logit = v;
+        }
+
+        const temp = @max(params.temperature, 1e-6);
+        const inv_temp = 1.0 / temp;
+        const min_p_thresh: f32 = if (params.min_p > 0.0 and params.min_p < 1.0)
+            max_logit + temp * @log(params.min_p)
+        else
+            -std.math.inf(f32);
+
+        var count: usize = 0;
+        for (logits[0..n], 0..) |v, idx| {
+            if (v >= min_p_thresh) {
+                const p = @exp((v - max_logit) * inv_temp);
+                self.cand_buf[count] = .{ .id = @intCast(idx), .prob = p };
+                count += 1;
+            }
+        }
+        if (count == 0) {
+            // Fallback to argmax if everything was filtered
+            var best_id: u32 = 0;
+            var best_v: f32 = -std.math.inf(f32);
+            for (logits[0..n], 0..) |v, idx| {
+                if (v > best_v) {
+                    best_v = v;
+                    best_id = @intCast(idx);
+                }
+            }
+            self.cand_buf[0] = .{ .id = best_id, .prob = 1.0 };
+            return self.cand_buf[0..1];
+        }
+
+        var cands = self.cand_buf[0..count];
+        std.mem.sort(Candidate, cands, {}, descByProb);
+
+        if (params.top_k > 0 and cands.len > params.top_k) {
+            cands = cands[0..params.top_k];
+        }
+
+        var sum: f32 = 0.0;
+        for (cands) |c| sum += c.prob;
+        if (sum <= 0.0) {
+            cands[0].prob = 1.0;
+            return cands[0..1];
+        }
+        const inv_sum = 1.0 / sum;
+        for (cands) |*c| c.prob *= inv_sum;
+
+        if (params.top_p > 0.0 and params.top_p < 1.0) {
+            var cum: f32 = 0.0;
+            var keep: usize = 0;
+            for (cands, 0..) |c, idx| {
+                cum += c.prob;
+                keep = idx + 1;
+                if (cum >= params.top_p) break;
+            }
+            cands = cands[0..keep];
+            var new_sum: f32 = 0.0;
+            for (cands) |c| new_sum += c.prob;
+            const inv_new = 1.0 / new_sum;
+            for (cands) |*c| c.prob *= inv_new;
+        }
+
+        return cands;
+    }
+
+    pub fn sampleFromCandidates(self: *Sampler, cands: []const Candidate) u32 {
+        if (cands.len == 1) return cands[0].id;
+        const u = self.prng.random().float(f32);
+        var cdf: f32 = 0.0;
+        for (cands) |c| {
+            cdf += c.prob;
+            if (u < cdf) return c.id;
+        }
+        return cands[cands.len - 1].id;
+    }
+
+    pub fn sample(
+        self: *Sampler,
+        logits: []f32,
+        recent_tokens: []const u32,
+        params: SamplerParams,
+    ) u32 {
+        const n = @min(logits.len, self.n_vocab);
+        if (params.temperature <= 0.0) {
+            applyRepeatPenalty(logits[0..n], recent_tokens, params);
+            var best_id: u32 = 0;
+            var best_v: f32 = -std.math.inf(f32);
+            for (logits[0..n], 0..) |v, idx| {
+                if (v > best_v) {
+                    best_v = v;
+                    best_id = @intCast(idx);
+                }
+            }
+            return best_id;
+        }
+        const cands = self.prepareCandidates(logits[0..n], recent_tokens, params);
+        return self.sampleFromCandidates(cands);
+    }
+
+    /// Lossless speculative rejection sampling for deterministic DFlash2 drafts (q_i(d_i) = 1).
+    /// `logits_rows` has `(n_max + 1) * n_vocab` floats with `logit_softcap_f32` already applied.
+    pub fn verifyAndSampleDFlash2(
+        self: *Sampler,
+        drafts: []const u32,
+        logits_rows: []f32,
+        recent_tokens: *std.ArrayList(u32),
+        alloc: std.mem.Allocator,
+        params: SamplerParams,
+    ) !SpecVerifyResult {
+        const n_max = drafts.len;
+        for (0..n_max) |i| {
+            const row = logits_rows[i * self.n_vocab .. (i + 1) * self.n_vocab];
+            const cands = self.prepareCandidates(row, recent_tokens.items, params);
+            const d_tok = drafts[i];
+
+            var p_d: f32 = 0.0;
+            var d_idx: ?usize = null;
+            for (cands, 0..) |c, ci| {
+                if (c.id == d_tok) {
+                    p_d = c.prob;
+                    d_idx = ci;
+                    break;
+                }
+            }
+
+            const u = self.prng.random().float(f32);
+            if (u < p_d) {
+                try recent_tokens.append(alloc, d_tok);
+                continue;
+            }
+
+            // Rejected: sample from normalized residual max(0, p_i - q_i) where q_i(d_tok) = 1
+            if (d_idx) |di| {
+                cands[di].prob = 0.0;
+            }
+            var rem_sum: f32 = 0.0;
+            for (cands) |c| rem_sum += c.prob;
+            if (rem_sum > 0.0) {
+                const inv_rem = 1.0 / rem_sum;
+                for (cands) |*c| c.prob *= inv_rem;
+                const rep_tok = self.sampleFromCandidates(cands);
+                try recent_tokens.append(alloc, rep_tok);
+                return .{ .n_accept = i, .next_tok = rep_tok };
+            } else {
+                // Fallback if p_d was ~1.0 due to float rounding
+                try recent_tokens.append(alloc, d_tok);
+                return .{ .n_accept = i, .next_tok = d_tok };
+            }
+        }
+
+        // All n_max accepted: sample bonus token from row n_max
+        const bonus_row = logits_rows[n_max * self.n_vocab .. (n_max + 1) * self.n_vocab];
+        const bonus_tok = self.sample(bonus_row, recent_tokens.items, params);
+        try recent_tokens.append(alloc, bonus_tok);
+        return .{ .n_accept = n_max, .next_tok = bonus_tok };
+    }
+
+    fn applyRepeatPenaltyTopK(
+        ids: []const u32,
+        vals: []f32,
+        recent_tokens: []const u32,
+        params: SamplerParams,
+    ) void {
+        if (params.repeat_penalty == 1.0 or params.repeat_last_n == 0 or recent_tokens.len == 0) return;
+        const win_len = @min(recent_tokens.len, @as(usize, params.repeat_last_n));
+        const window = recent_tokens[recent_tokens.len - win_len ..];
+        for (ids, 0..) |tid, k| {
+            var found = false;
+            for (window) |w| {
+                if (w == tid) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) {
+                if (vals[k] > 0.0) {
+                    vals[k] /= params.repeat_penalty;
+                } else {
+                    vals[k] *= params.repeat_penalty;
+                }
+            }
+        }
+    }
+
+    pub fn prepareCandidatesTop64(
+        self: *Sampler,
+        ids: []const u32,
+        vals_in: []const f32,
+        sum_exp_in: f32,
+        recent_tokens: []const u32,
+        params: SamplerParams,
+    ) []Candidate {
+        var local_vals: [64]f32 = undefined;
+        const n = @min(ids.len, 64);
+        @memcpy(local_vals[0..n], vals_in[0..n]);
+
+        const orig_max = local_vals[0];
+        const temp = @max(params.temperature, 1e-6);
+        const inv_temp = 1.0 / temp;
+        var adj_sum_exp = sum_exp_in;
+
+        if (params.repeat_penalty != 1.0 and params.repeat_last_n > 0 and recent_tokens.len > 0) {
+            var old_vals: [64]f32 = undefined;
+            @memcpy(old_vals[0..n], local_vals[0..n]);
+            applyRepeatPenaltyTopK(ids[0..n], local_vals[0..n], recent_tokens, params);
+            for (0..n) |i| {
+                if (local_vals[i] != old_vals[i]) {
+                    adj_sum_exp -= @exp((old_vals[i] - orig_max) * inv_temp);
+                    adj_sum_exp += @exp((local_vals[i] - orig_max) * inv_temp);
+                }
+            }
+        }
+
+        var max_v: f32 = -std.math.inf(f32);
+        for (local_vals[0..n]) |v| {
+            if (v > max_v) max_v = v;
+        }
+        const scale_adj = @exp((orig_max - max_v) * inv_temp);
+        const total_exp = @max(adj_sum_exp * scale_adj, 1e-12);
+
+        const min_p_thresh: f32 = if (params.min_p > 0.0 and params.min_p < 1.0)
+            max_v + temp * @log(params.min_p)
+        else
+            -std.math.inf(f32);
+
+        var count: usize = 0;
+        for (0..n) |i| {
+            const v = local_vals[i];
+            if (v >= min_p_thresh) {
+                const p = @exp((v - max_v) * inv_temp) / total_exp;
+                self.cand_buf[count] = .{ .id = ids[i], .prob = p };
+                count += 1;
+            }
+        }
+        if (count == 0) {
+            self.cand_buf[0] = .{ .id = ids[0], .prob = 1.0 };
+            return self.cand_buf[0..1];
+        }
+
+        var cands = self.cand_buf[0..count];
+        if (params.repeat_penalty != 1.0) {
+            std.mem.sort(Candidate, cands, {}, descByProb);
+        }
+        if (params.top_k > 0 and cands.len > params.top_k) {
+            cands = cands[0..params.top_k];
+        }
+        if (params.top_p > 0.0 and params.top_p < 1.0) {
+            var cum: f32 = 0.0;
+            var keep: usize = 0;
+            for (cands, 0..) |c, idx| {
+                cum += c.prob;
+                keep = idx + 1;
+                if (cum >= params.top_p) break;
+            }
+            cands = cands[0..keep];
+        }
+
+        var sum: f32 = 0.0;
+        for (cands) |c| sum += c.prob;
+        if (sum <= 0.0) {
+            cands[0].prob = 1.0;
+            return cands[0..1];
+        }
+        const inv_sum = 1.0 / sum;
+        for (cands) |*c| c.prob *= inv_sum;
+        return cands;
+    }
+
+    pub fn sampleTop64(
+        self: *Sampler,
+        ids: []const u32,
+        vals: []const f32,
+        sum_exp: f32,
+        recent_tokens: []const u32,
+        params: SamplerParams,
+    ) u32 {
+        if (params.temperature <= 0.0) {
+            if (params.repeat_penalty == 1.0) return ids[0];
+            var local_vals: [64]f32 = undefined;
+            const n = @min(ids.len, 64);
+            @memcpy(local_vals[0..n], vals[0..n]);
+            applyRepeatPenaltyTopK(ids[0..n], local_vals[0..n], recent_tokens, params);
+            var best_i: usize = 0;
+            for (1..n) |i| {
+                if (local_vals[i] > local_vals[best_i]) best_i = i;
+            }
+            return ids[best_i];
+        }
+        const cands = self.prepareCandidatesTop64(ids, vals, sum_exp, recent_tokens, params);
+        return self.sampleFromCandidates(cands);
+    }
+
+    pub fn verifyAndSampleDFlash2Top64(
+        self: *Sampler,
+        drafts: []const u32,
+        tk_ids: []const u32,
+        tk_vals: []const f32,
+        tk_sum_exp: []const f32,
+        recent_tokens: *std.ArrayList(u32),
+        alloc: std.mem.Allocator,
+        params: SamplerParams,
+    ) !SpecVerifyResult {
+        const n_max = drafts.len;
+        for (0..n_max) |i| {
+            const ids = tk_ids[i * 64 .. (i + 1) * 64];
+            const vals = tk_vals[i * 64 .. (i + 1) * 64];
+            const cands = self.prepareCandidatesTop64(ids, vals, tk_sum_exp[i], recent_tokens.items, params);
+            const d_tok = drafts[i];
+
+            var p_d: f32 = 0.0;
+            var d_idx: ?usize = null;
+            for (cands, 0..) |c, ci| {
+                if (c.id == d_tok) {
+                    p_d = c.prob;
+                    d_idx = ci;
+                    break;
+                }
+            }
+
+            const u = self.prng.random().float(f32);
+            if (u < p_d) {
+                try recent_tokens.append(alloc, d_tok);
+                continue;
+            }
+
+            if (d_idx) |di| {
+                cands[di].prob = 0.0;
+            }
+            var rem_sum: f32 = 0.0;
+            for (cands) |c| rem_sum += c.prob;
+            if (rem_sum > 0.0) {
+                const inv_rem = 1.0 / rem_sum;
+                for (cands) |*c| c.prob *= inv_rem;
+                const rep_tok = self.sampleFromCandidates(cands);
+                try recent_tokens.append(alloc, rep_tok);
+                return .{ .n_accept = i, .next_tok = rep_tok };
+            } else {
+                try recent_tokens.append(alloc, d_tok);
+                return .{ .n_accept = i, .next_tok = d_tok };
+            }
+        }
+
+        const b_ids = tk_ids[n_max * 64 .. (n_max + 1) * 64];
+        const b_vals = tk_vals[n_max * 64 .. (n_max + 1) * 64];
+        const bonus_tok = self.sampleTop64(b_ids, b_vals, tk_sum_exp[n_max], recent_tokens.items, params);
+        try recent_tokens.append(alloc, bonus_tok);
+        return .{ .n_accept = n_max, .next_tok = bonus_tok };
+    }
+};
+
+=== FILE: src/server.zig ===
+const std = @import("std");
+const builtin = @import("builtin");
+const gguf = @import("gguf.zig");
+const hip = @import("hip.zig");
+const tokenizer = @import("tokenizer.zig");
+const engine = @import("engine.zig");
+const dflash2 = @import("dflash2.zig");
+const sampler = @import("sampler.zig");
+const prefix_cache = @import("prefix_cache.zig");
+const adaptive = @import("adaptive.zig");
+
+extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) std.os.windows.BOOL;
+extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) std.os.windows.BOOL;
+
+fn nowNs() u64 {
+    if (builtin.os.tag == .windows) {
+        var cnt: i64 = 0;
+        var freq: i64 = 0;
+        _ = QueryPerformanceCounter(&cnt);
+        _ = QueryPerformanceFrequency(&freq);
+        return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq)));
+    } else {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @intCast(@as(i128, ts.sec) * 1_000_000_000 + ts.nsec);
+    }
+}
+
+const ServerState = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    gpu_mutex: std.Io.Mutex = .init,
+    eng: engine.Engine,
+    tok: tokenizer.Tokenizer,
+    draft: ?dflash2.DFlash2Draft = null,
+    cache: prefix_cache.PrefixCache,
+    samp: sampler.Sampler,
+    verify_logits_buf: []f32,
+    n_max: usize,
+    spec_mode: adaptive.SpecMode,
+    model_name: []const u8,
+    d_keepalive: ?*anyopaque = null,
+    keepalive_stop: std.atomic.Value(bool) = .init(false),
+};
+
+fn keepAliveThread(state: *ServerState) void {
+    _ = state.eng.rt.hipSetDevice(0);
+    while (!state.keepalive_stop.load(.acquire)) {
+        state.io.sleep(.fromSeconds(8), .awake) catch {};
+        if (state.keepalive_stop.load(.acquire)) break;
+        if (state.gpu_mutex.tryLock()) {
+            defer state.gpu_mutex.unlock(state.io);
+            if (state.d_keepalive) |ptr| {
+                _ = state.eng.rt.hipMemsetAsync(ptr, 0, 1, state.eng.stream);
+                _ = state.eng.rt.hipStreamSynchronize(state.eng.stream);
+            }
+        }
+    }
+}
+
+const cors_headers = [_]std.http.Header{
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
+    .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization" },
+};
+
+const json_cors_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
+    .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization" },
+};
+
+const sse_cors_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "text/event-stream; charset=utf-8" },
+    .{ .name = "cache-control", .value = "no-cache" },
+    .{ .name = "connection", .value = "keep-alive" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
+    .{ .name = "access-control-allow-headers", .value = "Content-Type, Authorization" },
+};
+
+const BufWriter = struct {
+    list: *std.ArrayList(u8),
+    alloc: std.mem.Allocator,
+
+    fn writeAll(self: *BufWriter, bytes: []const u8) !void {
+        try self.list.appendSlice(self.alloc, bytes);
+    }
+
+    fn writeByte(self: *BufWriter, b: u8) !void {
+        try self.list.append(self.alloc, b);
+    }
+
+    fn print(self: *BufWriter, comptime fmt: []const u8, args: anytype) !void {
+        const s = try std.fmt.allocPrint(self.alloc, fmt, args);
+        try self.list.appendSlice(self.alloc, s);
+    }
+};
+
+fn writeJsonString(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x08 => try w.writeAll("\\b"),
+            0x0C => try w.writeAll("\\f"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u{x:0>4}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn jsonGetF32(obj: std.json.ObjectMap, key: []const u8, default_val: f32) f32 {
+    const val = obj.get(key) orelse return default_val;
+    return switch (val) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => default_val,
+    };
+}
+
+fn jsonGetU32(obj: std.json.ObjectMap, key: []const u8, default_val: u32) u32 {
+    const val = obj.get(key) orelse return default_val;
+    return switch (val) {
+        .integer => |i| if (i >= 0) @intCast(i) else default_val,
+        .float => |f| if (f >= 0) @intFromFloat(f) else default_val,
+        else => default_val,
+    };
+}
+
+fn jsonGetU64(obj: std.json.ObjectMap, key: []const u8, default_val: u64) u64 {
+    const val = obj.get(key) orelse return default_val;
+    return switch (val) {
+        .integer => |i| if (i >= 0) @intCast(i) else default_val,
+        .float => |f| if (f >= 0) @intFromFloat(f) else default_val,
+        else => default_val,
+    };
+}
+
+fn jsonGetBool(obj: std.json.ObjectMap, key: []const u8, default_val: bool) bool {
+    const val = obj.get(key) orelse return default_val;
+    return switch (val) {
+        .bool => |b| b,
+        else => default_val,
+    };
+}
+
+fn jsonGetStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn extractContentText(alloc: std.mem.Allocator, val: std.json.Value) ![]const u8 {
+    switch (val) {
+        .string => |s| return s,
+        .array => |arr| {
+            var buf: std.ArrayList(u8) = .empty;
+            for (arr.items) |part| {
+                if (part == .string) {
+                    try buf.appendSlice(alloc, part.string);
+                } else if (part == .object) {
+                    if (part.object.get("text")) |tv| {
+                        if (tv == .string) try buf.appendSlice(alloc, tv.string);
+                    }
+                }
+            }
+            return try buf.toOwnedSlice(alloc);
+        },
+        else => return "",
+    }
+}
+
+const TokenStreamRouter = struct {
+    in_thinking: bool = false,
+    started_content: bool = false,
+    utf8_dec: tokenizer.Utf8StreamDecoder = .{},
+    piece_buf: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *TokenStreamRouter, alloc: std.mem.Allocator) void {
+        self.piece_buf.deinit(alloc);
+    }
+
+    const EmittedPiece = struct {
+        text: []const u8,
+        is_reasoning: bool,
+    };
+
+    fn processToken(
+        self: *TokenStreamRouter,
+        alloc: std.mem.Allocator,
+        tok: *const tokenizer.Tokenizer,
+        tid: u32,
+    ) !?EmittedPiece {
+        if (tok.content_thinking_id) |id| {
+            if (tid == id) {
+                self.in_thinking = true;
+                return null;
+            }
+        }
+        if (tok.content_text_id) |id| {
+            if (tid == id) {
+                self.in_thinking = false;
+                self.started_content = true;
+                return null;
+            }
+        }
+        if (tok.end_message_id) |id| {
+            if (tid == id) {
+                self.in_thinking = false;
+                return null;
+            }
+        }
+        if (tok.isControlToken(tid)) {
+            return null;
+        }
+
+        const raw_bytes = try tok.decodeToken(alloc, tid);
+        defer alloc.free(raw_bytes);
+        try self.utf8_dec.push(raw_bytes, &self.piece_buf, alloc);
+        if (self.piece_buf.items.len == 0) return null;
+        return .{
+            .text = self.piece_buf.items,
+            .is_reasoning = self.in_thinking,
+        };
+    }
+};
+
+fn sendSseDelta(
+    bw: *std.http.BodyWriter,
+    model_name: []const u8,
+    text: []const u8,
+    is_reasoning: bool,
+) !void {
+    const w = &bw.writer;
+    try w.writeAll("data: {\"id\":\"chatcmpl-local\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":");
+    try writeJsonString(w, model_name);
+    try w.writeAll(",\"choices\":[{\"index\":0,\"delta\":{");
+    if (is_reasoning) {
+        try w.writeAll("\"reasoning_content\":");
+    } else {
+        try w.writeAll("\"content\":");
+    }
+    try writeJsonString(w, text);
+    try w.writeAll("},\"finish_reason\":null}]}\n\n");
+    try bw.writer.flush();
+}
+
+fn sendSseFinish(bw: *std.http.BodyWriter, model_name: []const u8, reason: []const u8) !void {
+    const w = &bw.writer;
+    try w.writeAll("data: {\"id\":\"chatcmpl-local\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":");
+    try writeJsonString(w, model_name);
+    try w.writeAll(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
+    try writeJsonString(w, reason);
+    try w.writeAll("}]}\n\ndata: [DONE]\n\n");
+    try bw.end();
+}
+
+fn verifyDispatchGreedy(
+    eng: *engine.Engine,
+    m_verify: usize,
+    cur_pos: u32,
+    block_in: *const [8]u32,
+    verify_out: *[8]u32,
+) !void {
+    switch (m_verify) {
+        8 => try eng.verifyBlockNGraph(8, cur_pos, block_in, eng.k.gemm_m4_q6_k, verify_out),
+        6 => try eng.verifyBlockNGraph(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, verify_out[0..6]),
+        5 => try eng.verifyBlockNGraph(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, verify_out[0..5]),
+        4 => try eng.verifyBlockNGraph(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, verify_out[0..4]),
+        else => try eng.runBlock(cur_pos, block_in[0..m_verify], true, eng.k.gemm_m4_q6_k, verify_out[0..m_verify]),
+    }
+}
+
+fn verifyDispatchTop64(
+    eng: *engine.Engine,
+    m_verify: usize,
+    cur_pos: u32,
+    block_in: *const [8]u32,
+    temp: f32,
+    tk_ids: []u32,
+    tk_vals: []f32,
+    tk_sum_exp: []f32,
+) !void {
+    switch (m_verify) {
+        8 => try eng.verifyBlockNGraphTop64(8, cur_pos, block_in, eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
+        6 => try eng.verifyBlockNGraphTop64(6, cur_pos, block_in[0..6], eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
+        5 => try eng.verifyBlockNGraphTop64(5, cur_pos, block_in[0..5], eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
+        4 => try eng.verifyBlockNGraphTop64(4, cur_pos, block_in[0..4], eng.k.gemm_m4_q6_k, temp, tk_ids, tk_vals, tk_sum_exp),
+        else => unreachable,
+    }
+}
+
+fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !void {
+    var arena = std.heap.ArenaAllocator.init(state.alloc);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var body_buf: [8192]u8 = undefined;
+    const body_reader = try req.readerExpectContinue(&body_buf);
+    const body = try body_reader.allocRemaining(alloc, .limited(8 * 1024 * 1024));
+
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch {
+        try req.respond("{\"error\":{\"message\":\"Invalid JSON\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    };
+    if (parsed.value != .object) {
+        try req.respond("{\"error\":{\"message\":\"Expected JSON object\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    }
+    const obj = parsed.value.object;
+
+    const stream = jsonGetBool(obj, "stream", false);
+    const max_tokens: usize = @intCast(jsonGetU32(obj, "max_tokens", jsonGetU32(obj, "max_completion_tokens", 2048)));
+    const sparams = sampler.SamplerParams{
+        .temperature = jsonGetF32(obj, "temperature", 0.7),
+        .top_p = jsonGetF32(obj, "top_p", 0.95),
+        .min_p = jsonGetF32(obj, "min_p", 0.05),
+        .top_k = jsonGetU32(obj, "top_k", 0),
+        .repeat_penalty = jsonGetF32(obj, "repeat_penalty", 1.0),
+        .repeat_last_n = jsonGetU32(obj, "repeat_last_n", 64),
+        .seed = jsonGetU64(obj, "seed", 0),
+    };
+    const reasoning_effort = jsonGetStr(obj, "reasoning_effort");
+
+    // Parse stop strings
+    var stop_strings: std.ArrayList([]const u8) = .empty;
+    if (obj.get("stop")) |sv| {
+        if (sv == .string) {
+            try stop_strings.append(alloc, sv.string);
+        } else if (sv == .array) {
+            for (sv.array.items) |item| {
+                if (item == .string) try stop_strings.append(alloc, item.string);
+            }
+        }
+    }
+
+    // Parse messages
+    const msgs_val = obj.get("messages") orelse {
+        try req.respond("{\"error\":{\"message\":\"Missing messages\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    };
+    if (msgs_val != .array) {
+        try req.respond("{\"error\":{\"message\":\"messages must be an array\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    }
+
+    var chat_msgs: std.ArrayList(tokenizer.ChatMessage) = .empty;
+    for (msgs_val.array.items) |mv| {
+        if (mv != .object) continue;
+        const mobj = mv.object;
+        const role = jsonGetStr(mobj, "role") orelse "user";
+        const content_val = mobj.get("content") orelse std.json.Value{ .string = "" };
+        const content = try extractContentText(alloc, content_val);
+        try chat_msgs.append(alloc, .{
+            .role = role,
+            .content = content,
+            .name = jsonGetStr(mobj, "name"),
+            .reasoning_content = jsonGetStr(mobj, "reasoning_content"),
+        });
+    }
+
+    const formatted = try tokenizer.formatChatPrompt(alloc, chat_msgs.items, reasoning_effort);
+    const prompt_ids = try state.tok.encode(alloc, formatted.text);
+    if (prompt_ids.len == 0) {
+        try req.respond("{\"error\":{\"message\":\"Empty prompt\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    }
+
+    var sys_tok_len: usize = 0;
+    if (formatted.system_prefix_char_len > 0 and formatted.system_prefix_char_len < formatted.text.len) {
+        const sys_ids = try state.tok.encode(alloc, formatted.text[0..formatted.system_prefix_char_len]);
+        if (sys_ids.len < prompt_ids.len and std.mem.eql(u32, sys_ids, prompt_ids[0..sys_ids.len])) {
+            sys_tok_len = sys_ids.len;
+        }
+    }
+
+    // Serialize GPU inference
+    state.gpu_mutex.lockUncancelable(state.io);
+    defer state.gpu_mutex.unlock(state.io);
+
+    if (sparams.seed != 0) state.samp.reseed(sparams.seed);
+
+    const t_prefill0 = nowNs();
+    const lookup = try state.cache.preparePrefill(&state.eng, prompt_ids);
+    const prefix_cache_hit = lookup.start_pos;
+
+    var recent_tokens: std.ArrayList(u32) = .empty;
+    try recent_tokens.appendSlice(alloc, prompt_ids);
+
+    var first_tok: u32 = 0;
+    const use_sampling = (sparams.temperature > 0.0 or sparams.repeat_penalty != 1.0);
+
+    if (lookup.exact_hit) {
+        if (state.draft) |*df| {
+            try df.resetAt(@intCast(prompt_ids.len));
+        }
+        first_tok = lookup.cached_next_tok;
+        if (use_sampling) {
+            first_tok = try state.eng.sampleLastPrefillLogits(&state.samp, recent_tokens.items, sparams);
+        }
+        try state.eng.setPos(@intCast(prompt_ids.len));
+    } else {
+        var cur_start: usize = lookup.start_pos;
+        if (cur_start == 0 and sys_tok_len > 0 and sys_tok_len < prompt_ids.len) {
+            _ = try state.eng.prefillFrom(prompt_ids[0..sys_tok_len], 0);
+            try state.cache.saveCheckpoint(&state.eng, 0, sys_tok_len, 0);
+            cur_start = sys_tok_len;
+        }
+
+        if (state.draft) |*df| {
+            const rem = prompt_ids.len - cur_start;
+            const tail: usize = @min(16, rem);
+            if (rem > tail) {
+                _ = try state.eng.prefillFrom(prompt_ids[cur_start .. prompt_ids.len - tail], @intCast(cur_start));
+                cur_start = prompt_ids.len - tail;
+            }
+            try df.resetAt(@intCast(cur_start));
+            var cp = cur_start;
+            while (cp < prompt_ids.len) {
+                const chunk_len = @min(8, prompt_ids.len - cp);
+                const is_last = (cp + chunk_len == prompt_ids.len);
+                var tmp_out: [8]u32 = undefined;
+                try state.eng.runBlock(
+                    @intCast(cp),
+                    prompt_ids[cp .. cp + chunk_len],
+                    true,
+                    if (is_last) state.eng.k.gemm_m4_q6_k else null,
+                    if (is_last) tmp_out[0..chunk_len] else null,
+                );
+                try df.injectContext(state.eng.d_p_taps, @intCast(chunk_len), @intCast(chunk_len), @intCast(cp));
+                if (is_last) {
+                    if (use_sampling) {
+                        first_tok = try state.eng.samplePrefillRowTop64(chunk_len - 1, &state.samp, recent_tokens.items, sparams);
+                    } else {
+                        first_tok = tmp_out[chunk_len - 1];
+                    }
+                }
+                cp += chunk_len;
+            }
+            try state.eng.setPos(@intCast(prompt_ids.len));
+        } else {
+            first_tok = try state.eng.prefillFrom(prompt_ids[cur_start..], @intCast(cur_start));
+            if (use_sampling) {
+                first_tok = try state.eng.sampleLastPrefillLogits(&state.samp, recent_tokens.items, sparams);
+            }
+        }
+    }
+    const prefill_ns = nowNs() - t_prefill0;
+    const prefilled_new = prompt_ids.len - prefix_cache_hit;
+    const prefill_tps: f64 = if (prefill_ns > 0 and prefilled_new > 0)
+        @as(f64, @floatFromInt(prefilled_new)) / (@as(f64, @floatFromInt(prefill_ns)) / 1e9)
+    else
+        0.0;
+
+    var bw_opt: ?std.http.BodyWriter = null;
+    var sse_buf: [4096]u8 = undefined;
+    if (stream) {
+        bw_opt = try req.respondStreaming(&sse_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .extra_headers = &sse_cors_headers,
+            },
+        });
+    }
+
+    var router = TokenStreamRouter{};
+    defer router.deinit(alloc);
+
+    var content_acc: std.ArrayList(u8) = .empty;
+    var reasoning_acc: std.ArrayList(u8) = .empty;
+
+    var cur_pos: u32 = @intCast(prompt_ids.len);
+    var anchor: u32 = first_tok;
+    var completion_tokens: usize = 0;
+    var finish_reason: []const u8 = "length";
+
+    var ctrl = adaptive.AdaptiveController.init(state.spec_mode, state.draft != null);
+    var total_spec_accepted: usize = 0;
+    var total_spec_drafted: usize = 0;
+    var reseed_warmup: usize = 0;
+
+    const t_dec0 = nowNs();
+
+    // Emit first_tok
+    if (!state.tok.isStopToken(anchor)) {
+        try recent_tokens.append(alloc, anchor);
+        completion_tokens += 1;
+        if (try router.processToken(alloc, &state.tok, anchor)) |ep| {
+            if (bw_opt) |*bw| {
+                try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+            } else if (ep.is_reasoning) {
+                try reasoning_acc.appendSlice(alloc, ep.text);
+            } else {
+                try content_acc.appendSlice(alloc, ep.text);
+            }
+        }
+    } else {
+        finish_reason = "stop";
+    }
+
+    const n_max = state.n_max;
+    const m_verify = n_max + 1;
+    const n_vocab = state.eng.n_vocab_unpadded;
+
+    while (completion_tokens < max_tokens and !std.mem.eql(u8, finish_reason, "stop")) {
+        if (reseed_warmup > 0 and state.draft != null) {
+            var df = &state.draft.?;
+            const next_tok = try state.eng.stepTokenCaptureTaps(anchor, cur_pos, &state.samp, recent_tokens.items, sparams);
+            try df.injectContext(state.eng.d_p_taps, 1, 1, cur_pos);
+            cur_pos += 1;
+            try state.eng.setPos(cur_pos);
+            reseed_warmup -= 1;
+            if (state.tok.isStopToken(next_tok)) {
+                finish_reason = "stop";
+                break;
+            }
+            try recent_tokens.append(alloc, next_tok);
+            completion_tokens += 1;
+            if (try router.processToken(alloc, &state.tok, next_tok)) |ep| {
+                if (bw_opt) |*bw| {
+                    try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+                } else if (ep.is_reasoning) {
+                    try reasoning_acc.appendSlice(alloc, ep.text);
+                } else {
+                    try content_acc.appendSlice(alloc, ep.text);
+                }
+            }
+            anchor = next_tok;
+        } else if (ctrl.mode == .dflash2 and state.draft != null) {
+            var df = &state.draft.?;
+            var drafts: [7]u32 = undefined;
+            try df.draftBlock(anchor, cur_pos, drafts[0..n_max]);
+
+            var block_in: [8]u32 = undefined;
+            block_in[0] = anchor;
+            for (0..n_max) |i| block_in[i + 1] = drafts[i];
+
+            var verify_out: [8]u32 = undefined;
+            var n_accept: usize = 0;
+            var next_tok: u32 = 0;
+            if (use_sampling and (m_verify == 4 or m_verify == 5 or m_verify == 6 or m_verify == 8)) {
+                var tk_ids: [8 * 64]u32 = undefined;
+                var tk_vals: [8 * 64]f32 = undefined;
+                var tk_sum_exp: [8]f32 = undefined;
+                try verifyDispatchTop64(&state.eng, m_verify, cur_pos, &block_in, sparams.temperature, &tk_ids, &tk_vals, &tk_sum_exp);
+                const res = try state.samp.verifyAndSampleDFlash2Top64(
+                    drafts[0..n_max],
+                    tk_ids[0 .. m_verify * 64],
+                    tk_vals[0 .. m_verify * 64],
+                    tk_sum_exp[0..m_verify],
+                    &recent_tokens,
+                    alloc,
+                    sparams,
+                );
+                n_accept = res.n_accept;
+                next_tok = res.next_tok;
+            } else if (use_sampling) {
+                try state.eng.runBlock(cur_pos, block_in[0..m_verify], true, state.eng.k.gemm_m4_q6_k, verify_out[0..m_verify]);
+                for (0..m_verify) |m| {
+                    try state.eng.copyPrefillLogitsRow(m, state.verify_logits_buf[m * n_vocab .. (m + 1) * n_vocab]);
+                }
+                const res = try state.samp.verifyAndSampleDFlash2(
+                    drafts[0..n_max],
+                    state.verify_logits_buf[0 .. m_verify * n_vocab],
+                    &recent_tokens,
+                    alloc,
+                    sparams,
+                );
+                n_accept = res.n_accept;
+                next_tok = res.next_tok;
+            } else {
+                try verifyDispatchGreedy(&state.eng, m_verify, cur_pos, &block_in, &verify_out);
+                while (n_accept < n_max and verify_out[n_accept] == drafts[n_accept]) : (n_accept += 1) {
+                    try recent_tokens.append(alloc, drafts[n_accept]);
+                }
+                next_tok = verify_out[n_accept];
+                try recent_tokens.append(alloc, next_tok);
+            }
+
+            total_spec_accepted += n_accept;
+            total_spec_drafted += n_max;
+            ctrl.recordVerifyStep(n_accept, n_max);
+
+            // Rollback conv_hist to checkpoint `n_accept`
+            try state.eng.restoreConvHistCheckpoint(n_accept);
+            if (n_accept > 0) {
+                try df.injectContext(state.eng.d_p_taps, @intCast(n_accept), @intCast(m_verify), cur_pos);
+            }
+            cur_pos += @intCast(n_accept + 1);
+            try state.eng.setPos(cur_pos);
+
+            // Emit accepted draft tokens + next_tok
+            for (0..n_accept) |i| {
+                const dt = drafts[i];
+                if (state.tok.isStopToken(dt)) {
+                    finish_reason = "stop";
+                    break;
+                }
+                if (completion_tokens >= max_tokens) break;
+                completion_tokens += 1;
+                if (try router.processToken(alloc, &state.tok, dt)) |ep| {
+                    if (bw_opt) |*bw| {
+                        try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+                    } else if (ep.is_reasoning) {
+                        try reasoning_acc.appendSlice(alloc, ep.text);
+                    } else {
+                        try content_acc.appendSlice(alloc, ep.text);
+                    }
+                }
+            }
+            if (std.mem.eql(u8, finish_reason, "stop") or completion_tokens >= max_tokens) break;
+
+            if (state.tok.isStopToken(next_tok)) {
+                finish_reason = "stop";
+                break;
+            }
+            completion_tokens += 1;
+            if (try router.processToken(alloc, &state.tok, next_tok)) |ep| {
+                if (bw_opt) |*bw| {
+                    try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+                } else if (ep.is_reasoning) {
+                    try reasoning_acc.appendSlice(alloc, ep.text);
+                } else {
+                    try content_acc.appendSlice(alloc, ep.text);
+                }
+            }
+            anchor = next_tok;
+
+            // Check stop strings
+            for (stop_strings.items) |ss| {
+                if (content_acc.items.len >= ss.len and std.mem.endsWith(u8, content_acc.items, ss)) {
+                    finish_reason = "stop";
+                    break;
+                }
+            }
+        } else {
+            // c1 decode path
+            const next_tok = try state.eng.stepTokenSampled(anchor, &state.samp, recent_tokens.items, sparams);
+            cur_pos += 1;
+            if (state.tok.isStopToken(next_tok)) {
+                finish_reason = "stop";
+                break;
+            }
+            try recent_tokens.append(alloc, next_tok);
+            completion_tokens += 1;
+
+            var piece_for_cue: []const u8 = "";
+            if (try router.processToken(alloc, &state.tok, next_tok)) |ep| {
+                piece_for_cue = ep.text;
+                if (bw_opt) |*bw| {
+                    try sendSseDelta(bw, state.model_name, ep.text, ep.is_reasoning);
+                } else if (ep.is_reasoning) {
+                    try reasoning_acc.appendSlice(alloc, ep.text);
+                } else {
+                    try content_acc.appendSlice(alloc, ep.text);
+                }
+            }
+            anchor = next_tok;
+
+            // Check adaptive promotion c1 -> dflash2 with clean 4-token graphed warm-up re-seed
+            if (state.draft != null and ctrl.onC1Token(piece_for_cue)) {
+                var df = &state.draft.?;
+                try df.resetAt(cur_pos);
+                reseed_warmup = 4;
+            }
+        }
+    }
+
+    const dec_ns = nowNs() - t_dec0;
+    const decode_tps: f64 = if (dec_ns > 0 and completion_tokens > 0)
+        @as(f64, @floatFromInt(completion_tokens)) / (@as(f64, @floatFromInt(dec_ns)) / 1e9)
+    else
+        0.0;
+    const spec_accept_pct: f64 = if (total_spec_drafted > 0)
+        (@as(f64, @floatFromInt(total_spec_accepted)) / @as(f64, @floatFromInt(total_spec_drafted))) * 100.0
+    else
+        0.0;
+
+    std.debug.print(
+        "[req] prompt={d} (cached={d}, prefill={d} in {d:.1} ms = {d:.1} tok/s) | gen={d} in {d:.1} ms = {d:.1} tok/s | temp={d:.2} | spec_acc={d}/{d} ({d:.1}%)\n",
+        .{
+            prompt_ids.len,
+            prefix_cache_hit,
+            prefilled_new,
+            @as(f64, @floatFromInt(prefill_ns)) / 1e6,
+            prefill_tps,
+            completion_tokens,
+            @as(f64, @floatFromInt(dec_ns)) / 1e6,
+            decode_tps,
+            sparams.temperature,
+            total_spec_accepted,
+            total_spec_drafted,
+            spec_accept_pct,
+        },
+    );
+
+    // Update prefix cache for next turn
+    try state.cache.updateCachedTokens(recent_tokens.items, anchor);
+    try state.cache.saveCheckpoint(&state.eng, 1, recent_tokens.items.len, anchor);
+
+    if (bw_opt) |*bw| {
+        try sendSseFinish(bw, state.model_name, finish_reason);
+    } else {
+        var resp_buf: std.ArrayList(u8) = .empty;
+        var w = BufWriter{ .list = &resp_buf, .alloc = alloc };
+        try w.writeAll("{\"id\":\"chatcmpl-local\",\"object\":\"chat.completion\",\"created\":1700000000,\"model\":");
+        try writeJsonString(&w, state.model_name);
+        try w.writeAll(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        try writeJsonString(&w, content_acc.items);
+        if (reasoning_acc.items.len > 0) {
+            try w.writeAll(",\"reasoning_content\":");
+            try writeJsonString(&w, reasoning_acc.items);
+        }
+        try w.writeAll("},\"finish_reason\":");
+        try writeJsonString(&w, finish_reason);
+        try w.print(
+            "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}},\"timings\":{{\"prefill_tps\":{d:.2},\"decode_tps\":{d:.2},\"prefix_cache_hit\":{d},\"spec_accept_pct\":{d:.1}}}}}",
+            .{
+                prompt_ids.len,
+                completion_tokens,
+                prompt_ids.len + completion_tokens,
+                prefill_tps,
+                decode_tps,
+                prefix_cache_hit,
+                spec_accept_pct,
+            },
+        );
+        try req.respond(resp_buf.items, .{ .status = .ok, .extra_headers = &json_cors_headers });
+    }
+}
+
+fn handleConnection(state: *ServerState, stream: std.Io.net.Stream) void {
+    defer stream.close(state.io);
+    _ = state.eng.rt.hipSetDevice(0);
+    var read_buf: [16384]u8 = undefined;
+    var write_buf: [16384]u8 = undefined;
+    var net_reader = stream.reader(state.io, &read_buf);
+    var net_writer = stream.writer(state.io, &write_buf);
+    var http_srv = std.http.Server.init(&net_reader.interface, &net_writer.interface);
+
+    while (true) {
+        var req = http_srv.receiveHead() catch return;
+        const target = req.head.target;
+        const method = req.head.method;
+
+        if (method == .OPTIONS) {
+            req.respond("", .{ .status = .no_content, .extra_headers = &cors_headers }) catch return;
+            continue;
+        }
+
+        if (method == .GET and std.mem.eql(u8, target, "/health")) {
+            req.respond("{\"status\":\"ok\"}", .{ .status = .ok, .extra_headers = &json_cors_headers }) catch return;
+            continue;
+        }
+
+        if (method == .GET and std.mem.eql(u8, target, "/v1/models")) {
+            var buf: [512]u8 = undefined;
+            const json = std.fmt.bufPrint(
+                &buf,
+                "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"local\"}}]}}",
+                .{state.model_name},
+            ) catch return;
+            req.respond(json, .{ .status = .ok, .extra_headers = &json_cors_headers }) catch return;
+            continue;
+        }
+
+        if (method == .POST and std.mem.eql(u8, target, "/v1/chat/completions")) {
+            handleChatCompletions(state, &req) catch |err| {
+                std.debug.print("[server] error handling /v1/chat/completions: {}\n", .{err});
+                req.respond("{\"error\":{\"message\":\"Internal server error\"}}", .{ .status = .internal_server_error, .extra_headers = &json_cors_headers }) catch return;
+            };
+            continue;
+        }
+
+        req.respond("{\"error\":{\"message\":\"Not found\"}}", .{ .status = .not_found, .extra_headers = &json_cors_headers }) catch return;
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    const alloc = std.heap.page_allocator;
+    const io = init.io;
+
+    var model_path: [:0]const u8 = "models/Inkling-2-Mini-APEX-I-MiniPlus-V2.1.gguf";
+    var draft_path: [:0]const u8 = "models/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf";
+    var hsaco_path: [:0]const u8 = "kernels/inkling_decode.hsaco";
+    var prefill_hsaco_path: [:0]const u8 = "kernels/inkling_prefill.hsaco";
+    var draft_hsaco_path: [:0]const u8 = "kernels/dflash2.hsaco";
+    var host: []const u8 = "127.0.0.1";
+    var port: u16 = 8080;
+    var n_max: usize = 4;
+    var no_draft = false;
+    var ctx_override: ?u32 = null;
+    var spec_mode: adaptive.SpecMode = .auto;
+    var fp8_prefill = false;
+    var kv_f16 = false;
+
+    var args_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
+    _ = args_it.next();
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--model")) {
+            if (args_it.next()) |v| model_path = v;
+        } else if (std.mem.eql(u8, arg, "--draft")) {
+            if (args_it.next()) |v| draft_path = v;
+        } else if (std.mem.eql(u8, arg, "--no-draft")) {
+            no_draft = true;
+        } else if (std.mem.eql(u8, arg, "--ctx")) {
+            if (args_it.next()) |v| ctx_override = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, arg, "--n-max")) {
+            if (args_it.next()) |v| n_max = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, arg, "--spec-mode")) {
+            if (args_it.next()) |v| {
+                if (std.mem.eql(u8, v, "auto")) spec_mode = .auto else if (std.mem.eql(u8, v, "dflash2")) spec_mode = .dflash2 else if (std.mem.eql(u8, v, "off")) spec_mode = .off;
+            }
+        } else if (std.mem.eql(u8, arg, "--host")) {
+            if (args_it.next()) |v| host = try alloc.dupe(u8, v);
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            if (args_it.next()) |v| port = try std.fmt.parseInt(u16, v, 10);
+        } else if (std.mem.eql(u8, arg, "--fp8-prefill")) {
+            fp8_prefill = true;
+        } else if (std.mem.eql(u8, arg, "--kv-f16")) {
+            kv_f16 = true;
+        } else if (std.mem.eql(u8, arg, "--hsaco")) {
+            if (args_it.next()) |v| hsaco_path = v;
+        } else if (std.mem.eql(u8, arg, "--prefill-hsaco")) {
+            if (args_it.next()) |v| prefill_hsaco_path = v;
+        } else if (std.mem.eql(u8, arg, "--draft-hsaco")) {
+            if (args_it.next()) |v| draft_hsaco_path = v;
+        }
+    }
+
+    const full_ctx_cap: u32 = ctx_override orelse if (no_draft) 262144 else 131072;
+
+    const t0 = nowNs();
+    var gf = try gguf.GgufFile.open(alloc, model_path);
+    defer gf.close();
+    const tok = try tokenizer.Tokenizer.init(alloc, &gf);
+
+    var eng = try engine.Engine.init(alloc, model_path, hsaco_path, full_ctx_cap);
+    eng.fp8_prefill = fp8_prefill;
+    if (kv_f16) eng.kv_q4rot = false;
+    try eng.initPrefill(prefill_hsaco_path);
+
+    var draft_opt: ?dflash2.DFlash2Draft = null;
+    if (!no_draft and spec_mode != .off) {
+        draft_opt = dflash2.DFlash2Draft.init(alloc, &eng, draft_path, draft_hsaco_path) catch |err| blk: {
+            std.debug.print("[server] Warning: could not load draft model ({}): falling back to c1\n", .{err});
+            break :blk null;
+        };
+    }
+
+    const n_vocab = eng.n_vocab_unpadded;
+    var state = ServerState{
+        .alloc = alloc,
+        .io = io,
+        .eng = eng,
+        .tok = tok,
+        .draft = draft_opt,
+        .cache = try prefix_cache.PrefixCache.init(alloc, eng.totalConvHistBytes()),
+        .samp = try sampler.Sampler.init(alloc, n_vocab, 0),
+        .verify_logits_buf = try alloc.alloc(f32, 8 * n_vocab),
+        .n_max = @min(@max(n_max, 1), 7),
+        .spec_mode = if (draft_opt != null) spec_mode else .off,
+        .model_name = "Inkling-2-Mini",
+        .d_keepalive = try eng.rt.alloc(64),
+    };
+
+    const load_ms = (nowNs() - t0) / 1_000_000;
+    const vram_mib = try state.eng.vramUsedMiB();
+    std.debug.print("Loaded {s} in {d} ms | VRAM: {d} MiB | ctx={d} | spec={s} (n_max={d})\n", .{
+        state.model_name,
+        load_ms,
+        vram_mib,
+        full_ctx_cap,
+        @tagName(state.spec_mode),
+        state.n_max,
+    });
+
+    var ka_thread: ?std.Thread = null;
+    if (builtin.os.tag == .windows) {
+        ka_thread = try std.Thread.spawn(.{}, keepAliveThread, .{&state});
+        std.debug.print("[wddm] 8s VRAM keep-alive thread started\n", .{});
+    }
+
+    const addr = try std.Io.net.IpAddress.parse(host, port);
+    var tcp_server = try addr.listen(io, .{ .reuse_address = true });
+    defer tcp_server.deinit(io);
+    std.debug.print("OpenAI-compatible server listening on http://{s}:{d}\n", .{ host, port });
+
+    while (true) {
+        const stream = tcp_server.accept(io) catch |err| {
+            std.debug.print("[server] accept error: {}\n", .{err});
+            continue;
+        };
+        const t = std.Thread.spawn(.{}, handleConnection, .{ &state, stream }) catch {
+            handleConnection(&state, stream);
+            continue;
+        };
+        t.detach();
+    }
+}
+
+=== FILE: src/suffix.zig ===
+const std = @import("std");
+
+/// Zero-VRAM CPU Suffix / N-gram speculative drafter.
+/// Indexes 4-grams and 3-grams in token history for <5us draft proposals
+/// on repetitive code, JSON, and edits; falls back to DSpark when unmatched.
+pub const SuffixMatcher = struct {
+    alloc: std.mem.Allocator,
+    history: std.ArrayList(u32),
+    map4: std.AutoHashMap(u64, u32),
+    map3: std.AutoHashMap(u64, u32),
+
+    pub fn init(alloc: std.mem.Allocator) SuffixMatcher {
+        return .{
+            .alloc = alloc,
+            .history = .empty,
+            .map4 = std.AutoHashMap(u64, u32).init(alloc),
+            .map3 = std.AutoHashMap(u64, u32).init(alloc),
+        };
+    }
+
+    pub fn deinit(self: *SuffixMatcher) void {
+        self.history.deinit(self.alloc);
+        self.map4.deinit();
+        self.map3.deinit();
+    }
+
+    pub fn reset(self: *SuffixMatcher) void {
+        self.history.clearRetainingCapacity();
+        self.map4.clearRetainingCapacity();
+        self.map3.clearRetainingCapacity();
+    }
+
+    inline fn hash3(a: u32, b: u32, c: u32) u64 {
+        var h: u64 = @as(u64, a) *% 0x9e3779b97f4a7c15;
+        h = (h ^ @as(u64, b)) *% 0xbf58476d1ce4e5b9;
+        h = (h ^ @as(u64, c)) *% 0x94d049bb133111eb;
+        return h ^ (h >> 31);
+    }
+
+    inline fn hash4(a: u32, b: u32, c: u32, d: u32) u64 {
+        var h = hash3(a, b, c);
+        h = (h ^ @as(u64, d)) *% 0x9e3779b97f4a7c15;
+        return h ^ (h >> 29);
+    }
+
+    pub fn push(self: *SuffixMatcher, tok: u32) !void {
+        const n = self.history.items.len;
+        if (n >= 3) {
+            const h3 = hash3(self.history.items[n - 3], self.history.items[n - 2], self.history.items[n - 1]);
+            try self.map3.put(h3, @intCast(n));
+        }
+        if (n >= 4) {
+            const h4 = hash4(self.history.items[n - 4], self.history.items[n - 3], self.history.items[n - 2], self.history.items[n - 1]);
+            try self.map4.put(h4, @intCast(n));
+        }
+        try self.history.append(self.alloc, tok);
+    }
+
+    pub fn draft(self: *const SuffixMatcher, out_drafts: []u32) usize {
+        const items = self.history.items;
+        const n = items.len;
+        if (n >= 4) {
+            const h4 = hash4(items[n - 4], items[n - 3], items[n - 2], items[n - 1]);
+            if (self.map4.get(h4)) |pos| {
+                const avail = n - pos;
+                const take = @min(out_drafts.len, avail);
+                if (take == out_drafts.len) {
+                    @memcpy(out_drafts, items[pos .. pos + take]);
+                    return take;
+                }
+            }
+        }
+        return 0;
+    }
+};
+
+=== FILE: src/tokenizer.zig ===
+const std = @import("std");
+const gguf = @import("gguf.zig");
+
+pub const Tokenizer = struct {
+    tokens: []const []const u8,
+    token_to_id: std.StringHashMap(u32),
+    merges: std.StringHashMap(u32), // "tokA tokB" -> rank
+    eos_id: u32,
+    eot_id: u32,
+    pad_id: u32,
+    model_end_id: ?u32,
+    content_thinking_id: ?u32,
+    content_text_id: ?u32,
+    end_message_id: ?u32,
+    message_model_id: ?u32,
+    allocator: std.mem.Allocator,
+    byte_to_unicode: [256][]const u8,
+    unicode_to_byte: std.StringHashMap(u8),
+
+    pub fn init(allocator: std.mem.Allocator, gf: *const gguf.GgufFile) !Tokenizer {
+        const tokens_val = gf.kv_map.get("tokenizer.ggml.tokens") orelse return error.MissingTokens;
+        const tokens = switch (tokens_val) {
+            .array_str => |arr| arr,
+            else => return error.InvalidTokensType,
+        };
+
+        var token_to_id = std.StringHashMap(u32).init(allocator);
+        try token_to_id.ensureTotalCapacity(@intCast(tokens.len));
+        for (tokens, 0..) |tok, idx| {
+            try token_to_id.put(tok, @intCast(idx));
+        }
+
+        var merges = std.StringHashMap(u32).init(allocator);
+        if (gf.kv_map.get("tokenizer.ggml.merges")) |mval| {
+            switch (mval) {
+                .array_str => |arr| {
+                    try merges.ensureTotalCapacity(@intCast(arr.len));
+                    for (arr, 0..) |m, rank| {
+                        try merges.put(m, @intCast(rank));
+                    }
+                },
+                else => {},
+            }
+        }
+
+        const eos_id: u32 = if (gf.kv_map.get("tokenizer.ggml.eos_token_id")) |v| switch (v) {
+            .u32 => |x| x,
+            .i32 => |x| @intCast(x),
+            else => 200006,
+        } else 200006;
+
+        const eot_id: u32 = if (gf.kv_map.get("tokenizer.ggml.eot_token_id")) |v| switch (v) {
+            .u32 => |x| x,
+            .i32 => |x| @intCast(x),
+            else => eos_id,
+        } else eos_id;
+
+        const pad_id: u32 = if (gf.kv_map.get("tokenizer.ggml.padding_token_id")) |v| switch (v) {
+            .u32 => |x| x,
+            .i32 => |x| @intCast(x),
+            else => 199999,
+        } else 199999;
+
+        // Build GPT-2 byte-level BPE mapping
+        var b2u: [256][]const u8 = undefined;
+        var u2b = std.StringHashMap(u8).init(allocator);
+        var extra: u21 = 256;
+        for (0..256) |b| {
+            const is_direct = (b >= '!' and b <= '~') or (b >= 0xA1 and b <= 0xAC) or (b >= 0xAE and b <= 0xFF);
+            const cp: u21 = if (is_direct) @intCast(b) else blk: {
+                const c = extra;
+                extra += 1;
+                break :blk c;
+            };
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+            const s = try allocator.dupe(u8, buf[0..n]);
+            b2u[b] = s;
+            try u2b.put(s, @intCast(b));
+        }
+
+        return .{
+            .tokens = tokens,
+            .token_to_id = token_to_id,
+            .merges = merges,
+            .eos_id = eos_id,
+            .eot_id = eot_id,
+            .pad_id = pad_id,
+            .model_end_id = token_to_id.get("<|content_model_end_sampling|>"),
+            .content_thinking_id = token_to_id.get("<|content_thinking|>"),
+            .content_text_id = token_to_id.get("<|content_text|>"),
+            .end_message_id = token_to_id.get("<|end_message|>"),
+            .message_model_id = token_to_id.get("<|message_model|>"),
+            .allocator = allocator,
+            .byte_to_unicode = b2u,
+            .unicode_to_byte = u2b,
+        };
+    }
+
+    pub fn isStopToken(self: *const Tokenizer, id: u32) bool {
+        if (id == self.eos_id or id == self.eot_id) return true;
+        if (self.model_end_id) |mid| {
+            if (id == mid) return true;
+        }
+        return false;
+    }
+
+    pub fn isControlToken(self: *const Tokenizer, id: u32) bool {
+        if (self.isStopToken(id)) return true;
+        if (id == self.pad_id) return true;
+        if (self.message_model_id) |m| if (id == m) return true;
+        if (self.content_text_id) |m| if (id == m) return true;
+        if (self.content_thinking_id) |m| if (id == m) return true;
+        if (self.end_message_id) |m| if (id == m) return true;
+        if (id < self.tokens.len) {
+            const t = self.tokens[id];
+            if (t.len >= 4 and std.mem.startsWith(u8, t, "<|") and std.mem.endsWith(u8, t, "|>")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn encode(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        // GPT-2 byte-level BPE encode with atomic <|...|> special-token matching
+        var out: std.ArrayList(u32) = .empty;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (i + 4 <= text.len and text[i] == '<' and text[i + 1] == '|') {
+                const max_end = @min(i + 64, text.len);
+                if (std.mem.indexOf(u8, text[i + 2 .. max_end], "|>")) |rel_close| {
+                    const close_end = i + 2 + rel_close + 2;
+                    if (self.token_to_id.get(text[i..close_end])) |sid| {
+                        try out.append(allocator, sid);
+                        i = close_end;
+                        continue;
+                    }
+                }
+            }
+            // Split into chunks: optional leading space + word/non-space, or single newline/punct
+            var end = i + 1;
+            if (text[i] == ' ' and end < text.len and text[end] != ' ' and text[end] != '\n' and !(end + 1 < text.len and text[end] == '<' and text[end + 1] == '|')) {
+                end += 1;
+                while (end < text.len and isWordChar(text[end])) : (end += 1) {}
+            } else if (isWordChar(text[i])) {
+                while (end < text.len and isWordChar(text[end])) : (end += 1) {}
+            } else if (text[i] >= 0x80) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+                end = @min(i + seq_len, text.len);
+            }
+            try self.encodeChunk(allocator, text[i..end], &out);
+            i = end;
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn isWordChar(c: u8) bool {
+        return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+    }
+
+    fn encodeChunk(self: *const Tokenizer, allocator: std.mem.Allocator, chunk: []const u8, out: *std.ArrayList(u32)) !void {
+        var syms: std.ArrayList([]const u8) = .empty;
+        defer syms.deinit(allocator);
+        for (chunk) |b| {
+            try syms.append(allocator, self.byte_to_unicode[b]);
+        }
+
+        while (syms.items.len >= 2) {
+            var best_rank: u32 = std.math.maxInt(u32);
+            var best_idx: ?usize = null;
+            for (0..syms.items.len - 1) |idx| {
+                const pair = try std.fmt.allocPrint(allocator, "{s} {s}", .{ syms.items[idx], syms.items[idx + 1] });
+                defer allocator.free(pair);
+                if (self.merges.get(pair)) |r| {
+                    if (r < best_rank) {
+                        best_rank = r;
+                        best_idx = idx;
+                    }
+                }
+            }
+            if (best_idx) |idx| {
+                const merged = try std.fmt.allocPrint(allocator, "{s}{s}", .{ syms.items[idx], syms.items[idx + 1] });
+                syms.items[idx] = merged;
+                _ = syms.orderedRemove(idx + 1);
+            } else {
+                break;
+            }
+        }
+
+        for (syms.items) |s| {
+            if (self.token_to_id.get(s)) |id| {
+                try out.append(allocator, id);
+            }
+        }
+    }
+
+    pub fn decodeToken(self: *const Tokenizer, allocator: std.mem.Allocator, id: u32) ![]u8 {
+        if (id >= self.tokens.len) return try allocator.dupe(u8, "");
+        const raw = self.tokens[id];
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < raw.len) {
+            const len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 1;
+            const end = @min(i + len, raw.len);
+            const slice = raw[i..end];
+            if (self.unicode_to_byte.get(slice)) |b| {
+                try out.append(allocator, b);
+            } else {
+                try out.appendSlice(allocator, slice);
+            }
+            i = end;
+        }
+        return out.toOwnedSlice(allocator);
+    }
+};
+
+pub const Utf8StreamDecoder = struct {
+    buf: [8]u8 = undefined,
+    len: usize = 0,
+
+    pub fn push(self: *Utf8StreamDecoder, bytes: []const u8, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        out.clearRetainingCapacity();
+        for (bytes) |b| {
+            self.buf[self.len] = b;
+            self.len += 1;
+            const expected = std.unicode.utf8ByteSequenceLength(self.buf[0]) catch {
+                // Invalid leading byte, emit replacement or raw byte and reset
+                try out.append(alloc, self.buf[0]);
+                if (self.len > 1) {
+                    std.mem.copyForwards(u8, self.buf[0 .. self.len - 1], self.buf[1..self.len]);
+                }
+                self.len -= 1;
+                continue;
+            };
+            if (self.len == expected) {
+                if (std.unicode.utf8ValidateSlice(self.buf[0..self.len])) {
+                    try out.appendSlice(alloc, self.buf[0..self.len]);
+                } else {
+                    try out.appendSlice(alloc, "\xEF\xBF\xBD");
+                }
+                self.len = 0;
+            } else if (self.len > expected) {
+                self.len = 0;
+            }
+        }
+    }
+
+    pub fn flush(self: *Utf8StreamDecoder, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+        out.clearRetainingCapacity();
+        if (self.len > 0) {
+            try out.appendSlice(alloc, "\xEF\xBF\xBD");
+            self.len = 0;
+        }
+    }
+};
+
+pub const ChatMessage = struct {
+    role: []const u8,
+    content: []const u8,
+    name: ?[]const u8 = null,
+    reasoning_content: ?[]const u8 = null,
+};
+
+pub const FormattedPrompt = struct {
+    text: []u8,
+    system_prefix_char_len: usize,
+};
+
+fn emitThinkingEffort(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, effort: ?[]const u8) !void {
+    var eff_str: []const u8 = "0.9";
+    if (effort) |e| {
+        const trimmed = std.mem.trim(u8, e, " \t\r\n");
+        if (std.mem.eql(u8, trimmed, "none")) {
+            eff_str = "0";
+        } else if (std.mem.eql(u8, trimmed, "minimal")) {
+            eff_str = "0.1";
+        } else if (std.mem.eql(u8, trimmed, "low")) {
+            eff_str = "0.2";
+        } else if (std.mem.eql(u8, trimmed, "medium")) {
+            eff_str = "0.7";
+        } else if (std.mem.eql(u8, trimmed, "high")) {
+            eff_str = "0.9";
+        } else if (std.mem.eql(u8, trimmed, "xhigh") or std.mem.eql(u8, trimmed, "max")) {
+            eff_str = "0.99";
+        } else if (trimmed.len > 0) {
+            eff_str = trimmed;
+        }
+    }
+    try buf.appendSlice(alloc, "<|message_system|><|content_text|>Thinking effort level: ");
+    try buf.appendSlice(alloc, eff_str);
+    try buf.appendSlice(alloc, "<|end_message|>");
+}
+
+/// Formats OpenAI chat messages using Inkling-2-Mini's GGUF chat_template.
+pub fn formatChatPrompt(
+    alloc: std.mem.Allocator,
+    messages: []const ChatMessage,
+    reasoning_effort: ?[]const u8,
+) !FormattedPrompt {
+    var buf: std.ArrayList(u8) = .empty;
+    var effort_emitted = false;
+    var sys_prefix_len: usize = 0;
+
+    for (messages) |msg| {
+        if (!effort_emitted and !std.mem.eql(u8, msg.role, "system")) {
+            try emitThinkingEffort(&buf, alloc, reasoning_effort);
+            effort_emitted = true;
+            sys_prefix_len = buf.items.len;
+        }
+
+        const role_tok: []const u8 = if (std.mem.eql(u8, msg.role, "user"))
+            "<|message_user|>"
+        else if (std.mem.eql(u8, msg.role, "assistant"))
+            "<|message_model|>"
+        else if (std.mem.eql(u8, msg.role, "system"))
+            "<|message_system|>"
+        else if (std.mem.eql(u8, msg.role, "tool"))
+            "<|message_tool|>"
+        else
+            "<|message_user|>";
+
+        if (std.mem.eql(u8, msg.role, "assistant")) {
+            if (msg.reasoning_content) |rc| {
+                if (rc.len > 0) {
+                    try buf.appendSlice(alloc, role_tok);
+                    if (msg.name) |n| try buf.appendSlice(alloc, n);
+                    try buf.appendSlice(alloc, "<|content_thinking|>");
+                    try buf.appendSlice(alloc, rc);
+                    try buf.appendSlice(alloc, "<|end_message|>");
+                }
+            }
+        }
+
+        if (msg.content.len > 0 or !std.mem.eql(u8, msg.role, "assistant")) {
+            try buf.appendSlice(alloc, role_tok);
+            if (msg.name) |n| {
+                if (std.mem.eql(u8, msg.role, "tool") or std.mem.eql(u8, msg.role, "assistant")) {
+                    try buf.appendSlice(alloc, n);
+                }
+            }
+            try buf.appendSlice(alloc, "<|content_text|>");
+            try buf.appendSlice(alloc, msg.content);
+            try buf.appendSlice(alloc, "<|end_message|>");
+        }
+
+        if (std.mem.eql(u8, msg.role, "assistant")) {
+            try buf.appendSlice(alloc, "<|content_model_end_sampling|>");
+        }
+    }
+
+    if (!effort_emitted) {
+        try emitThinkingEffort(&buf, alloc, reasoning_effort);
+        sys_prefix_len = buf.items.len;
+    }
+
+    return .{
+        .text = try buf.toOwnedSlice(alloc),
+        .system_prefix_char_len = sys_prefix_len,
+    };
+}
+
+=== FILE: kernels/inkling_prefill.c (tail) ===
+void moe_grouped_fp8_iq3_s(const uint8_t* __restrict__ W,
+                           const float* __restrict__ x_all,
+                           const uint32_t* __restrict__ exp_counts,
+                           const uint32_t* __restrict__ exp_offsets,
+                           const uint32_t* __restrict__ pair_tok,
+                           const uint32_t* __restrict__ pair_slot,
+                           float* __restrict__ y_all,
+                           uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    for (uint32_t i = tid; i < 512; i += 128) lds_iq3_grid[i] = iq3s_grid[i];
+
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane_id = tid & 31;
+    uint32_t lane_row = lane_id & 15;
+    uint32_t lane_hi = (lane_id >> 4) * 8;
+    uint32_t row_base = __builtin_amdgcn_workgroup_id_x() * 64;
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 8;
+    uint64_t m_plane_off = ((uint64_t)128 * out_dim * nb) * 96;
+
+    uint32_t r_load = tid >> 1;
+    uint32_t h_load = tid & 1;
+    uint32_t t_load = tid >> 3;
+    uint32_t k_load = (tid & 7) * 4;
+
+    for (uint32_t base = 0; base < count; base += 32) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 32) n_tile = 32;
+        if (tid < n_tile) {
+            lds_moe_toks[tid] = pair_tok[off + base + tid];
+            lds_moe_slots[tid] = pair_slot[off + base + tid];
+        }
+        LDS_BARRIER();
+
+        float8 acc0 = {0,0,0,0,0,0,0,0};
+        float8 acc1 = {0,0,0,0,0,0,0,0};
+        uint32_t row = row_base + r_load;
+        int valid_row = (row < out_dim);
+
+        for (uint32_t b = 0; b < nb; b++) {
+            float d = 0.0f;
+            uint32_t qh0 = 0, qh1 = 0, sc32 = 0;
+            const uint8_t* qp = 0;
+            if (valid_row) {
+                uint64_t blk_idx = ((uint64_t)exp_id * out_dim + row) * nb + b;
+                qp = W + blk_idx * 96;
+                const uint8_t* mp = W + m_plane_off + blk_idx * 14;
+                uint16_t d_u16;
+                __builtin_memcpy(&d_u16, mp, 2);
+                d = fp16_to_f32(d_u16);
+                __builtin_memcpy(&qh0, mp + 2, 4);
+                __builtin_memcpy(&qh1, mp + 6, 4);
+                __builtin_memcpy(&sc32, mp + 10, 4);
+            }
+            for (uint32_t ib32 = 0; ib32 < 8; ib32 += 2) {
+                for (uint32_t bk = 0; bk < 2; bk++) {
+                    uint32_t ib = ib32 + bk;
+                    uint32_t k_off = bk * 32;
+                    uint32_t s_off = ((b << 3) + ib) << 5;
+                    if (t_load < n_tile) {
+                        float4 xv = *(const float4*)(x_all + (uint64_t)lds_moe_toks[t_load] * in_dim + s_off + k_load);
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                    } else {
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = 0;
+                    }
+                    if (n_tile > 16) {
+                        uint32_t t1 = t_load + 16;
+                        if (t1 < n_tile) {
+                            float4 xv = *(const float4*)(x_all + (uint64_t)lds_moe_toks[t1] * in_dim + s_off + k_load);
+                            *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                        } else {
+                            *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = 0;
+                        }
+                    }
+
+                    if (valid_row) {
+                        uint32_t sc_byte = (sc32 >> ((ib >> 1) * 8)) & 0xFF;
+                        float db = d * (float)(1 + 2 * ((ib & 1) ? (sc_byte >> 4) : (sc_byte & 0xF)));
+                        uint32_t qh = ((ib < 4 ? qh0 : qh1) >> ((ib & 3) * 8)) & 0xFF;
+                        const uint8_t* qs = qp + ib * 8;
+                        const uint8_t* signs = qp + 64 + ib * 4;
+                        for (int ll = 0; ll < 2; ll++) {
+                            int l = h_load * 2 + ll;
+                            uint32_t g1 = lds_iq3_grid[qs[2*l+0] | (((uint32_t)qh << (8 - 2*l)) & 256)];
+                            uint32_t g2 = lds_iq3_grid[qs[2*l+1] | (((uint32_t)qh << (7 - 2*l)) & 256)];
+                            uint8_t sg = signs[l];
+                            int2 pv = cvt_pk_fp8_x8(
+                                db * (float)((g1 >>  0) & 0xFF) * ((sg &   1) ? -1.0f : 1.0f),
+                                db * (float)((g1 >>  8) & 0xFF) * ((sg &   2) ? -1.0f : 1.0f),
+                                db * (float)((g1 >> 16) & 0xFF) * ((sg &   4) ? -1.0f : 1.0f),
+                                db * (float)((g1 >> 24) & 0xFF) * ((sg &   8) ? -1.0f : 1.0f),
+                                db * (float)((g2 >>  0) & 0xFF) * ((sg &  16) ? -1.0f : 1.0f),
+                                db * (float)((g2 >>  8) & 0xFF) * ((sg &  32) ? -1.0f : 1.0f),
+                                db * (float)((g2 >> 16) & 0xFF) * ((sg &  64) ? -1.0f : 1.0f),
+                                db * (float)((g2 >> 24) & 0xFF) * ((sg & 128) ? -1.0f : 1.0f)
+                            );
+                            *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + ll * 8]) = pv;
+                        }
+                    } else {
+                        int2 z = {0, 0};
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16]) = z;
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + 8]) = z;
+                    }
+                }
+                LDS_BARRIER();
+
+                uint32_t warp_r = warp_id * 16;
+                for (uint32_t ks = 0; ks < 64; ks += 16) {
+                    int2 b0 = *(const __attribute__((address_space(3))) int2*)(&Bs_moe_fp8[(warp_r + lane_row) * 80 + ks + lane_hi]);
+                    int2 a0 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[lane_row * 80 + ks + lane_hi]);
+                    acc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, acc0);
+                    if (n_tile > 16) {
+                        int2 a2 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[(16 + lane_row) * 80 + ks + lane_hi]);
+                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a2, b0, acc1);
+                    }
+                }
+                LDS_BARRIER();
+            }
+        }
+
+        uint32_t c_row = row_base + warp_id * 16 + lane_row;
+        if (c_row < out_dim) {
+            for (int j = 0; j < 8; j++) {
+                uint32_t t = (lane_id >> 4) * 8 + j;
+                if (t < n_tile) y_all[((uint64_t)lds_moe_toks[t] * 8 + lds_moe_slots[t]) * out_dim + c_row] = acc0[j];
+                if (t + 16 < n_tile) y_all[((uint64_t)lds_moe_toks[t + 16] * 8 + lds_moe_slots[t + 16]) * out_dim + c_row] = acc1[j];
+            }
+        }
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(128, 128)))
+void moe_grouped_fp8_iq3_xxs(const uint8_t* __restrict__ W,
+                             const float* __restrict__ x_all,
+                             const uint32_t* __restrict__ exp_counts,
+                             const uint32_t* __restrict__ exp_offsets,
+                             const uint32_t* __restrict__ pair_tok,
+                             const uint32_t* __restrict__ pair_slot,
+                             float* __restrict__ y_all,
+                             uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    for (uint32_t i = tid; i < 256; i += 128) lds_iq3_grid[i] = iq3xxs_grid[i];
+
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane_id = tid & 31;
+    uint32_t lane_row = lane_id & 15;
+    uint32_t lane_hi = (lane_id >> 4) * 8;
+    uint32_t row_base = __builtin_amdgcn_workgroup_id_x() * 64;
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 8;
+    const uint16_t* d_base = (const uint16_t*)(W + ((uint64_t)128 * out_dim * nb) * 96);
+
+    uint32_t r_load = tid >> 1;
+    uint32_t h_load = tid & 1;
+    uint32_t t_load = tid >> 3;
+    uint32_t k_load = (tid & 7) * 4;
+
+    for (uint32_t base = 0; base < count; base += 32) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 32) n_tile = 32;
+        if (tid < n_tile) {
+            lds_moe_toks[tid] = pair_tok[off + base + tid];
+            lds_moe_slots[tid] = pair_slot[off + base + tid];
+        }
+        LDS_BARRIER();
+
+        float8 acc0 = {0,0,0,0,0,0,0,0};
+        float8 acc1 = {0,0,0,0,0,0,0,0};
+        uint32_t row = row_base + r_load;
+        int valid_row = (row < out_dim);
+
+        for (uint32_t b = 0; b < nb; b++) {
+            float d = 0.0f;
+            const uint8_t* qp = 0;
+            if (valid_row) {
+                uint64_t blk_idx = ((uint64_t)exp_id * out_dim + row) * nb + b;
+                d = fp16_to_f32(d_base[blk_idx]);
+                qp = W + blk_idx * 96;
+            }
+            for (uint32_t ib32 = 0; ib32 < 8; ib32 += 2) {
+                for (uint32_t bk = 0; bk < 2; bk++) {
+                    uint32_t ib = ib32 + bk;
+                    uint32_t k_off = bk * 32;
+                    uint32_t s_off = ((b << 3) + ib) << 5;
+                    if (t_load < n_tile) {
+                        float4 xv = *(const float4*)(x_all + (uint64_t)lds_moe_toks[t_load] * in_dim + s_off + k_load);
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                    } else {
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = 0;
+                    }
+                    if (n_tile > 16) {
+                        uint32_t t1 = t_load + 16;
+                        if (t1 < n_tile) {
+                            float4 xv = *(const float4*)(x_all + (uint64_t)lds_moe_toks[t1] * in_dim + s_off + k_load);
+                            *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                        } else {
+                            *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = 0;
+                        }
+                    }
+
+                    if (valid_row) {
+                        const uint8_t* qs = qp + ib * 8;
+                        uint32_t aux32;
+                        __builtin_memcpy(&aux32, qp + 64 + ib * 4, 4);
+                        float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+                        for (int ll = 0; ll < 2; ll++) {
+                            int l = h_load * 2 + ll;
+                            uint8_t sg = ksigns_iq2xs[(aux32 >> (7*l)) & 127];
+                            uint32_t g1 = lds_iq3_grid[qs[2*l+0]];
+                            uint32_t g2 = lds_iq3_grid[qs[2*l+1]];
+                            int2 pv = cvt_pk_fp8_x8(
+                                db * (float)((g1 >>  0) & 0xFF) * ((sg &   1) ? -1.0f : 1.0f),
+                                db * (float)((g1 >>  8) & 0xFF) * ((sg &   2) ? -1.0f : 1.0f),
+                                db * (float)((g1 >> 16) & 0xFF) * ((sg &   4) ? -1.0f : 1.0f),
+                                db * (float)((g1 >> 24) & 0xFF) * ((sg &   8) ? -1.0f : 1.0f),
+                                db * (float)((g2 >>  0) & 0xFF) * ((sg &  16) ? -1.0f : 1.0f),
+                                db * (float)((g2 >>  8) & 0xFF) * ((sg &  32) ? -1.0f : 1.0f),
+                                db * (float)((g2 >> 16) & 0xFF) * ((sg &  64) ? -1.0f : 1.0f),
+                                db * (float)((g2 >> 24) & 0xFF) * ((sg & 128) ? -1.0f : 1.0f)
+                            );
+                            *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + ll * 8]) = pv;
+                        }
+                    } else {
+                        int2 z = {0, 0};
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16]) = z;
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + 8]) = z;
+                    }
+                }
+                LDS_BARRIER();
+
+                uint32_t warp_r = warp_id * 16;
+                for (uint32_t ks = 0; ks < 64; ks += 16) {
+                    int2 b0 = *(const __attribute__((address_space(3))) int2*)(&Bs_moe_fp8[(warp_r + lane_row) * 80 + ks + lane_hi]);
+                    int2 a0 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[lane_row * 80 + ks + lane_hi]);
+                    acc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, acc0);
+                    if (n_tile > 16) {
+                        int2 a2 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[(16 + lane_row) * 80 + ks + lane_hi]);
+                        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a2, b0, acc1);
+                    }
+                }
+                LDS_BARRIER();
+            }
+        }
+
+        uint32_t c_row = row_base + warp_id * 16 + lane_row;
+        if (c_row < out_dim) {
+            for (int j = 0; j < 8; j++) {
+                uint32_t t = (lane_id >> 4) * 8 + j;
+                if (t < n_tile) y_all[((uint64_t)lds_moe_toks[t] * 8 + lds_moe_slots[t]) * out_dim + c_row] = acc0[j];
+                if (t + 16 < n_tile) y_all[((uint64_t)lds_moe_toks[t + 16] * 8 + lds_moe_slots[t + 16]) * out_dim + c_row] = acc1[j];
+            }
+        }
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(128, 128)))
+void moe_grouped_fp8_q5_0(const uint8_t* __restrict__ W,
+                          const float* __restrict__ x_all,
+                          const uint32_t* __restrict__ exp_counts,
+                          const uint32_t* __restrict__ exp_offsets,
+                          const uint32_t* __restrict__ pair_tok,
+                          const uint32_t* __restrict__ pair_slot,
+                          float* __restrict__ y_all,
+                          uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane_id = tid & 31;
+    uint32_t lane_row = lane_id & 15;
+    uint32_t lane_hi = (lane_id >> 4) * 8;
+    uint32_t row_base = __builtin_amdgcn_workgroup_id_x() * 64;
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 5;
+    uint64_t m_plane_off = ((uint64_t)128 * out_dim * nb) * 16;
+
+    uint32_t r_load = tid >> 1;
+    uint32_t h_load = tid & 1;
+    uint32_t t_load = tid >> 3;
+    uint32_t k_load = (tid & 7) * 4;
+
+    for (uint32_t base = 0; base < count; base += 32) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 32) n_tile = 32;
+        if (tid < n_tile) {
+            lds_moe_toks[tid] = pair_tok[off + base + tid];
+            lds_moe_slots[tid] = pair_slot[off + base + tid];
+        }
+        LDS_BARRIER();
+
+        float8 acc0 = {0,0,0,0,0,0,0,0};
+        float8 acc1 = {0,0,0,0,0,0,0,0};
+        uint32_t row = row_base + r_load;
+        int valid_row = (row < out_dim);
+
+        for (uint32_t b = 0; b < nb; b += 2) {
+            for (uint32_t bk = 0; bk < 2; bk++) {
+                uint32_t bb = b + bk;
+                uint32_t k_off = bk * 32;
+                if (t_load < n_tile) {
+                    float4 xv = *(const float4*)(x_all + ((uint64_t)lds_moe_toks[t_load] * 8 + lds_moe_slots[t_load]) * in_dim + (bb << 5) + k_load);
+                    *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                } else {
+                    *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = 0;
+                }
+                if (n_tile > 16) {
+                    uint32_t t1 = t_load + 16;
+                    if (t1 < n_tile) {
+                        float4 xv = *(const float4*)(x_all + ((uint64_t)lds_moe_toks[t1] * 8 + lds_moe_slots[t1]) * in_dim + (bb << 5) + k_load);
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                    } else {
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = 0;
+                    }
+                }
+
+                if (valid_row) {
+                    uint64_t blk_idx = ((uint64_t)exp_id * out_dim + row) * nb + bb;
+                    const uint8_t* mp = W + m_plane_off + blk_idx * 6;
+                    uint16_t d_u16;
+                    __builtin_memcpy(&d_u16, mp, 2);
+                    float d = fp16_to_f32(d_u16);
+                    uint32_t qh;
+                    __builtin_memcpy(&qh, mp + 2, 4);
+                    uint4 qw4 = *(const uint4*)(W + blk_idx * 16);
+                    uint32_t qwa[4] = { qw4.x, qw4.y, qw4.z, qw4.w };
+                    uint32_t shift_n = h_load * 4;
+                    uint32_t shift_h = h_load * 16;
+                    for (int h = 0; h < 2; h++) {
+                        uint32_t q0 = qwa[h * 2 + 0];
+                        uint32_t q1 = qwa[h * 2 + 1];
+                        uint32_t sh = shift_h + h * 8;
+                        int2 pv = cvt_pk_fp8_x8(
+                            d * (float)((int)(((q0 >> ( 0 + shift_n)) & 0xF) | (((qh >> (sh + 0)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q0 >> ( 8 + shift_n)) & 0xF) | (((qh >> (sh + 1)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q0 >> (16 + shift_n)) & 0xF) | (((qh >> (sh + 2)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q0 >> (24 + shift_n)) & 0xF) | (((qh >> (sh + 3)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q1 >> ( 0 + shift_n)) & 0xF) | (((qh >> (sh + 4)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q1 >> ( 8 + shift_n)) & 0xF) | (((qh >> (sh + 5)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q1 >> (16 + shift_n)) & 0xF) | (((qh >> (sh + 6)) & 1) << 4)) - 16),
+                            d * (float)((int)(((q1 >> (24 + shift_n)) & 0xF) | (((qh >> (sh + 7)) & 1) << 4)) - 16)
+                        );
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + h * 8]) = pv;
+                    }
+                } else {
+                    int2 z = {0, 0};
+                    *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16]) = z;
+                    *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + 8]) = z;
+                }
+            }
+            LDS_BARRIER();
+
+            uint32_t warp_r = warp_id * 16;
+            for (uint32_t ks = 0; ks < 64; ks += 16) {
+                int2 b0 = *(const __attribute__((address_space(3))) int2*)(&Bs_moe_fp8[(warp_r + lane_row) * 80 + ks + lane_hi]);
+                int2 a0 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[lane_row * 80 + ks + lane_hi]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, acc0);
+                if (n_tile > 16) {
+                    int2 a2 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[(16 + lane_row) * 80 + ks + lane_hi]);
+                    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a2, b0, acc1);
+                }
+            }
+            LDS_BARRIER();
+        }
+
+        uint32_t c_row = row_base + warp_id * 16 + lane_row;
+        if (c_row < out_dim) {
+            for (int j = 0; j < 8; j++) {
+                uint32_t t = (lane_id >> 4) * 8 + j;
+                if (t < n_tile) y_all[((uint64_t)lds_moe_toks[t] * 8 + lds_moe_slots[t]) * out_dim + c_row] = acc0[j];
+                if (t + 16 < n_tile) y_all[((uint64_t)lds_moe_toks[t + 16] * 8 + lds_moe_slots[t + 16]) * out_dim + c_row] = acc1[j];
+            }
+        }
+    }
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(128, 128)))
+void moe_grouped_fp8_iq4_nl(const uint8_t* __restrict__ W,
+                            const float* __restrict__ x_all,
+                            const uint32_t* __restrict__ exp_counts,
+                            const uint32_t* __restrict__ exp_offsets,
+                            const uint32_t* __restrict__ pair_tok,
+                            const uint32_t* __restrict__ pair_slot,
+                            float* __restrict__ y_all,
+                            uint32_t out_dim, uint32_t in_dim) {
+    uint32_t exp_id = __builtin_amdgcn_workgroup_id_y();
+    uint32_t count = exp_counts[exp_id];
+    if (count == 0) return;
+
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane_id = tid & 31;
+    uint32_t lane_row = lane_id & 15;
+    uint32_t lane_hi = (lane_id >> 4) * 8;
+    uint32_t row_base = __builtin_amdgcn_workgroup_id_x() * 64;
+    uint32_t off = exp_offsets[exp_id];
+    uint32_t nb = in_dim >> 5;
+    const uint16_t* d_base = (const uint16_t*)(W + ((uint64_t)128 * out_dim * nb) * 16);
+
+    uint32_t r_load = tid >> 1;
+    uint32_t h_load = tid & 1;
+    uint32_t t_load = tid >> 3;
+    uint32_t k_load = (tid & 7) * 4;
+
+    for (uint32_t base = 0; base < count; base += 32) {
+        uint32_t n_tile = count - base;
+        if (n_tile > 32) n_tile = 32;
+        if (tid < n_tile) {
+            lds_moe_toks[tid] = pair_tok[off + base + tid];
+            lds_moe_slots[tid] = pair_slot[off + base + tid];
+        }
+        LDS_BARRIER();
+
+        float8 acc0 = {0,0,0,0,0,0,0,0};
+        float8 acc1 = {0,0,0,0,0,0,0,0};
+        uint32_t row = row_base + r_load;
+        int valid_row = (row < out_dim);
+
+        for (uint32_t b = 0; b < nb; b += 2) {
+            for (uint32_t bk = 0; bk < 2; bk++) {
+                uint32_t bb = b + bk;
+                uint32_t k_off = bk * 32;
+                if (t_load < n_tile) {
+                    float4 xv = *(const float4*)(x_all + ((uint64_t)lds_moe_toks[t_load] * 8 + lds_moe_slots[t_load]) * in_dim + (bb << 5) + k_load);
+                    *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                } else {
+                    *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t_load * 80 + k_off + k_load]) = 0;
+                }
+                if (n_tile > 16) {
+                    uint32_t t1 = t_load + 16;
+                    if (t1 < n_tile) {
+                        float4 xv = *(const float4*)(x_all + ((uint64_t)lds_moe_toks[t1] * 8 + lds_moe_slots[t1]) * in_dim + (bb << 5) + k_load);
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = cvt_pk_fp8_x4(xv.x, xv.y, xv.z, xv.w);
+                    } else {
+                        *(__attribute__((address_space(3))) uint32_t*)(&As_moe_fp8[t1 * 80 + k_off + k_load]) = 0;
+                    }
+                }
+
+                if (valid_row) {
+                    uint64_t blk_idx = ((uint64_t)exp_id * out_dim + row) * nb + bb;
+                    float d = fp16_to_f32(d_base[blk_idx]);
+                    uint4 qw4 = *(const uint4*)(W + blk_idx * 16);
+                    uint32_t qwa[4] = { qw4.x, qw4.y, qw4.z, qw4.w };
+                    uint32_t shift_n = h_load * 4;
+                    for (int h = 0; h < 2; h++) {
+                        uint32_t q0 = qwa[h * 2 + 0];
+                        uint32_t q1 = qwa[h * 2 + 1];
+                        int2 pv = cvt_pk_fp8_x8(
+                            d * (float)kvalues_iq4nl[(q0 >> ( 0 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q0 >> ( 8 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q0 >> (16 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q0 >> (24 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q1 >> ( 0 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q1 >> ( 8 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q1 >> (16 + shift_n)) & 0xF],
+                            d * (float)kvalues_iq4nl[(q1 >> (24 + shift_n)) & 0xF]
+                        );
+                        *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + h * 8]) = pv;
+                    }
+                } else {
+                    int2 z = {0, 0};
+                    *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16]) = z;
+                    *(__attribute__((address_space(3))) int2*)(&Bs_moe_fp8[r_load * 80 + k_off + h_load * 16 + 8]) = z;
+                }
+            }
+            LDS_BARRIER();
+
+            uint32_t warp_r = warp_id * 16;
+            for (uint32_t ks = 0; ks < 64; ks += 16) {
+                int2 b0 = *(const __attribute__((address_space(3))) int2*)(&Bs_moe_fp8[(warp_r + lane_row) * 80 + ks + lane_hi]);
+                int2 a0 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[lane_row * 80 + ks + lane_hi]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, acc0);
+                if (n_tile > 16) {
+                    int2 a2 = *(const __attribute__((address_space(3))) int2*)(&As_moe_fp8[(16 + lane_row) * 80 + ks + lane_hi]);
+                    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a2, b0, acc1);
+                }
+            }
+            LDS_BARRIER();
+        }
+
+        uint32_t c_row = row_base + warp_id * 16 + lane_row;
+        if (c_row < out_dim) {
+            for (int j = 0; j < 8; j++) {
+                uint32_t t = (lane_id >> 4) * 8 + j;
+                if (t < n_tile) y_all[((uint64_t)lds_moe_toks[t] * 8 + lds_moe_slots[t]) * out_dim + c_row] = acc0[j];
+                if (t + 16 < n_tile) y_all[((uint64_t)lds_moe_toks[t + 16] * 8 + lds_moe_slots[t + 16]) * out_dim + c_row] = acc1[j];
+            }
+        }
+    }
+}
+
+// M4.1: Wave32 In-place FWHT-128 Rotation for q4rot KV cache
+// Grid: (n_vecs, 1, 1), Block: (32, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(32, 32)))
+void fwht128_f32(float* __restrict__ X, uint32_t n_vecs) {
+    uint32_t vid = __builtin_amdgcn_workgroup_id_x();
+    if (vid >= n_vecs) return;
+    uint32_t lane = __builtin_amdgcn_workitem_id_x() & 31;
+    float* xp = X + (uint64_t)vid * 128 + lane * 4;
+    float4 v = *(const float4*)xp;
+    float a0 = v.x + v.y, a1 = v.x - v.y;
+    float a2 = v.z + v.w, a3 = v.z - v.w;
+    float b0 = a0 + a2, b2 = a0 - a2;
+    float b1 = a1 + a3, b3 = a1 - a3;
+    for (uint32_t s = 1; s <= 16; s <<= 1) {
+        float p0 = bpermute_w32(lane ^ s, b0);
+        float p1 = bpermute_w32(lane ^ s, b1);
+        float p2 = bpermute_w32(lane ^ s, b2);
+        float p3 = bpermute_w32(lane ^ s, b3);
+        if (lane & s) {
+            b0 = p0 - b0; b1 = p1 - b1; b2 = p2 - b2; b3 = p3 - b3;
+        } else {
+            b0 = b0 + p0; b1 = b1 + p1; b2 = b2 + p2; b3 = b3 + p3;
+        }
+    }
+    const float inv_sqrt128 = 0.08838834764831844f;
+    *(float4*)xp = (float4){ b0 * inv_sqrt128, b1 * inv_sqrt128, b2 * inv_sqrt128, b3 * inv_sqrt128 };
+}

@@ -223,6 +223,7 @@ pub fn main(init: std.process.Init) !void {
 
     var n_max_opt: usize = 4;
     var do_sweep = false;
+    var draft_path: [:0]const u8 = "models/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf";
     var args_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     defer args_it.deinit();
     _ = args_it.next();
@@ -234,6 +235,8 @@ pub fn main(init: std.process.Init) !void {
                 n_max_opt = std.fmt.parseInt(usize, v, 10) catch 4;
                 if (n_max_opt < 1 or n_max_opt > 7) n_max_opt = 4;
             }
+        } else if (std.mem.eql(u8, arg, "--draft")) {
+            if (args_it.next()) |v| draft_path = v;
         }
     }
 
@@ -243,9 +246,9 @@ pub fn main(init: std.process.Init) !void {
     const tok = try tokenizer.Tokenizer.init(alloc, &gf);
 
     var eng = try engine.Engine.init(alloc, model_path, "kernels/inkling_decode.hsaco", 131072);
-    var draft = try dflash2.DFlash2Draft.init(alloc, &eng, "models/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf", "kernels/dflash2.hsaco");
+    var draft = try dflash2.DFlash2Draft.init(alloc, &eng, draft_path, "kernels/dflash2.hsaco");
     try eng.initPrefill("kernels/inkling_prefill.hsaco");
-    std.debug.print("=== M5 DFlash2 Q8_0 (128K Target KV + SWA-2048 Draft | VRAM: {d} MiB / cap 15565 MiB) ===\n", .{try eng.vramUsedMiB()});
+    std.debug.print("=== M5 DFlash2 ({s} | 128K Target KV + SWA-2048 Draft | VRAM: {d} MiB / cap 15565 MiB) ===\n", .{ draft_path, try eng.vramUsedMiB() });
 
     const json_prompt = "Generate a structured JSON configuration object for a GPU inference server with host, port, model_path, max_ctx, and quantization fields:\n```json\n{\n";
     const code_prompt = "Write a clean Zig function `quicksort(items: []i32) void` with Lomuto partitioning and recursive calls:\n```zig\n";

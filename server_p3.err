@@ -1,0 +1,11 @@
+Loaded Inkling-2-Mini in 6229 ms | VRAM: 14682 MiB | ctx=131072 | spec=auto (n_max=4)
+[wddm] 8s VRAM keep-alive thread started
+OpenAI-compatible server listening on http://127.0.0.1:8080
+[adaptive] dflash2 -> c1 (ema_accept=25.2%, cooldown=48)
+[adaptive] c1 -> dflash2 (cooldown)
+[adaptive] dflash2 -> c1 (ema_accept=21.8%, cooldown=48)
+[req] prompt=472 (cached=0, prefill=472 in 662.2 ms = 712.8 tok/s) | gen=128 in 2858.3 ms = 44.8 tok/s | temp=0.70 | spec_acc=47/104 (45.2%) | suffix_hits=1
+[prefix-cache] hit 12/37 tokens via slot 0 (prefilling 25 new tokens)
+[adaptive] dflash2 -> c1 (ema_accept=27.3%, cooldown=48)
+[adaptive] c1 -> dflash2 (cooldown)
+[req] prompt=37 (cached=12, prefill=25 in 172.1 ms = 145.2 tok/s) | gen=128 in 3383.0 ms = 37.8 tok/s | temp=0.70 | spec_acc=52/100 (52.0%) | suffix_hits=1

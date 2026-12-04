@@ -396,6 +396,80 @@ void gemm_q8_0_q8_1_m(const uint8_t* __restrict__ W,
     }
 }
 
+__attribute__((address_space(4))) static const int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+static inline int32_t pack_iq4nl_lo(uint32_t u) {
+    uint32_t b0 = (uint32_t)(uint8_t)kvalues_iq4nl[u & 0xFu];
+    uint32_t b1 = (uint32_t)(uint8_t)kvalues_iq4nl[(u >> 8) & 0xFu];
+    uint32_t b2 = (uint32_t)(uint8_t)kvalues_iq4nl[(u >> 16) & 0xFu];
+    uint32_t b3 = (uint32_t)(uint8_t)kvalues_iq4nl[(u >> 24) & 0xFu];
+    return (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+static inline int32_t pack_iq4nl_hi(uint32_t u) {
+    uint32_t b0 = (uint32_t)(uint8_t)kvalues_iq4nl[(u >> 4) & 0xFu];
+    uint32_t b1 = (uint32_t)(uint8_t)kvalues_iq4nl[(u >> 12) & 0xFu];
+    uint32_t b2 = (uint32_t)(uint8_t)kvalues_iq4nl[(u >> 20) & 0xFu];
+    uint32_t b3 = (uint32_t)(uint8_t)kvalues_iq4nl[(u >> 28) & 0xFu];
+    return (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+// 9d. SoA IQ4_NL x Q8_1 GEMM using GFX12 v_dot4_i32_iu8 (sudot4) for M <= 8
+// W layout: qp = W (total_blocks * 16B, uint4 aligned), dp = W + total_blocks * 16B (uint16_t)
+// Grid: (ceil(out_dim / 64), 1, 1), Block: (256, 1, 1) -> subwave4 (64 rows/WG)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void gemm_iq4_nl_q8_1_m(const uint8_t* __restrict__ W,
+                        const uint32_t* __restrict__ X_q,
+                        const float* __restrict__ X_d,
+                        float* __restrict__ Y,
+                        uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 64 + (tid >> 2);
+    if (row >= out_dim) return;
+    uint32_t sub = tid & 3;
+    uint32_t nb = in_dim >> 5;
+    uint64_t total_blocks = (uint64_t)out_dim * nb;
+    const uint4* qp = (const uint4*)(W + ((uint64_t)row * nb) * 16);
+    const uint16_t* dp = (const uint16_t*)(W + total_blocks * 16) + (uint64_t)row * nb;
+
+    float acc[8] = {0,0,0,0,0,0,0,0};
+    for (uint32_t b = sub; b < nb; b += 4) {
+        float wd = fp16_to_f32(dp[b]);
+        uint4 wq = qp[b];
+        int32_t wl0 = pack_iq4nl_lo(wq.x);
+        int32_t wl1 = pack_iq4nl_lo(wq.y);
+        int32_t wl2 = pack_iq4nl_lo(wq.z);
+        int32_t wl3 = pack_iq4nl_lo(wq.w);
+        int32_t wh0 = pack_iq4nl_hi(wq.x);
+        int32_t wh1 = pack_iq4nl_hi(wq.y);
+        int32_t wh2 = pack_iq4nl_hi(wq.z);
+        int32_t wh3 = pack_iq4nl_hi(wq.w);
+        for (uint32_t m = 0; m < M; m++) {
+            float xd = X_d[(uint64_t)m * nb + b];
+            const uint4* xq4 = (const uint4*)(X_q + ((uint64_t)m * nb + b) * 8);
+            uint4 x0 = xq4[0];
+            uint4 x1 = xq4[1];
+            int32_t idot = 0;
+            idot = __builtin_amdgcn_sudot4(1, wl0, 1, (int32_t)x0.x, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, wl1, 1, (int32_t)x0.y, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, wl2, 1, (int32_t)x0.z, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, wl3, 1, (int32_t)x0.w, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, wh0, 1, (int32_t)x1.x, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, wh1, 1, (int32_t)x1.y, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, wh2, 1, (int32_t)x1.z, idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, wh3, 1, (int32_t)x1.w, idot, 0);
+            acc[m] += (wd * xd) * (float)idot;
+        }
+    }
+    for (uint32_t m = 0; m < M; m++) {
+        float res = subwave4_sum(acc[m]);
+        if (sub == 0) Y[(uint64_t)m * out_dim + row] = res;
+    }
+}
+
 // 10. Top-16 selector per row over vocab_size (200058)
 // Grid: (n_rows, 1, 1), Block: (256, 1, 1)
 static __attribute__((address_space(3), loader_uninitialized)) float lds_tk_val[256];

@@ -6,6 +6,23 @@ const win = std.os.windows;
 extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) ?win.HMODULE;
 extern "kernel32" fn GetProcAddress(hModule: win.HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn FreeLibrary(hLibModule: win.HMODULE) callconv(.winapi) win.BOOL;
+extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) win.BOOL;
+extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) win.BOOL;
+
+fn monotonicNs() i128 {
+    if (is_windows) {
+        var cnt: i64 = 0;
+        var freq: i64 = 0;
+        _ = QueryPerformanceCounter(&cnt);
+        _ = QueryPerformanceFrequency(&freq);
+        if (freq <= 0) return 0;
+        return @divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq));
+    } else {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(i128, ts.sec) * 1_000_000_000 + @as(i128, ts.nsec);
+    }
+}
 
 const ModHandle = if (is_windows) win.HMODULE else std.DynLib;
 
@@ -28,6 +45,8 @@ pub const hipMemcpyDeviceToDevice: c_int = 3;
 
 pub const hipHostMallocPortable: c_uint = 1;
 pub const hipHostMallocMapped: c_uint = 2;
+pub const hipEventDisableTiming: c_uint = 2;
+pub const hipErrorNotReady: hipError_t = 600;
 pub const hipHostRegisterPortable: c_uint = 1;
 pub const hipHostRegisterMapped: c_uint = 2;
 
@@ -80,8 +99,10 @@ pub const HipRuntime = struct {
     hipGraphGetNodes: *const fn (hipGraph_t, ?*anyopaque, *usize) callconv(.c) hipError_t,
     hipGraphNodeGetType: *const fn (hipGraphNode_t, *hipGraphNodeType) callconv(.c) hipError_t,
     hipEventCreate: *const fn (*hipEvent_t) callconv(.c) hipError_t,
+    hipEventCreateWithFlags: *const fn (*hipEvent_t, c_uint) callconv(.c) hipError_t,
     hipEventDestroy: *const fn (hipEvent_t) callconv(.c) hipError_t,
     hipEventRecord: *const fn (hipEvent_t, hipStream_t) callconv(.c) hipError_t,
+    hipEventQuery: *const fn (hipEvent_t) callconv(.c) hipError_t,
     hipEventSynchronize: *const fn (hipEvent_t) callconv(.c) hipError_t,
     hipEventElapsedTime: *const fn (*f32, hipEvent_t, hipEvent_t) callconv(.c) hipError_t,
 
@@ -131,8 +152,10 @@ pub const HipRuntime = struct {
             .hipGraphGetNodes = try getFn(*const fn (hipGraph_t, ?*anyopaque, *usize) callconv(.c) hipError_t, &mod, "hipGraphGetNodes"),
             .hipGraphNodeGetType = try getFn(*const fn (hipGraphNode_t, *hipGraphNodeType) callconv(.c) hipError_t, &mod, "hipGraphNodeGetType"),
             .hipEventCreate = try getFn(*const fn (*hipEvent_t) callconv(.c) hipError_t, &mod, "hipEventCreate"),
+            .hipEventCreateWithFlags = try getFn(*const fn (*hipEvent_t, c_uint) callconv(.c) hipError_t, &mod, "hipEventCreateWithFlags"),
             .hipEventDestroy = try getFn(*const fn (hipEvent_t) callconv(.c) hipError_t, &mod, "hipEventDestroy"),
             .hipEventRecord = try getFn(*const fn (hipEvent_t, hipStream_t) callconv(.c) hipError_t, &mod, "hipEventRecord"),
+            .hipEventQuery = try getFn(*const fn (hipEvent_t) callconv(.c) hipError_t, &mod, "hipEventQuery"),
             .hipEventSynchronize = try getFn(*const fn (hipEvent_t) callconv(.c) hipError_t, &mod, "hipEventSynchronize"),
             .hipEventElapsedTime = try getFn(*const fn (*f32, hipEvent_t, hipEvent_t) callconv(.c) hipError_t, &mod, "hipEventElapsedTime"),
         };
@@ -181,5 +204,25 @@ pub const HipRuntime = struct {
             if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
         }
         try check(self.hipModuleLaunchKernel(func, gx, gy, gz, bx, by, bz, shared_bytes, stream, args.ptr, null));
+    }
+
+    pub fn syncStreamFast(self: *const HipRuntime, stream: hipStream_t, event: hipEvent_t, spin_active: bool) !void {
+        if (!spin_active or event == null) {
+            try check(self.hipStreamSynchronize(stream));
+            return;
+        }
+        try check(self.hipEventRecord(event, stream));
+        const t0 = monotonicNs();
+        const cap_ns: i128 = 100_000_000; // 100 ms safety cap for active decode/verify/draft
+        while (true) {
+            const st = self.hipEventQuery(event);
+            if (st == 0) return;
+            if (st != hipErrorNotReady) return check(st);
+            if (monotonicNs() - t0 > cap_ns) {
+                try check(self.hipStreamSynchronize(stream));
+                return;
+            }
+            std.atomic.spinLoopHint();
+        }
     }
 };

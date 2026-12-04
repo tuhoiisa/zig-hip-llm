@@ -399,6 +399,8 @@ pub const Engine = struct {
     pk: ?PrefillKernels = null,
     fp8_prefill: bool = false,
     kv_q4rot: bool = false,
+    spin_wait: bool = true,
+    sync_event: hip.hipEvent_t = null,
     stream: hip.hipStream_t,
     alloc: std.mem.Allocator,
 
@@ -645,11 +647,14 @@ pub const Engine = struct {
         const k = try Kernels.load(&rt, hsaco_path);
         var stream: hip.hipStream_t = null;
         try hip.check(rt.hipStreamCreate(&stream));
+        var sync_event: hip.hipEvent_t = null;
+        try hip.check(rt.hipEventCreateWithFlags(&sync_event, hip.hipEventDisableTiming));
 
         var eng = Engine{
             .rt = rt,
             .k = k,
             .stream = stream,
+            .sync_event = sync_event,
             .alloc = alloc,
             .full_ctx_cap = full_ctx_cap,
         };
@@ -1597,7 +1602,7 @@ pub const Engine = struct {
         try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &self.h_stage.tok_id, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.decode_graph_exec, self.stream));
         try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.out_id, self.d_out_id, 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
         return self.h_stage.out_id;
     }
 
@@ -1721,7 +1726,7 @@ pub const Engine = struct {
         try hip.check(self.rt.hipMemcpyAsync(self.d_tok_id, &self.h_stage.tok_id, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.decode_graph_exec_sampled, self.stream));
         try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sample_out, self.d_sample_out, 8, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
         return self.h_stage.sample_out.tokens[0];
     }
 
@@ -1762,11 +1767,11 @@ pub const Engine = struct {
         try hip.check(self.rt.hipGraphLaunch(exec_ptr.*, self.stream));
         if (use_samp) {
             try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sample_out, self.d_sample_out, 8, hip.hipMemcpyDeviceToHost, self.stream));
-            try hip.check(self.rt.hipStreamSynchronize(self.stream));
+            try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
             return self.h_stage.sample_out.tokens[0];
         } else {
             try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.out_id, self.d_verify_out_ids, 4, hip.hipMemcpyDeviceToHost, self.stream));
-            try hip.check(self.rt.hipStreamSynchronize(self.stream));
+            try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
             return self.h_stage.out_id;
         }
     }
@@ -3110,7 +3115,7 @@ pub const Engine = struct {
         try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &self.h_stage.p_tok_ids, M * 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs[M], self.stream));
         try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.verify_out_ids, self.d_verify_out_ids, M * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
         @memcpy(out_next_toks, self.h_stage.verify_out_ids[0..M]);
     }
 
@@ -3139,7 +3144,7 @@ pub const Engine = struct {
             try self.rt.launch(self.k.logit_softcap_f32, (self.n_vocab_unpadded + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
         try hip.check(self.rt.hipMemcpyAsync(out_logits.ptr, self.d_p_logits, @as(usize, M) * self.n_vocab_unpadded * 4, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
     }
 
     /// Verify M tokens + 3-pass multi-WG GPU sampler + rejection sampling inside HIP Graph (8 B D2H).
@@ -3176,7 +3181,7 @@ pub const Engine = struct {
         try hip.check(self.rt.hipMemcpyAsync(self.d_p_tok_ids, &self.h_stage.p_tok_ids, M * 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs_sampled[M], self.stream));
         try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.sample_out, self.d_sample_out, 8, hip.hipMemcpyDeviceToHost, self.stream));
-        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
         return .{
             .n_accept = self.h_stage.sample_out.n_accept,
             .next_tok = self.h_stage.sample_out.tokens[0],
