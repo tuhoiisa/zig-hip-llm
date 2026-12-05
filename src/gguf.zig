@@ -145,10 +145,76 @@ pub const MetadataValue = union(enum) {
     f64: f64,
     array_u32: []const u32,
     array_i32: []const i32,
+    array_u64: []const u64,
+    array_i64: []const i64,
     array_f32: []const f32,
     array_bool: []const bool,
     array_str: []const []const u8,
     array_other: usize,
+};
+
+pub const ModelArch = enum {
+    inkling2_loop,
+    qwen4exp,
+    unknown,
+};
+
+pub const Qwen4Config = struct {
+    block_count: u32 = 40,
+    n_layers_trunk: u32 = 40,
+    has_embedded_mtp: bool = false,
+    hidden_size: u32 = 2048,
+    vocab_size: u32 = 248320,
+    rms_norm_eps: f32 = 1e-6,
+    context_length: u32 = 1048576,
+
+    full_attention_interval: u32 = 4,
+    hc_count: u32 = 4,
+    hc_lowrank: u32 = 256,
+
+    // GDN (30 layers: N % 4 != 3)
+    ssm_num_qk_heads: u32 = 16,
+    ssm_num_v_heads: u32 = 32,
+    ssm_head_dim: u32 = 128,
+    ssm_conv_kernel: u32 = 4,
+
+    // QSA (10 layers: N = 3, 7, 11, ..., 39)
+    n_head: u32 = 16,
+    n_head_kv: u32 = 2,
+    head_dim: u32 = 256,
+    rope_dim: u32 = 64,
+    rope_theta: f32 = 10_000_000.0,
+    mrope_section: [3]u32 = .{ 11, 11, 10 },
+    qsa_idx_n_head: u32 = 4,
+    qsa_idx_head_dim: u32 = 128,
+    qsa_compress_ratio: u32 = 4,
+    qsa_budget: u32 = 2048,
+
+    // MoE (blk.0..40)
+    n_expert: u32 = 256,
+    n_expert_used: u32 = 8,
+    expert_ffn_dim: u32 = 512,
+    shared_ffn_dim: u32 = 512,
+    norm_topk_prob: bool = true,
+
+    // Layer-2 N-gram PLE (blk.1)
+    ple_layer: u32 = 1,
+    ple_ngram_size: u32 = 3,
+    ple_heads_per_ngram: u32 = 8,
+    ple_eos_token_id: u32 = 248044,
+    ple_embd_dim: u32 = 128,
+    ple_layer_multipliers: [3]u64 = .{ 0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB },
+    ple_head_vocab_sizes: [16]u64 = @splat(1),
+    ple_head_offsets: [16]u64 = @splat(0),
+
+    pub fn isQsaLayer(self: Qwen4Config, layer: u32) bool {
+        if (layer >= self.n_layers_trunk) return true; // blk.40 MTP is dense QSA
+        return (layer % self.full_attention_interval) == (self.full_attention_interval - 1);
+    }
+
+    pub fn isGdnLayer(self: Qwen4Config, layer: u32) bool {
+        return layer < self.n_layers_trunk and !self.isQsaLayer(layer);
+    }
 };
 
 pub const GgufFile = struct {
@@ -304,6 +370,278 @@ pub const GgufFile = struct {
         const start: usize = @intCast(self.data_offset + t.offset);
         return self.base[start .. start + t.byteSize()];
     }
+
+    pub fn architecture(self: *const GgufFile) ModelArch {
+        if (self.kv_map.get("general.architecture")) |v| {
+            switch (v) {
+                .str => |s| {
+                    if (std.mem.eql(u8, s, "inkling2_loop")) return .inkling2_loop;
+                    if (std.mem.eql(u8, s, "qwen4exp") or std.mem.eql(u8, s, "qwen4_moe")) return .qwen4exp;
+                },
+                else => {},
+            }
+        }
+        return .unknown;
+    }
+
+    fn getU32(self: *const GgufFile, key: []const u8, default_val: u32) u32 {
+        if (self.kv_map.get(key)) |v| {
+            return switch (v) {
+                .u32 => |x| x,
+                .i32 => |x| if (x >= 0) @intCast(x) else default_val,
+                .u64 => |x| @intCast(x),
+                .i64 => |x| if (x >= 0) @intCast(x) else default_val,
+                else => default_val,
+            };
+        }
+        return default_val;
+    }
+
+    fn getF32(self: *const GgufFile, key: []const u8, default_val: f32) f32 {
+        if (self.kv_map.get(key)) |v| {
+            return switch (v) {
+                .f32 => |x| x,
+                .f64 => |x| @floatCast(x),
+                else => default_val,
+            };
+        }
+        return default_val;
+    }
+
+    fn getBool(self: *const GgufFile, key: []const u8, default_val: bool) bool {
+        if (self.kv_map.get(key)) |v| {
+            return switch (v) {
+                .b => |x| x,
+                .u32 => |x| x != 0,
+                .i32 => |x| x != 0,
+                else => default_val,
+            };
+        }
+        return default_val;
+    }
+
+    fn readU64Array(self: *const GgufFile, key: []const u8, dst: []u64) void {
+        if (self.kv_map.get(key)) |v| {
+            switch (v) {
+                .array_u64 => |arr| {
+                    for (0..@min(dst.len, arr.len)) |i| dst[i] = arr[i];
+                },
+                .array_i64 => |arr| {
+                    for (0..@min(dst.len, arr.len)) |i| dst[i] = @bitCast(arr[i]);
+                },
+                .array_u32 => |arr| {
+                    for (0..@min(dst.len, arr.len)) |i| dst[i] = arr[i];
+                },
+                .array_i32 => |arr| {
+                    for (0..@min(dst.len, arr.len)) |i| dst[i] = @intCast(@as(u32, @bitCast(arr[i])));
+                },
+                else => {},
+            }
+        }
+    }
+
+    pub fn parseQwen4Config(self: *const GgufFile) Qwen4Config {
+        var cfg = Qwen4Config{};
+        cfg.block_count = self.getU32("qwen4exp.block_count", 40);
+        cfg.n_layers_trunk = if (cfg.block_count >= 41) 40 else cfg.block_count;
+        cfg.has_embedded_mtp = (cfg.block_count >= 41);
+        cfg.hidden_size = self.getU32("qwen4exp.embedding_length", 2048);
+        cfg.context_length = self.getU32("qwen4exp.context_length", 1048576);
+        cfg.rms_norm_eps = self.getF32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+
+        if (self.kv_map.get("tokenizer.ggml.tokens")) |tv| {
+            switch (tv) {
+                .array_str => |arr| cfg.vocab_size = @intCast(arr.len),
+                else => {},
+            }
+        }
+        cfg.vocab_size = self.getU32("qwen4exp.vocab_size", cfg.vocab_size);
+
+        cfg.full_attention_interval = self.getU32("qwen4exp.full_attention_interval", 4);
+        cfg.hc_count = self.getU32("qwen4exp.hc_count", self.getU32("qwen4exp.hyper_connections.count", 4));
+        cfg.hc_lowrank = self.getU32("qwen4exp.hc_lowrank", self.getU32("qwen4exp.hyper_connections.lowrank", 256));
+
+        cfg.ssm_num_qk_heads = self.getU32("qwen4exp.ssm.group_count", 16);
+        cfg.ssm_num_v_heads = self.getU32("qwen4exp.ssm.time_step_rank", 32);
+        cfg.ssm_head_dim = self.getU32("qwen4exp.ssm.state_size", 128);
+        cfg.ssm_conv_kernel = self.getU32("qwen4exp.ssm.conv_kernel", 4);
+
+        cfg.n_head = self.getU32("qwen4exp.attention.head_count", 16);
+        cfg.n_head_kv = self.getU32("qwen4exp.attention.head_count_kv", 2);
+        cfg.head_dim = self.getU32("qwen4exp.attention.key_length", 256);
+        cfg.rope_dim = self.getU32("qwen4exp.rope.dimension_count", 64);
+        cfg.rope_theta = self.getF32("qwen4exp.rope.freq_base", 10_000_000.0);
+        if (self.kv_map.get("qwen4exp.rope.dimension_sections")) |mv| {
+            switch (mv) {
+                .array_u32 => |arr| {
+                    for (0..@min(3, arr.len)) |i| cfg.mrope_section[i] = arr[i];
+                },
+                .array_i32 => |arr| {
+                    for (0..@min(3, arr.len)) |i| cfg.mrope_section[i] = @intCast(arr[i]);
+                },
+                else => {},
+            }
+        }
+        cfg.qsa_idx_n_head = self.getU32("qwen4exp.qsa.indexer_head_count", 4);
+        cfg.qsa_idx_head_dim = self.getU32("qwen4exp.qsa.indexer_head_dim", 128);
+        cfg.qsa_compress_ratio = self.getU32("qwen4exp.qsa.compress_ratio", 4);
+        cfg.qsa_budget = self.getU32("qwen4exp.qsa.budget", 2048);
+
+        cfg.n_expert = self.getU32("qwen4exp.expert_count", 256);
+        cfg.n_expert_used = self.getU32("qwen4exp.expert_used_count", 8);
+        cfg.expert_ffn_dim = self.getU32("qwen4exp.expert_feed_forward_length", 512);
+        cfg.shared_ffn_dim = self.getU32("qwen4exp.expert_shared_feed_forward_length", 512);
+        cfg.norm_topk_prob = self.getBool("qwen4exp.expert_weights_norm", true);
+
+        if (self.kv_map.get("qwen4exp.ple.layers")) |pv| {
+            switch (pv) {
+                .array_u32 => |arr| if (arr.len > 0) { cfg.ple_layer = arr[0]; },
+                .array_i32 => |arr| if (arr.len > 0 and arr[0] >= 0) { cfg.ple_layer = @intCast(arr[0]); },
+                else => {},
+            }
+        }
+        cfg.ple_ngram_size = self.getU32("qwen4exp.ple.ngram_size", 3);
+        cfg.ple_heads_per_ngram = self.getU32("qwen4exp.ple.heads_per_ngram", 8);
+        cfg.ple_eos_token_id = self.getU32("qwen4exp.ple.eos_token_id", 248044);
+        self.readU64Array("qwen4exp.ple.layer_multipliers", &cfg.ple_layer_multipliers);
+        self.readU64Array("qwen4exp.ple.head_vocab_sizes", &cfg.ple_head_vocab_sizes);
+        self.readU64Array("qwen4exp.ple.head_offsets", &cfg.ple_head_offsets);
+
+        return cfg;
+    }
+};
+
+pub const ShardPattern = struct {
+    prefix: []const u8,
+    shard_idx: usize,
+    shard_total: usize,
+};
+
+/// Detect llama.cpp multi-shard GGUF filename pattern: `<prefix>-00001-of-00002.gguf`.
+pub fn detectShardPattern(path: []const u8) ?ShardPattern {
+    const suffix = ".gguf";
+    if (!std.mem.endsWith(u8, path, suffix)) return null;
+    const stem = path[0 .. path.len - suffix.len];
+    // Expect "-XXXXX-of-YYYYY" (15 bytes)
+    if (stem.len < 16) return null;
+    const tail = stem[stem.len - 15 ..];
+    if (tail[0] != '-' or !std.mem.eql(u8, tail[6..10], "-of-")) return null;
+    const idx = std.fmt.parseInt(usize, tail[1..6], 10) catch return null;
+    const total = std.fmt.parseInt(usize, tail[10..15], 10) catch return null;
+    if (idx == 0 or total < 2 or idx > total) return null;
+    return .{
+        .prefix = stem[0 .. stem.len - 15],
+        .shard_idx = idx,
+        .shard_total = total,
+    };
+}
+
+pub const TensorRef = struct {
+    file: *const GgufFile,
+    info: TensorInfo,
+
+    pub fn data(self: TensorRef) []const u8 {
+        return self.file.tensorData(self.info);
+    }
+};
+
+/// Multi-shard GGUF bundle supporting:
+///  - Auto-discovered split shards (`-00001-of-0000N.gguf`)
+///  - Separate pageable host-mmap `--ple <path>` GGUF (never uploaded to GPU)
+///  - Companion `--mtp <path>` GGUF (32 `blk.40.*` / `nextn.*` tensors, deduplicating `output.weight`)
+pub const GgufBundle = struct {
+    alloc: std.mem.Allocator,
+    shards: std.ArrayList(GgufFile) = .empty,
+    ple_file: ?GgufFile = null,
+    mtp_file: ?GgufFile = null,
+
+    pub fn open(
+        alloc: std.mem.Allocator,
+        main_path: [*:0]const u8,
+        ple_path: ?[*:0]const u8,
+        mtp_path: ?[*:0]const u8,
+    ) !GgufBundle {
+        var self = GgufBundle{ .alloc = alloc };
+        errdefer self.close();
+
+        const path_slice = std.mem.span(main_path);
+        if (detectShardPattern(path_slice)) |pat| {
+            var buf: [1024]u8 = undefined;
+            for (1..pat.shard_total + 1) |i| {
+                const shard_path = try std.fmt.bufPrintZ(&buf, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ pat.prefix, i, pat.shard_total });
+                const gf = GgufFile.open(alloc, shard_path) catch |err| {
+                    if (i == pat.shard_idx) return err;
+                    // Optional missing tail shard (e.g. user only downloaded shard 1 + separate --ple)
+                    continue;
+                };
+                try self.shards.append(alloc, gf);
+            }
+            if (self.shards.items.len == 0) return error.FileOpenFailed;
+        } else {
+            const gf = try GgufFile.open(alloc, main_path);
+            try self.shards.append(alloc, gf);
+        }
+
+        if (ple_path) |pp| {
+            self.ple_file = try GgufFile.open(alloc, pp);
+        }
+        if (mtp_path) |mp| {
+            self.mtp_file = try GgufFile.open(alloc, mp);
+        }
+        return self;
+    }
+
+    pub fn close(self: *GgufBundle) void {
+        if (self.mtp_file) |*mf| mf.close();
+        if (self.ple_file) |*pf| pf.close();
+        for (self.shards.items) |*s| s.close();
+        self.shards.deinit(self.alloc);
+        self.mtp_file = null;
+        self.ple_file = null;
+    }
+
+    pub fn primary(self: *const GgufBundle) *const GgufFile {
+        return &self.shards.items[0];
+    }
+
+    /// Find tensor across main shards first, then companion MTP file (deduplicating output.weight).
+    pub fn findTensor(self: *const GgufBundle, name: []const u8) ?TensorRef {
+        for (self.shards.items) |*s| {
+            if (s.tensor_map.get(name)) |idx| {
+                return .{ .file = s, .info = s.tensors[idx] };
+            }
+        }
+        if (self.mtp_file) |*mf| {
+            // Never shadow main backbone output.weight with duplicate from companion MTP GGUF
+            if (!std.mem.eql(u8, name, "output.weight")) {
+                if (mf.tensor_map.get(name)) |idx| {
+                    return .{ .file = mf, .info = mf.tensors[idx] };
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Find PLE embedding table in --ple file first, then main shards (e.g., Shard 2).
+    pub fn findPleTensor(self: *const GgufBundle, name: []const u8) ?TensorRef {
+        if (self.ple_file) |*pf| {
+            if (pf.tensor_map.get(name)) |idx| {
+                return .{ .file = pf, .info = pf.tensors[idx] };
+            }
+        }
+        for (self.shards.items) |*s| {
+            if (s.tensor_map.get(name)) |idx| {
+                return .{ .file = s, .info = s.tensors[idx] };
+            }
+        }
+        return null;
+    }
+
+    pub fn hasMtp(self: *const GgufBundle) bool {
+        return self.findTensor("blk.40.attn_q.weight") != null or
+            self.findTensor("blk.40.nextn.eh_proj.weight") != null or
+            self.findTensor("nextn.eh_proj.weight") != null;
+    }
 };
 
 fn readInt(comptime T: type, data: []const u8, pos: *usize) T {
@@ -348,6 +686,16 @@ fn readValue(allocator: std.mem.Allocator, vtype: ValueType, data: []const u8, p
                     for (0..len) |i| arr[i] = readInt(i32, data, pos);
                     return .{ .array_i32 = arr };
                 },
+                .UINT64 => {
+                    const arr = try allocator.alloc(u64, len);
+                    for (0..len) |i| arr[i] = readInt(u64, data, pos);
+                    return .{ .array_u64 = arr };
+                },
+                .INT64 => {
+                    const arr = try allocator.alloc(i64, len);
+                    for (0..len) |i| arr[i] = readInt(i64, data, pos);
+                    return .{ .array_i64 = arr };
+                },
                 .FLOAT32 => {
                     const arr = try allocator.alloc(f32, len);
                     for (0..len) |i| arr[i] = @bitCast(readInt(u32, data, pos));
@@ -372,4 +720,27 @@ fn readValue(allocator: std.mem.Allocator, vtype: ValueType, data: []const u8, p
             }
         },
     };
+}
+
+test "detectShardPattern and Qwen4Config layer schedule" {
+    const p1 = detectShardPattern("models/Qwen4-35B-A3B-IQ2_XS-00001-of-00002.gguf").?;
+    try std.testing.expectEqualStrings("models/Qwen4-35B-A3B-IQ2_XS", p1.prefix);
+    try std.testing.expectEqual(@as(usize, 1), p1.shard_idx);
+    try std.testing.expectEqual(@as(usize, 2), p1.shard_total);
+
+    try std.testing.expect(detectShardPattern("models/Inkling-2-Mini.gguf") == null);
+
+    const cfg = Qwen4Config{};
+    var n_gdn: usize = 0;
+    var n_qsa: usize = 0;
+    for (0..40) |l| {
+        if (cfg.isQsaLayer(@intCast(l))) n_qsa += 1;
+        if (cfg.isGdnLayer(@intCast(l))) n_gdn += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 30), n_gdn);
+    try std.testing.expectEqual(@as(usize, 10), n_qsa);
+    try std.testing.expect(cfg.isQsaLayer(3));
+    try std.testing.expect(cfg.isQsaLayer(39));
+    try std.testing.expect(cfg.isQsaLayer(40)); // MTP blk.40 is dense QSA
+    try std.testing.expect(!cfg.isGdnLayer(40));
 }
