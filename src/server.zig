@@ -313,7 +313,7 @@ fn sendSseToolCall(
     try writeJsonString(w, fn_name);
     try w.writeAll(",\"arguments\":");
     try writeJsonString(w, fn_args);
-    try w.writeAll("}}]}},\"finish_reason\":null}]}\n\n");
+    try w.writeAll("}}]},\"finish_reason\":null}]}\n\n");
     try bw.writer.flush();
 }
 
