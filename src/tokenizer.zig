@@ -432,6 +432,7 @@ pub const ChatMessage = struct {
     content: []const u8,
     name: ?[]const u8 = null,
     reasoning_content: ?[]const u8 = null,
+    tool_calls_xml: ?[]const u8 = null,
 };
 
 pub const FormattedPrompt = struct {
@@ -565,6 +566,7 @@ pub const Qwen4ChatOptions = struct {
     reasoning_effort: ?[]const u8 = null,
     enable_thinking: ?bool = null,
     preserve_thinking: bool = false,
+    tools_prompt: ?[]const u8 = null,
 };
 
 pub const EncodedChatPrompt = struct {
@@ -601,44 +603,47 @@ pub fn encodeQwen4ChatPrompt(
         }
     }.call;
 
-    // Emit system message (injecting reasoning_effort directive if needed)
+    // Emit system message (merging system/developer + injecting tools + reasoning_effort)
     var has_system = false;
     for (messages) |msg| {
-        if (std.mem.eql(u8, msg.role, "system")) {
-            has_system = true;
-            try appendCtrl(alloc, tok, &out, "<|im_start|>system\n");
-            try appendUser(alloc, tok, &out, msg.content);
-            if (effort != .off) {
-                try appendUser(alloc, tok, &out, "\nReasoning effort: ");
-                try appendUser(alloc, tok, &out, effort.asStr());
+        if (std.mem.eql(u8, msg.role, "system") or std.mem.eql(u8, msg.role, "developer")) {
+            if (!has_system) {
+                has_system = true;
+                try appendCtrl(alloc, tok, &out, "<|im_start|>system\n");
+                try appendUser(alloc, tok, &out, msg.content);
+            } else {
+                try appendUser(alloc, tok, &out, "\n\n");
+                try appendUser(alloc, tok, &out, msg.content);
             }
-            try appendCtrl(alloc, tok, &out, "<|im_end|>\n");
-            sys_prefix_tok_len = out.items.len;
-            break;
         }
     }
     if (!has_system) {
         try appendCtrl(alloc, tok, &out, "<|im_start|>system\n");
-        if (effort == .off) {
-            try appendUser(alloc, tok, &out, "You are a helpful assistant.");
-        } else {
-            try appendUser(alloc, tok, &out, "You are a helpful assistant.\nReasoning effort: ");
-            try appendUser(alloc, tok, &out, effort.asStr());
-        }
-        try appendCtrl(alloc, tok, &out, "<|im_end|>\n");
-        sys_prefix_tok_len = out.items.len;
+        try appendUser(alloc, tok, &out, "You are a helpful assistant.");
     }
+    if (opts.tools_prompt) |tp| {
+        if (tp.len > 0) {
+            try appendUser(alloc, tok, &out, "\n\n");
+            try appendUser(alloc, tok, &out, tp);
+        }
+    }
+    if (effort != .off) {
+        try appendUser(alloc, tok, &out, "\nReasoning effort: ");
+        try appendUser(alloc, tok, &out, effort.asStr());
+    }
+    try appendCtrl(alloc, tok, &out, "<|im_end|>\n");
+    sys_prefix_tok_len = out.items.len;
 
     for (messages) |msg| {
-        if (std.mem.eql(u8, msg.role, "system")) continue;
+        if (std.mem.eql(u8, msg.role, "system") or std.mem.eql(u8, msg.role, "developer")) continue;
         if (std.mem.eql(u8, msg.role, "user")) {
             try appendCtrl(alloc, tok, &out, "<|im_start|>user\n");
             try appendUser(alloc, tok, &out, msg.content);
             try appendCtrl(alloc, tok, &out, "<|im_end|>\n");
         } else if (std.mem.eql(u8, msg.role, "tool")) {
-            try appendCtrl(alloc, tok, &out, "<|im_start|>user\n<tool_response>\n");
+            try appendCtrl(alloc, tok, &out, "<|im_start|>tool\n");
             try appendUser(alloc, tok, &out, msg.content);
-            try appendCtrl(alloc, tok, &out, "\n</tool_response><|im_end|>\n");
+            try appendCtrl(alloc, tok, &out, "\n<|im_end|>\n");
         } else if (std.mem.eql(u8, msg.role, "assistant")) {
             try appendCtrl(alloc, tok, &out, "<|im_start|>assistant\n");
             if (opts.preserve_thinking) {
@@ -651,6 +656,22 @@ pub fn encodeQwen4ChatPrompt(
                 }
             }
             try appendUser(alloc, tok, &out, msg.content);
+            if (msg.tool_calls_xml) |tcx| {
+                if (tcx.len > 0) {
+                    var rem = tcx;
+                    while (std.mem.indexOf(u8, rem, "<tool_call>")) |s| {
+                        if (s > 0) try appendUser(alloc, tok, &out, rem[0..s]);
+                        try appendCtrl(alloc, tok, &out, "<tool_call>");
+                        rem = rem[s + 11 ..];
+                        if (std.mem.indexOf(u8, rem, "</tool_call>")) |e| {
+                            if (e > 0) try appendUser(alloc, tok, &out, rem[0..e]);
+                            try appendCtrl(alloc, tok, &out, "</tool_call>");
+                            rem = rem[e + 12 ..];
+                        }
+                    }
+                    if (rem.len > 0) try appendUser(alloc, tok, &out, rem);
+                }
+            }
             try appendCtrl(alloc, tok, &out, "<|im_end|>\n");
         }
     }

@@ -296,6 +296,27 @@ fn sendSseDelta(
     try bw.writer.flush();
 }
 
+fn sendSseToolCall(
+    bw: *std.http.BodyWriter,
+    model_name: []const u8,
+    idx: usize,
+    call_id: []const u8,
+    fn_name: []const u8,
+    fn_args: []const u8,
+) !void {
+    const w = &bw.writer;
+    try w.writeAll("data: {\"id\":\"chatcmpl-local\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":");
+    try writeJsonString(w, model_name);
+    try w.print(",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":", .{idx});
+    try writeJsonString(w, call_id);
+    try w.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
+    try writeJsonString(w, fn_name);
+    try w.writeAll(",\"arguments\":");
+    try writeJsonString(w, fn_args);
+    try w.writeAll("}}]}},\"finish_reason\":null}]}\n\n");
+    try bw.writer.flush();
+}
+
 fn sendSseFinish(bw: *std.http.BodyWriter, model_name: []const u8, reason: []const u8) !void {
     const w = &bw.writer;
     try w.writeAll("data: {\"id\":\"chatcmpl-local\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":");
@@ -304,6 +325,250 @@ fn sendSseFinish(bw: *std.http.BodyWriter, model_name: []const u8, reason: []con
     try writeJsonString(w, reason);
     try w.writeAll("}]}\n\ndata: [DONE]\n\n");
     try bw.end();
+}
+
+fn sendSseFinishUsage(bw: *std.http.BodyWriter, model_name: []const u8, reason: []const u8, prompt_toks: usize, comp_toks: usize) !void {
+    const w = &bw.writer;
+    try w.writeAll("data: {\"id\":\"chatcmpl-local\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":");
+    try writeJsonString(w, model_name);
+    try w.writeAll(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":");
+    try writeJsonString(w, reason);
+    try w.print("}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\ndata: [DONE]\n\n", .{
+        prompt_toks, comp_toks, prompt_toks + comp_toks,
+    });
+    try bw.end();
+}
+
+const ParsedToolCall = struct {
+    id: []const u8,
+    name: []const u8,
+    arguments: []const u8,
+};
+
+fn isJsonLiteralOrContainer(s: []const u8) bool {
+    if (s.len == 0) return false;
+    if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "null")) return true;
+    if ((s[0] == '{' and s[s.len - 1] == '}') or (s[0] == '[' and s[s.len - 1] == ']')) return true;
+    // Check strict JSON number
+    var i: usize = 0;
+    if (s[i] == '-') i += 1;
+    if (i >= s.len) return false;
+    if (s[i] == '0') {
+        i += 1;
+        if (i < s.len and s[i] >= '0' and s[i] <= '9') return false; // leading zero -> string
+    } else if (s[i] >= '1' and s[i] <= '9') {
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
+    } else return false;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        if (i >= s.len or s[i] < '0' or s[i] > '9') return false;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
+    }
+    return i == s.len;
+}
+
+/// Parses Qwen4 XML (`<function=NAME><parameter=K>V</parameter></function>`) or JSON tool call payload.
+fn parseQwen4ToolCall(alloc: std.mem.Allocator, raw: []const u8, idx: usize) !?ParsedToolCall {
+    const body = std.mem.trim(u8, raw, " \t\r\n");
+    if (body.len == 0) return null;
+    const call_id = try std.fmt.allocPrint(alloc, "call_{d}", .{idx});
+
+    // 1. Qwen4 native XML: <function=NAME>...<parameter=KEY>VAL</parameter>...</function>
+    if (std.mem.indexOf(u8, body, "<function=")) |fn_pos| {
+        const after_fn = body[fn_pos + 10 ..];
+        const name_end = std.mem.indexOfScalar(u8, after_fn, '>') orelse return null;
+        const fn_name = std.mem.trim(u8, after_fn[0..name_end], " \t\r\n");
+        var args_buf: std.ArrayList(u8) = .empty;
+        var aw = BufWriter{ .list = &args_buf, .alloc = alloc };
+        try aw.writeAll("{");
+        var rem = after_fn[name_end + 1 ..];
+        var first = true;
+        while (std.mem.indexOf(u8, rem, "<parameter=")) |p_pos| {
+            const after_p = rem[p_pos + 11 ..];
+            const k_end = std.mem.indexOfScalar(u8, after_p, '>') orelse break;
+            const key = std.mem.trim(u8, after_p[0..k_end], " \t\r\n");
+            const val_start = after_p[k_end + 1 ..];
+            const v_end = std.mem.indexOf(u8, val_start, "</parameter>") orelse break;
+            var val = val_start[0..v_end];
+            // Strip single leading/trailing newline added by Qwen4 template
+            if (val.len > 0 and val[0] == '\n') val = val[1..];
+            if (val.len > 0 and val[val.len - 1] == '\n') val = val[0 .. val.len - 1];
+            if (!first) try aw.writeAll(",");
+            first = false;
+            try writeJsonString(&aw, key);
+            try aw.writeAll(":");
+            if (isJsonLiteralOrContainer(val)) {
+                // Verify valid JSON before emitting raw
+                if (std.json.parseFromSlice(std.json.Value, alloc, val, .{})) |_| {
+                    try aw.writeAll(val);
+                } else |_| {
+                    try writeJsonString(&aw, val);
+                }
+            } else {
+                try writeJsonString(&aw, val);
+            }
+            rem = val_start[v_end + 12 ..];
+        }
+        try aw.writeAll("}");
+        return .{ .id = call_id, .name = fn_name, .arguments = args_buf.items };
+    }
+
+    // 2. JSON fallback: {"name": "...", "arguments": {...}}
+    if (body[0] == '{') {
+        if (std.json.parseFromSlice(std.json.Value, alloc, body, .{})) |p| {
+            if (p.value == .object) {
+                const name = jsonGetStr(p.value.object, "name") orelse return null;
+                var args_buf: std.ArrayList(u8) = .empty;
+                if (p.value.object.get("arguments")) |av| {
+                    if (av == .string) {
+                        try args_buf.appendSlice(alloc, av.string);
+                    } else {
+                        var aw = BufWriter{ .list = &args_buf, .alloc = alloc };
+                        try aw.print("{f}", .{std.json.fmt(av, .{})});
+                    }
+                } else {
+                    try args_buf.appendSlice(alloc, "{}");
+                }
+                return .{ .id = call_id, .name = name, .arguments = args_buf.items };
+            }
+        } else |_| {}
+    }
+    return null;
+}
+
+const Qwen4ToolCallFilter = struct {
+    in_tc: bool = false,
+    pending: std.ArrayList(u8) = .empty,
+    tc_buf: std.ArrayList(u8) = .empty,
+    calls: std.ArrayList(ParsedToolCall) = .empty,
+
+    fn push(
+        self: *Qwen4ToolCallFilter,
+        alloc: std.mem.Allocator,
+        text: []const u8,
+        is_reasoning: bool,
+        bw_opt: *?std.http.BodyWriter,
+        model_name: []const u8,
+        content_acc: *std.ArrayList(u8),
+        reasoning_acc: *std.ArrayList(u8),
+    ) !void {
+        if (is_reasoning) {
+            try reasoning_acc.appendSlice(alloc, text);
+            if (bw_opt.*) |*bw| try sendSseDelta(bw, model_name, text, true);
+            return;
+        }
+        try self.pending.appendSlice(alloc, text);
+        while (true) {
+            if (!self.in_tc) {
+                if (std.mem.indexOf(u8, self.pending.items, "<tool_call>")) |idx| {
+                    if (idx > 0) {
+                        const emit = self.pending.items[0..idx];
+                        try content_acc.appendSlice(alloc, emit);
+                        if (bw_opt.*) |*bw| try sendSseDelta(bw, model_name, emit, false);
+                    }
+                    const rest = self.pending.items[idx + 11 ..];
+                    self.tc_buf.clearRetainingCapacity();
+                    try self.tc_buf.appendSlice(alloc, rest);
+                    self.pending.clearRetainingCapacity();
+                    self.in_tc = true;
+                    continue;
+                }
+                // Hold back up to 10 bytes in case of split "<tool_call>" prefix
+                if (self.pending.items.len > 10) {
+                    const safe = self.pending.items.len - 10;
+                    const emit = self.pending.items[0..safe];
+                    try content_acc.appendSlice(alloc, emit);
+                    if (bw_opt.*) |*bw| try sendSseDelta(bw, model_name, emit, false);
+                    std.mem.copyForwards(u8, self.pending.items[0..10], self.pending.items[safe..]);
+                    self.pending.items.len = 10;
+                }
+                break;
+            } else {
+                if (self.pending.items.len > 0) {
+                    try self.tc_buf.appendSlice(alloc, self.pending.items);
+                    self.pending.clearRetainingCapacity();
+                }
+                if (std.mem.indexOf(u8, self.tc_buf.items, "</tool_call>")) |end_idx| {
+                    const raw_tc = self.tc_buf.items[0..end_idx];
+                    if (try parseQwen4ToolCall(alloc, raw_tc, self.calls.items.len)) |tc| {
+                        const call_idx = self.calls.items.len;
+                        try self.calls.append(alloc, tc);
+                        if (bw_opt.*) |*bw| try sendSseToolCall(bw, model_name, call_idx, tc.id, tc.name, tc.arguments);
+                    }
+                    const after = self.tc_buf.items[end_idx + 12 ..];
+                    try self.pending.appendSlice(alloc, after);
+                    self.tc_buf.clearRetainingCapacity();
+                    self.in_tc = false;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    fn flush(
+        self: *Qwen4ToolCallFilter,
+        alloc: std.mem.Allocator,
+        bw_opt: *?std.http.BodyWriter,
+        model_name: []const u8,
+        content_acc: *std.ArrayList(u8),
+    ) !void {
+        if (!self.in_tc and self.pending.items.len > 0) {
+            try content_acc.appendSlice(alloc, self.pending.items);
+            if (bw_opt.*) |*bw| try sendSseDelta(bw, model_name, self.pending.items, false);
+            self.pending.clearRetainingCapacity();
+        }
+    }
+};
+
+fn formatQwen4ToolsPrompt(alloc: std.mem.Allocator, tools: []const std.json.Value) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    var w = BufWriter{ .list = &buf, .alloc = alloc };
+    try w.writeAll("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+    for (tools) |tool| {
+        try w.print("{f}\n", .{std.json.fmt(tool, .{})});
+    }
+    try w.writeAll("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    return buf.items;
+}
+
+fn formatAssistantToolCallsXml(alloc: std.mem.Allocator, tool_calls: []const std.json.Value) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    var w = BufWriter{ .list = &buf, .alloc = alloc };
+    for (tool_calls) |tc| {
+        if (tc != .object) continue;
+        const fn_obj = if (tc.object.get("function")) |fv| (if (fv == .object) fv.object else tc.object) else tc.object;
+        const name = jsonGetStr(fn_obj, "name") orelse continue;
+        try w.writeAll("<tool_call>\n<function=");
+        try w.writeAll(name);
+        try w.writeAll(">\n");
+        if (fn_obj.get("arguments")) |av| {
+            var arg_obj_opt: ?std.json.ObjectMap = null;
+            if (av == .object) {
+                arg_obj_opt = av.object;
+            } else if (av == .string) {
+                if (std.json.parseFromSlice(std.json.Value, alloc, av.string, .{})) |p| {
+                    if (p.value == .object) arg_obj_opt = p.value.object;
+                } else |_| {}
+            }
+            if (arg_obj_opt) |ao| {
+                var it = ao.iterator();
+                while (it.next()) |entry| {
+                    try w.writeAll("<parameter=");
+                    try w.writeAll(entry.key_ptr.*);
+                    try w.writeAll(">\n");
+                    if (entry.value_ptr.* == .string) {
+                        try w.writeAll(entry.value_ptr.string);
+                    } else {
+                        try w.print("{f}", .{std.json.fmt(entry.value_ptr.*, .{})});
+                    }
+                    try w.writeAll("\n</parameter>\n");
+                }
+            }
+        }
+        try w.writeAll("</function>\n</tool_call>\n");
+    }
+    return buf.items;
 }
 
 const StopStringFilter = struct {
@@ -480,8 +745,7 @@ fn handleQwen4ChatCompletions(
 
     var router = TokenStreamRouter{ .in_thinking = (tokenizer.Qwen4ReasoningEffort.parse(chat_opts.reasoning_effort, chat_opts.enable_thinking) != .off) };
     defer router.deinit(alloc);
-    var stop_filter = StopStringFilter.init(stop_strings);
-    defer stop_filter.deinit(alloc);
+    var tc_filter = Qwen4ToolCallFilter{};
     var content_acc: std.ArrayList(u8) = .empty;
     var reasoning_acc: std.ArrayList(u8) = .empty;
 
@@ -505,10 +769,7 @@ fn handleQwen4ChatCompletions(
             break;
         }
         if (try router.processToken(alloc, &state.tok, cur_tok)) |piece| {
-            if (try stop_filter.push(alloc, piece.text, piece.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc)) {
-                finish_reason = "stop";
-                break;
-            }
+            try tc_filter.push(alloc, piece.text, piece.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc);
         }
         try committed.append(alloc, cur_tok);
         try sfx.push(cur_tok);
@@ -541,11 +802,7 @@ fn handleQwen4ChatCompletions(
                         break;
                     }
                     if (try router.processToken(alloc, &state.tok, atok)) |piece| {
-                        if (try stop_filter.push(alloc, piece.text, piece.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc)) {
-                            finish_reason = "stop";
-                            stopped = true;
-                            break;
-                        }
+                        try tc_filter.push(alloc, piece.text, piece.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc);
                     }
                     try committed.append(alloc, atok);
                     try sfx.push(atok);
@@ -561,19 +818,23 @@ fn handleQwen4ChatCompletions(
         rng_ctr += 1;
     }
 
+    try tc_filter.flush(alloc, &bw_opt, state.model_name, &content_acc);
+    if (tc_filter.calls.items.len > 0) finish_reason = "tool_calls";
+    _ = stop_strings;
+
     try state.cache.updateCachedTokens(committed.items, cur_tok);
     try state.cache.saveCheckpointAny(any_eng, 1, committed.items.len, cur_tok);
 
     const gen_ms = @as(f64, @floatFromInt(nowNs() - t_gen0)) / 1e6;
     const mtp_pct: f64 = if (mtp_draft_tot > 0) (100.0 * @as(f64, @floatFromInt(mtp_acc_tot)) / @as(f64, @floatFromInt(mtp_draft_tot))) else 0.0;
-    std.debug.print("[qwen4-req] prompt={d} (cached={d}, prefill={d:.1}ms) | gen={d} in {d:.1}ms = {d:.1} tok/s | mtp_acc={d}/{d} ({d:.1}%)\n", .{
+    std.debug.print("[qwen4-req] prompt={d} (cached={d}, prefill={d:.1}ms) | gen={d} in {d:.1}ms = {d:.1} tok/s | mtp_acc={d}/{d} ({d:.1}%) | tools={d}\n", .{
         prompt_ids.len, start_pos, prefill_ms, gen_count, gen_ms,
         if (gen_ms > 0.0) (@as(f64, @floatFromInt(gen_count)) / (gen_ms / 1000.0)) else 0.0,
-        mtp_acc_tot, mtp_draft_tot, mtp_pct,
+        mtp_acc_tot, mtp_draft_tot, mtp_pct, tc_filter.calls.items.len,
     });
 
     if (bw_opt) |*bw| {
-        try sendSseFinish(bw, state.model_name, finish_reason);
+        try sendSseFinishUsage(bw, state.model_name, finish_reason, prompt_ids.len, gen_count);
     } else {
         var out_json: std.ArrayList(u8) = .empty;
         var jw = BufWriter{ .list = &out_json, .alloc = alloc };
@@ -585,15 +846,19 @@ fn handleQwen4ChatCompletions(
             try jw.writeAll(",\"reasoning_content\":");
             try writeJsonString(&jw, reasoning_acc.items);
         }
-        // Detect Qwen4 XML <tool_call>...</tool_call> payload
-        if (std.mem.indexOf(u8, content_acc.items, "<tool_call>")) |tc_start| {
-            if (std.mem.indexOf(u8, content_acc.items[tc_start..], "</tool_call>")) |tc_rel_end| {
-                const raw_tc = std.mem.trim(u8, content_acc.items[tc_start + 11 .. tc_start + tc_rel_end], " \t\r\n");
-                try jw.writeAll(",\"tool_calls\":[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"tool_call\",\"arguments\":");
-                try writeJsonString(&jw, raw_tc);
-                try jw.writeAll("}}]");
-                finish_reason = "tool_calls";
+        if (tc_filter.calls.items.len > 0) {
+            try jw.writeAll(",\"tool_calls\":[");
+            for (tc_filter.calls.items, 0..) |tc, ci| {
+                if (ci > 0) try jw.writeAll(",");
+                try jw.writeAll("{\"id\":");
+                try writeJsonString(&jw, tc.id);
+                try jw.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
+                try writeJsonString(&jw, tc.name);
+                try jw.writeAll(",\"arguments\":");
+                try writeJsonString(&jw, tc.arguments);
+                try jw.writeAll("}}");
             }
+            try jw.writeAll("]");
         }
         try jw.writeAll("},\"finish_reason\":");
         try writeJsonString(&jw, finish_reason);
@@ -664,6 +929,13 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
         return;
     }
 
+    var tools_prompt: ?[]const u8 = null;
+    if (obj.get("tools")) |tv| {
+        if (tv == .array and tv.array.items.len > 0) {
+            tools_prompt = try formatQwen4ToolsPrompt(alloc, tv.array.items);
+        }
+    }
+
     var chat_msgs: std.ArrayList(tokenizer.ChatMessage) = .empty;
     for (msgs_val.array.items) |mv| {
         if (mv != .object) continue;
@@ -671,11 +943,18 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
         const role = jsonGetStr(mobj, "role") orelse "user";
         const content_val = mobj.get("content") orelse std.json.Value{ .string = "" };
         const content = try extractContentText(alloc, content_val);
+        var tc_xml: ?[]const u8 = null;
+        if (mobj.get("tool_calls")) |tcv| {
+            if (tcv == .array and tcv.array.items.len > 0) {
+                tc_xml = try formatAssistantToolCallsXml(alloc, tcv.array.items);
+            }
+        }
         try chat_msgs.append(alloc, .{
             .role = role,
             .content = content,
             .name = jsonGetStr(mobj, "name"),
             .reasoning_content = jsonGetStr(mobj, "reasoning_content"),
+            .tool_calls_xml = tc_xml,
         });
     }
 
@@ -685,13 +964,14 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             .top_p = jsonGetF32(obj, "top_p", 0.95),
             .min_p = jsonGetF32(obj, "min_p", 0.0),
             .top_k = jsonGetU32(obj, "top_k", 20),
-            .repeat_penalty = jsonGetF32(obj, "repeat_penalty", 1.0),
+            .repeat_penalty = jsonGetF32(obj, "repeat_penalty", 1.05),
             .repeat_last_n = jsonGetU32(obj, "repeat_last_n", 64),
             .seed = jsonGetU64(obj, "seed", 0),
         }, .{
             .reasoning_effort = reasoning_effort,
             .enable_thinking = enable_thinking,
             .preserve_thinking = preserve_thinking,
+            .tools_prompt = tools_prompt,
         }, stop_strings.items);
         return;
     }
