@@ -57,7 +57,21 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - Measure `pp512` / `pp2048` prefill tok/s (FP16 and `--fp8-prefill`).
 - Run `64K` and `256K` NIAH passkey retrieval tests to confirm QSA block indexer (`top-512` GPU radix select) + GDN WY chunked prefill accuracy.
 
-## Status after first GPU boot (2026-12-05)
-- Qwen4 loads (~2-5 s, 15.1 GiB VRAM, PLE table 10,986 MiB in host RAM), serves HTTP, decodes ~40-53 tok/s (c1, no MTP).
-- **Output is NOT yet correct** (topical but degenerate text). Fixed so far: PLE layout (shared V, BF16 conv1d, per-stream norms), real GGUF KV key names, Q5_K and IQ3_XXS kernels, server/keepalive crash on the Qwen4 path, RoPE pairing switched to rotate_half (i, i+32) (unverified).
-- Next: needs a reference (llama.cpp b12973+ with qwen4exp) to diff per-layer residual stats / logits. Suspects: RoPE pairing, GDN key-head mapping (v/2 vs v%16), GDN qkv/ba channel order, IQ3_S/Q5_K dot kernels, HC math, MoE router/shared gate.
+## Status after CPU Reference Bisection & GPU Verification (2026-12-05)
+- **Root Cause Found & Fixed via upstream `llama.cpp` (`qwen4exp.cpp` / `ggml-cpu/ops.cpp`) CPU bisection:**
+  - `gdn_recurrence_decode_f32` used `qk_h = h >> 1` instead of upstream GGML's tiled `qk_h = h & 15u` (`ik1 = iv1 % nek1`).
+  - `qsa_sparse_flashdecode_{q4_0,kvarn}` dereferenced `sel_blks` without a null check during dense MTP `blk.40` (no indexer).
+- **Verified GPU Results on RX 9060 XT 16 GB (Linux ROCm/KFD):**
+  - **ISA Audit:** `kernels/qwen4_decode.hsaco` **36/36 kernels, 0 B scratch spills, max 70 VGPRs** (`<= 72`).
+  - **Load & Memory:** `Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated` (`14.17 GiB` shard 1 + `10.73 GiB` shard 2 PLE) loads in **1.77 s** at **15,130 MiB VRAM** (`ctx=32768`, **0 MiB GPU** used by the `10,986 MiB` host-`mmap` PLE table, **0 GTT spill**).
+  - **Logit Parity vs `llama.cpp` (`llama-eval-callback` CPU):** `hc_init`, `blk.0` GDN, `blk.1` PLE, `result_norm`, and `result_output` match closely on 1-token and 4-token prompts (`"The capital of France"` -> `argmax = 369` `" is"`).
+  - **Coherent Generation (`c1`, Q4_0 KV):**
+    - `"What is the capital of France?"` (`reasoning_effort="off"`): accurate answer (`"The capital of France is **Paris**..."`, `finish_reason="stop"`, **42.7 tok/s**).
+    - `"Write a Zig function binarySearch."` (`reasoning_effort="off"`): clean idiomatic Zig code (**50.1 tok/s**, prefix cache hit `11/30` via slot 0).
+    - `"What is 17 * 23?"` (`reasoning_effort="low"`): clean `<think>` -> `reasoning_content` (`340 + 51 = 391`, **47.5 tok/s**).
+  - **MTP `blk.40` (`--mtp-quant iq2_xs --mtp-depth 2`):** loads in **2.07 s** at **15,310 MiB VRAM** (`ctx=16384`), generates cleanly with zero GPU faults.
+  - **Inkling-2-Mini Zero-Regression:** `main` **59.83 tok/s** (`15,016 MiB`), `bench_dflash2` (`IQ4_NL`) Code **91.34 tok/s** (`128/128` parity, `14,584 MiB`), `run_niah 8192 50 839247` **pass=true** (`1,167.2 tok/s`), `server-linux` **101.1 tok/s**.
+- **Follow-up Tuning Items (Optional):**
+  1. MTP `blk.40` acceptance tuning: normalize `nextn.hnorm` over full `8192` residual (matching `qwen4exp.cpp:642`) and prefill `mtp_k_cache`/`mtp_v_cache` during prompt prefill to boost MTP acceptance above the current ~9% cold-cache rate.
+  2. Wire a matching KVarN KV store kernel for `--kv-kvarn` (default Q4_0 KV store + reader is verified and active).
+  3. Benchmark Wave32 WMMA prefill (`pp512`/`pp2048`) and `64K`/`256K` long-context NIAH on Qwen4-35B-A3B.

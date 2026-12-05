@@ -550,7 +550,7 @@ void gdn_recurrence_decode_f32(const float* __restrict__ qkvz,       // [M, 1228
     uint32_t h = __builtin_amdgcn_workgroup_id_x();      // 0..31 (V head)
     uint32_t v_tile = __builtin_amdgcn_workgroup_id_y(); // 0..3 (32 V-cols per WG)
     uint32_t lane = __builtin_amdgcn_workitem_id_x() & 63u;
-    uint32_t qk_h = h >> 1; // GQA ratio = 2 (16 QK heads -> 32 V heads)
+    uint32_t qk_h = h & 15u; // upstream ggml gated_delta_net tiles K heads: ik1 = iv1 % nek1
     uint32_t v_base = v_tile * 32u;
 
     float a_neg = ssm_a_neg[h];
@@ -992,7 +992,7 @@ void qsa_sparse_flashdecode_q4_0(const float* __restrict__ Q,           // [16, 
 
     for (uint32_t idx = sp; idx < total_kv; idx += n_splits) {
         uint32_t kv_pos = (idx < n_sel * 4u)
-            ? (sel_blks[idx >> 2] * 4u + (idx & 3u))
+            ? ((sel_blks ? sel_blks[idx >> 2] : (idx >> 2)) * 4u + (idx & 3u))
             : (tail_start + (idx - n_sel * 4u));
         uint64_t blk_base = ((uint64_t)(kv_pos & (capacity - 1u)) * 2u + kvh) * 8u;
 
@@ -1087,7 +1087,7 @@ void qsa_sparse_flashdecode_kvarn(const float* __restrict__ Q,
 
     for (uint32_t idx = sp; idx < total_kv; idx += n_splits) {
         uint32_t kv_pos = (idx < n_sel * 4u)
-            ? (sel_blks[idx >> 2] * 4u + (idx & 3u))
+            ? ((sel_blks ? sel_blks[idx >> 2] : (idx >> 2)) * 4u + (idx & 3u))
             : (tail_start + (idx - n_sel * 4u));
         uint64_t blk_base = ((uint64_t)(kv_pos & (capacity - 1u)) * 2u + kvh) * 8u;
 
