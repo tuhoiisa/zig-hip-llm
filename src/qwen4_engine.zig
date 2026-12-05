@@ -885,7 +885,7 @@ pub const Qwen4Engine = struct {
         const zc: u32 = if (self.zero_centered_norm) 1 else 0;
         {
             var r_a = self.d_R; var w_a = hc.norm; var f_a = self.d_hc_f; var q_a = self.d_hc_fq8;
-            var d_a = dim; var h_a = hc_c; var e_a = self.cfg.rms_eps; var z_a = zc;
+            var d_a = dim; var h_a = hc_c; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
             var args = [_]?*anyopaque{ @ptrCast(&r_a), @ptrCast(&w_a), @ptrCast(&f_a), @ptrCast(&q_a), @ptrCast(&d_a), @ptrCast(&h_a), @ptrCast(&e_a), @ptrCast(&z_a) };
             try self.rt.launch(self.dk.hc_norm_q8_1, hc_c, m, 1, 256, 1, 1, 0, self.stream, &args);
         }
@@ -998,7 +998,7 @@ pub const Qwen4Engine = struct {
                     var r_a = self.d_R; var k_a = self.d_ple_k; var v_a = self.d_ple_v;
                     var nk_a = self.ple_w.norm_key; var nq_a = self.ple_w.norm_query; var nc_a = self.ple_w.norm_conv;
                     var cw_a = self.ple_w.conv_w; var ch_a = self.ple_conv_hist; var p_a = self.d_pos;
-                    var m_a = m; var d_a = dim; var h_a = self.cfg.hc_count; var e_a = self.cfg.rms_eps; var z_a = zc;
+                    var m_a = m; var d_a = dim; var h_a = self.cfg.hc_count; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
                     var args = [_]?*anyopaque{ @ptrCast(&r_a), @ptrCast(&k_a), @ptrCast(&v_a), @ptrCast(&nk_a), @ptrCast(&nq_a), @ptrCast(&nc_a), @ptrCast(&cw_a), @ptrCast(&ch_a), @ptrCast(&p_a), @ptrCast(&m_a), @ptrCast(&d_a), @ptrCast(&h_a), @ptrCast(&e_a), @ptrCast(&z_a) };
                     try self.rt.launch(self.dk.ple_gate_conv_fuse, self.cfg.hc_count, 1, 1, 256, 1, 1, 0, self.stream, &args);
                 }
@@ -1016,7 +1016,7 @@ pub const Qwen4Engine = struct {
                     try self.rt.launch(self.dk.gdn_conv_silu, 8192 / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
                 }
                 {
-                    var q_a = self.d_qkvz; var st_a: u32 = 12288; var e_a = self.cfg.rms_eps;
+                    var q_a = self.d_qkvz; var st_a: u32 = 12288; var e_a = self.cfg.rms_norm_eps;
                     var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&st_a), @ptrCast(&e_a) };
                     try self.rt.launch(self.dk.gdn_qk_l2norm, 32, m, 1, 64, 1, 1, 0, self.stream, &args);
                 }
@@ -1028,7 +1028,7 @@ pub const Qwen4Engine = struct {
                 }
                 {
                     var o_a = self.d_attn_o; var q_a = self.d_qkvz; var wn_a = lw.gdn_ssm_norm;
-                    var yo_a = self.d_attn_o; var yq_a = self.d_attn_oq8; var st_a: u32 = 12288; var e_a = self.cfg.rms_eps;
+                    var yo_a = self.d_attn_o; var yq_a = self.d_attn_oq8; var st_a: u32 = 12288; var e_a = self.cfg.rms_norm_eps;
                     var args = [_]?*anyopaque{ @ptrCast(&o_a), @ptrCast(&q_a), @ptrCast(&wn_a), @ptrCast(&yo_a), @ptrCast(&yq_a), @ptrCast(&st_a), @ptrCast(&e_a) };
                     try self.rt.launch(self.dk.gdn_gated_rmsnorm_q8_1, 32, m, 1, 64, 1, 1, 0, self.stream, &args);
                 }
@@ -1043,7 +1043,7 @@ pub const Qwen4Engine = struct {
                     var qn_a = lw.qsa_q_norm; var kn_a = lw.qsa_k_norm;
                     var qo_a = self.d_qsa_q; var go_a = self.d_qsa_gate;
                     var kc_a = self.qsa_k_caches[qsa_i]; var vc_a = self.qsa_v_caches[qsa_i];
-                    var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_eps; var z_a = zc;
+                    var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
                     var args = [_]?*anyopaque{ @ptrCast(&qi_a), @ptrCast(&ki_a), @ptrCast(&vi_a), @ptrCast(&qn_a), @ptrCast(&kn_a), @ptrCast(&qo_a), @ptrCast(&go_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
                     try self.rt.launch(self.dk.qsa_qkv_rope_store_q4_0, 18, m, 1, 64, 1, 1, 0, self.stream, &args);
                 }
@@ -1053,7 +1053,7 @@ pub const Qwen4Engine = struct {
                     {
                         var ik_a = self.d_qsa_ik; var kn_a = lw.qsa_idx_k_norm; var pa_a = self.qsa_idx_pool[qsa_i];
                         var fp_a = self.qsa_idx_fp8[qsa_i]; var p_a = self.d_pos; var m_a = m;
-                        var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_eps; var z_a = zc;
+                        var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
                         var args = [_]?*anyopaque{ @ptrCast(&ik_a), @ptrCast(&kn_a), @ptrCast(&pa_a), @ptrCast(&fp_a), @ptrCast(&p_a), @ptrCast(&m_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
                         try self.rt.launch(self.dk.qsa_idx_pool_fp8, 1, 1, 1, 64, 1, 1, 0, self.stream, &args);
                     }
@@ -1061,7 +1061,7 @@ pub const Qwen4Engine = struct {
                     {
                         var iq_a = self.d_qsa_iq; var qn_a = lw.qsa_idx_q_norm; var fp_a = self.qsa_idx_fp8[qsa_i];
                         var sc_a = self.d_qsa_scores; var p_a = self.d_pos;
-                        var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_eps; var z_a = zc;
+                        var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
                         var args = [_]?*anyopaque{ @ptrCast(&iq_a), @ptrCast(&qn_a), @ptrCast(&fp_a), @ptrCast(&sc_a), @ptrCast(&p_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
                         try self.rt.launch(self.dk.qsa_idx_score, (max_blks + 3) / 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
                     }
@@ -1284,7 +1284,7 @@ pub const Qwen4Engine = struct {
             // Concat [RMSNorm_0(emb, enorm); RMSNorm_0(R_final[s], hnorm[s])] -> eh_proj -> d_mtp_R
             {
                 var e_a = self.d_x; var rf_a = self.d_R; var we_a = self.mtp.enorm; var wh_a = self.mtp.hnorm;
-                var eo_a = self.d_mtp_eh; var eq_a = self.d_mtp_eh_q8; var d_a = dim; var eps_a = self.cfg.rms_eps; var z_a = zc;
+                var eo_a = self.d_mtp_eh; var eq_a = self.d_mtp_eh_q8; var d_a = dim; var eps_a = self.cfg.rms_norm_eps; var z_a = zc;
                 var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&rf_a), @ptrCast(&we_a), @ptrCast(&wh_a), @ptrCast(&eo_a), @ptrCast(&eq_a), @ptrCast(&d_a), @ptrCast(&eps_a), @ptrCast(&z_a) };
                 try self.rt.launch(self.dk.mtp_eh_concat_q8_1, 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
             }
@@ -1305,7 +1305,7 @@ pub const Qwen4Engine = struct {
                 var qn_a = lw.qsa_q_norm; var kn_a = lw.qsa_k_norm;
                 var qo_a = self.d_qsa_q; var go_a = self.d_qsa_gate;
                 var kc_a = self.mtp_k_cache; var vc_a = self.mtp_v_cache;
-                var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_eps; var z_a = zc;
+                var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
                 var args = [_]?*anyopaque{ @ptrCast(&qi_a), @ptrCast(&ki_a), @ptrCast(&vi_a), @ptrCast(&qn_a), @ptrCast(&kn_a), @ptrCast(&qo_a), @ptrCast(&go_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
                 try self.rt.launch(self.dk.qsa_qkv_rope_store_q4_0, 18, 1, 1, 64, 1, 1, 0, self.stream, &args);
             }

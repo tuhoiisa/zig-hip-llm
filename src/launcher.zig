@@ -214,9 +214,11 @@ const KernelTarget = struct {
 };
 
 const kernel_targets = [_]KernelTarget{
-    .{ .src = "kernels\\inkling_decode.c", .obj = "kernels\\inkling_decode.o", .hsaco = "kernels\\inkling_decode.hsaco", .wave_flag = "-mwavefrontsize64" },
-    .{ .src = "kernels\\inkling_prefill.c", .obj = "kernels\\inkling_prefill.o", .hsaco = "kernels\\inkling_prefill.hsaco", .wave_flag = "-mno-wavefrontsize64" },
-    .{ .src = "kernels\\dflash2.c", .obj = "kernels\\dflash2.o", .hsaco = "kernels\\dflash2.hsaco", .wave_flag = "-mwavefrontsize64" },
+    .{ .src = "kernels/inkling_decode.c", .obj = "kernels/inkling_decode.o", .hsaco = "kernels/inkling_decode.hsaco", .wave_flag = "-mwavefrontsize64" },
+    .{ .src = "kernels/inkling_prefill.c", .obj = "kernels/inkling_prefill.o", .hsaco = "kernels/inkling_prefill.hsaco", .wave_flag = "-mno-wavefrontsize64" },
+    .{ .src = "kernels/dflash2.c", .obj = "kernels/dflash2.o", .hsaco = "kernels/dflash2.hsaco", .wave_flag = "-mwavefrontsize64" },
+    .{ .src = "kernels/qwen4_decode.c", .obj = "kernels/qwen4_decode.o", .hsaco = "kernels/qwen4_decode.hsaco", .wave_flag = "-mwavefrontsize64" },
+    .{ .src = "kernels/qwen4_prefill.c", .obj = "kernels/qwen4_prefill.o", .hsaco = "kernels/qwen4_prefill.hsaco", .wave_flag = "-mno-wavefrontsize64" },
 };
 
 fn isKernelStale(io: std.Io, kt: KernelTarget) bool {
@@ -405,6 +407,15 @@ const StartConfig = struct {
     ctx_len: usize = 0,
     port_buf: [16]u8 = undefined,
     port_len: usize = 0,
+    model_buf: [256]u8 = undefined,
+    model_len: usize = 0,
+    ple_buf: [256]u8 = undefined,
+    ple_len: usize = 0,
+    mtp_buf: [256]u8 = undefined,
+    mtp_len: usize = 0,
+    mtp_depth_buf: [8]u8 = undefined,
+    mtp_depth_len: usize = 0,
+    kv_kvarn: bool = false,
     fp8_prefill: bool = false,
     auto_build: bool = true,
 
@@ -457,6 +468,25 @@ fn startServer(state: *LauncherState, cfg: StartConfig) void {
     }
     if (cfg.fp8_prefill) {
         argv_list.append(alloc, "--fp8-prefill") catch return;
+    }
+    if (cfg.model_len > 0) {
+        argv_list.append(alloc, "--model") catch return;
+        argv_list.append(alloc, cfg.model_buf[0..cfg.model_len]) catch return;
+    }
+    if (cfg.ple_len > 0) {
+        argv_list.append(alloc, "--ple") catch return;
+        argv_list.append(alloc, cfg.ple_buf[0..cfg.ple_len]) catch return;
+    }
+    if (cfg.mtp_len > 0) {
+        argv_list.append(alloc, "--mtp") catch return;
+        argv_list.append(alloc, cfg.mtp_buf[0..cfg.mtp_len]) catch return;
+    }
+    if (cfg.mtp_depth_len > 0) {
+        argv_list.append(alloc, "--mtp-depth") catch return;
+        argv_list.append(alloc, cfg.mtp_depth_buf[0..cfg.mtp_depth_len]) catch return;
+    }
+    if (cfg.kv_kvarn) {
+        argv_list.append(alloc, "--kv-kvarn") catch return;
     }
 
     var env_map = state.base_env.clone(alloc) catch return;

@@ -568,7 +568,9 @@ pub const GgufBundle = struct {
         if (detectShardPattern(path_slice)) |pat| {
             var buf: [1024]u8 = undefined;
             for (1..pat.shard_total + 1) |i| {
-                const shard_path = try std.fmt.bufPrintZ(&buf, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ pat.prefix, i, pat.shard_total });
+                const shard_slice = try std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ pat.prefix, i, pat.shard_total });
+                buf[shard_slice.len] = 0;
+                const shard_path: [:0]const u8 = buf[0..shard_slice.len :0];
                 const gf = GgufFile.open(alloc, shard_path) catch |err| {
                     if (i == pat.shard_idx) return err;
                     // Optional missing tail shard (e.g. user only downloaded shard 1 + separate --ple)

@@ -4,6 +4,8 @@ const gguf = @import("gguf.zig");
 const hip = @import("hip.zig");
 const tokenizer = @import("tokenizer.zig");
 const engine = @import("engine.zig");
+const qwen4_engine = @import("qwen4_engine.zig");
+const engine_iface = @import("engine_iface.zig");
 const dflash2 = @import("dflash2.zig");
 const sampler = @import("sampler.zig");
 const prefix_cache = @import("prefix_cache.zig");
@@ -31,13 +33,16 @@ const ServerState = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     gpu_mutex: std.Io.Mutex = .init,
-    eng: engine.Engine,
+    arch: gguf.ModelArch = .inkling2_loop,
+    eng: engine.Engine = undefined,
+    qwen4: ?qwen4_engine.Qwen4Engine = null,
     tok: tokenizer.Tokenizer,
     draft: ?dflash2.DFlash2Draft = null,
     cache: prefix_cache.PrefixCache,
     samp: sampler.Sampler,
     verify_logits_buf: []f32,
     n_max: usize,
+    mtp_depth: usize = 2,
     suffix_min_match: usize = 6,
     spec_mode: adaptive.SpecMode,
     model_name: []const u8,
@@ -213,7 +218,20 @@ const TokenStreamRouter = struct {
                 return null;
             }
         }
+        if (tok.think_start_id) |id| {
+            if (tid == id) {
+                self.in_thinking = true;
+                return null;
+            }
+        }
         if (tok.content_text_id) |id| {
+            if (tid == id) {
+                self.in_thinking = false;
+                self.started_content = true;
+                return null;
+            }
+        }
+        if (tok.think_end_id) |id| {
             if (tid == id) {
                 self.in_thinking = false;
                 self.started_content = true;
@@ -395,6 +413,175 @@ fn verifyDispatchSampled(
     };
 }
 
+fn handleQwen4ChatCompletions(
+    state: *ServerState,
+    req: *std.http.Server.Request,
+    alloc: std.mem.Allocator,
+    chat_msgs: []const tokenizer.ChatMessage,
+    stream: bool,
+    max_tokens: usize,
+    sparams: sampler.SamplerParams,
+    chat_opts: tokenizer.Qwen4ChatOptions,
+    stop_strings: []const []const u8,
+) !void {
+    const enc = try tokenizer.encodeQwen4ChatPrompt(alloc, &state.tok, chat_msgs, chat_opts);
+    const prompt_ids = enc.tokens;
+    if (prompt_ids.len == 0) {
+        try req.respond("{\"error\":{\"message\":\"Empty prompt\"}}", .{ .status = .bad_request, .extra_headers = &json_cors_headers });
+        return;
+    }
+
+    state.gpu_mutex.lockUncancelable(state.io);
+    defer state.gpu_mutex.unlock(state.io);
+
+    const qeng = &state.qwen4.?;
+    const any_eng = engine_iface.AnyEngine{ .qwen4 = qeng };
+    const t_pre0 = nowNs();
+    const lookup = try state.cache.preparePrefillAny(any_eng, prompt_ids);
+    const start_pos = lookup.start_pos;
+
+    var committed: std.ArrayList(u32) = .empty;
+    try committed.appendSlice(alloc, prompt_ids);
+
+    var next_tok: u32 = 0;
+    if (start_pos < prompt_ids.len) {
+        if (enc.system_prefix_tok_len > start_pos and enc.system_prefix_tok_len < prompt_ids.len) {
+            const t_sys = try qeng.prefill(prompt_ids[start_pos..enc.system_prefix_tok_len]);
+            try state.cache.saveCheckpointAny(any_eng, 0, enc.system_prefix_tok_len, t_sys);
+            next_tok = try qeng.prefill(prompt_ids[enc.system_prefix_tok_len..]);
+        } else {
+            next_tok = try qeng.prefill(prompt_ids[start_pos..]);
+        }
+    }
+    const prefill_ms = @as(f64, @floatFromInt(nowNs() - t_pre0)) / 1e6;
+
+    var sfx = suffix.SuffixMatcher.init(alloc, state.suffix_min_match);
+    defer sfx.deinit();
+    try sfx.pushSlice(prompt_ids);
+    var adapt = adaptive.AdaptiveController.init(state.spec_mode, qeng.mtp.enabled and state.mtp_depth > 0);
+    adapt.resetForTurn();
+
+    var router = TokenStreamRouter{ .in_thinking = (tokenizer.Qwen4ReasoningEffort.parse(chat_opts.reasoning_effort, chat_opts.enable_thinking) != .off) };
+    defer router.deinit(alloc);
+    var stop_filter = StopStringFilter.init(stop_strings);
+    defer stop_filter.deinit(alloc);
+    var content_acc: std.ArrayList(u8) = .empty;
+    var reasoning_acc: std.ArrayList(u8) = .empty;
+
+    var sse_buf: [4096]u8 = undefined;
+    var bw_opt: ?std.http.BodyWriter = null;
+    if (stream) {
+        bw_opt = try req.respondStreaming(&sse_buf, .{ .respond_options = .{ .extra_headers = &sse_cors_headers } });
+    }
+
+    const t_gen0 = nowNs();
+    var gen_count: usize = 0;
+    var finish_reason: []const u8 = "length";
+    var rng_ctr: u64 = 1;
+    var cur_tok = next_tok;
+
+    while (gen_count < max_tokens) {
+        if (state.tok.isStopToken(cur_tok)) {
+            finish_reason = "stop";
+            break;
+        }
+        if (try router.processToken(alloc, &state.tok, cur_tok)) |piece| {
+            if (try stop_filter.push(alloc, piece.text, piece.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc)) {
+                finish_reason = "stop";
+                break;
+            }
+        }
+        try committed.append(alloc, cur_tok);
+        try sfx.push(cur_tok);
+        gen_count += 1;
+        if (gen_count >= max_tokens) break;
+
+        if (adapt.mode == .dflash2 and qeng.mtp.enabled and state.mtp_depth > 0) {
+            const n_d = @min(state.mtp_depth, @min(3, max_tokens - gen_count));
+            var drafts: [3]u32 = undefined;
+            var got_d = sfx.draftWithAnchor(cur_tok, drafts[0..n_d]);
+            if (got_d == 0) {
+                got_d = try qeng.draftMtpTokens(cur_tok, drafts[0..n_d]);
+            }
+            if (got_d > 0) {
+                var block_in: [4]u32 = undefined;
+                block_in[0] = cur_tok;
+                for (0..got_d) |i| block_in[i + 1] = drafts[i];
+                const vr = try qeng.verifyBlockMtp(block_in[0 .. got_d + 1], sparams, rng_ctr);
+                rng_ctr += got_d + 2;
+                adapt.recordVerifyStep(vr.n_accept, got_d);
+
+                var stopped = false;
+                for (0..vr.n_accept) |a| {
+                    const atok = drafts[a];
+                    if (state.tok.isStopToken(atok)) {
+                        finish_reason = "stop";
+                        stopped = true;
+                        break;
+                    }
+                    if (try router.processToken(alloc, &state.tok, atok)) |piece| {
+                        if (try stop_filter.push(alloc, piece.text, piece.is_reasoning, &bw_opt, state.model_name, &content_acc, &reasoning_acc)) {
+                            finish_reason = "stop";
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    try committed.append(alloc, atok);
+                    try sfx.push(atok);
+                    gen_count += 1;
+                }
+                if (stopped) break;
+                cur_tok = vr.bonus_tok;
+                continue;
+            }
+        }
+
+        cur_tok = try qeng.stepTokenSampled(cur_tok, sparams, committed.items, rng_ctr);
+        rng_ctr += 1;
+    }
+
+    try state.cache.updateCachedTokens(committed.items, cur_tok);
+    try state.cache.saveCheckpointAny(any_eng, 1, committed.items.len, cur_tok);
+
+    const gen_ms = @as(f64, @floatFromInt(nowNs() - t_gen0)) / 1e6;
+    std.debug.print("[qwen4-req] prompt={d} (cached={d}, prefill={d:.1}ms) | gen={d} in {d:.1}ms = {d:.1} tok/s\n", .{
+        prompt_ids.len, start_pos, prefill_ms, gen_count, gen_ms,
+        if (gen_ms > 0.0) (@as(f64, @floatFromInt(gen_count)) / (gen_ms / 1000.0)) else 0.0,
+    });
+
+    if (bw_opt) |*bw| {
+        try sendSseFinish(bw, state.model_name, finish_reason);
+    } else {
+        var out_json: std.ArrayList(u8) = .empty;
+        var jw = BufWriter{ .list = &out_json, .alloc = alloc };
+        try jw.writeAll("{\"id\":\"chatcmpl-qwen4\",\"object\":\"chat.completion\",\"created\":1700000000,\"model\":");
+        try writeJsonString(&jw, state.model_name);
+        try jw.writeAll(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        try writeJsonString(&jw, content_acc.items);
+        if (reasoning_acc.items.len > 0) {
+            try jw.writeAll(",\"reasoning_content\":");
+            try writeJsonString(&jw, reasoning_acc.items);
+        }
+        // Detect Qwen4 XML <tool_call>...</tool_call> payload
+        if (std.mem.indexOf(u8, content_acc.items, "<tool_call>")) |tc_start| {
+            if (std.mem.indexOf(u8, content_acc.items[tc_start..], "</tool_call>")) |tc_rel_end| {
+                const raw_tc = std.mem.trim(u8, content_acc.items[tc_start + 11 .. tc_start + tc_rel_end], " \t\r\n");
+                try jw.writeAll(",\"tool_calls\":[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"tool_call\",\"arguments\":");
+                try writeJsonString(&jw, raw_tc);
+                try jw.writeAll("}}]");
+                finish_reason = "tool_calls";
+            }
+        }
+        try jw.writeAll("},\"finish_reason\":");
+        try writeJsonString(&jw, finish_reason);
+        const usage_tail = try std.fmt.allocPrint(alloc, "}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{
+            prompt_ids.len, gen_count, prompt_ids.len + gen_count,
+        });
+        try jw.writeAll(usage_tail);
+        try req.respond(out_json.items, .{ .extra_headers = &json_cors_headers });
+    }
+}
+
 fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !void {
     var arena = std.heap.ArenaAllocator.init(state.alloc);
     defer arena.deinit();
@@ -426,6 +613,11 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
         .seed = jsonGetU64(obj, "seed", 0),
     };
     const reasoning_effort = jsonGetStr(obj, "reasoning_effort");
+    const enable_thinking: ?bool = if (obj.get("enable_thinking")) |ev| switch (ev) {
+        .bool => |b| b,
+        else => null,
+    } else null;
+    const preserve_thinking = jsonGetBool(obj, "preserve_thinking", false);
 
     // Parse stop strings
     var stop_strings: std.ArrayList([]const u8) = .empty;
@@ -462,6 +654,23 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
             .name = jsonGetStr(mobj, "name"),
             .reasoning_content = jsonGetStr(mobj, "reasoning_content"),
         });
+    }
+
+    if (state.arch == .qwen4exp) {
+        try handleQwen4ChatCompletions(state, req, alloc, chat_msgs.items, stream, max_tokens, .{
+            .temperature = jsonGetF32(obj, "temperature", 0.6),
+            .top_p = jsonGetF32(obj, "top_p", 0.95),
+            .min_p = jsonGetF32(obj, "min_p", 0.0),
+            .top_k = jsonGetU32(obj, "top_k", 20),
+            .repeat_penalty = jsonGetF32(obj, "repeat_penalty", 1.0),
+            .repeat_last_n = jsonGetU32(obj, "repeat_last_n", 64),
+            .seed = jsonGetU64(obj, "seed", 0),
+        }, .{
+            .reasoning_effort = reasoning_effort,
+            .enable_thinking = enable_thinking,
+            .preserve_thinking = preserve_thinking,
+        }, stop_strings.items);
+        return;
     }
 
     const formatted = try tokenizer.formatChatPrompt(alloc, chat_msgs.items, reasoning_effort);
@@ -907,8 +1116,16 @@ pub fn main(init: std.process.Init) !void {
         "models/dflash2-Inkling-2-Mini-IQ4_NL.gguf"
     else |_|
         "models/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf";
+    var ple_path: ?[:0]const u8 = null;
+    var mtp_path: ?[:0]const u8 = null;
+    var mtp_quant_iq2_xs = false;
+    var mtp_shortlist: u32 = 0;
+    var mtp_depth: usize = 2;
+    var kv_kvarn = false;
     var hsaco_path: [:0]const u8 = "kernels/inkling_decode.hsaco";
     var prefill_hsaco_path: [:0]const u8 = "kernels/inkling_prefill.hsaco";
+    var qwen4_hsaco_path: [:0]const u8 = "kernels/qwen4_decode.hsaco";
+    var qwen4_prefill_hsaco_path: [:0]const u8 = "kernels/qwen4_prefill.hsaco";
     var draft_hsaco_path: [:0]const u8 = "kernels/dflash2.hsaco";
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8080;
@@ -928,6 +1145,18 @@ pub fn main(init: std.process.Init) !void {
             if (args_it.next()) |v| model_path = v;
         } else if (std.mem.eql(u8, arg, "--draft")) {
             if (args_it.next()) |v| draft_path = v;
+        } else if (std.mem.eql(u8, arg, "--ple")) {
+            if (args_it.next()) |v| ple_path = v;
+        } else if (std.mem.eql(u8, arg, "--mtp")) {
+            if (args_it.next()) |v| mtp_path = v;
+        } else if (std.mem.eql(u8, arg, "--mtp-quant")) {
+            if (args_it.next()) |v| mtp_quant_iq2_xs = std.mem.eql(u8, v, "iq2_xs");
+        } else if (std.mem.eql(u8, arg, "--mtp-shortlist")) {
+            if (args_it.next()) |v| mtp_shortlist = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, arg, "--mtp-depth")) {
+            if (args_it.next()) |v| mtp_depth = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, arg, "--kv-kvarn")) {
+            kv_kvarn = true;
         } else if (std.mem.eql(u8, arg, "--no-draft")) {
             no_draft = true;
         } else if (std.mem.eql(u8, arg, "--ctx")) {
@@ -956,53 +1185,96 @@ pub fn main(init: std.process.Init) !void {
             if (args_it.next()) |v| hsaco_path = v;
         } else if (std.mem.eql(u8, arg, "--prefill-hsaco")) {
             if (args_it.next()) |v| prefill_hsaco_path = v;
+        } else if (std.mem.eql(u8, arg, "--qwen4-hsaco")) {
+            if (args_it.next()) |v| qwen4_hsaco_path = v;
+        } else if (std.mem.eql(u8, arg, "--qwen4-prefill-hsaco")) {
+            if (args_it.next()) |v| qwen4_prefill_hsaco_path = v;
         } else if (std.mem.eql(u8, arg, "--draft-hsaco")) {
             if (args_it.next()) |v| draft_hsaco_path = v;
         }
     }
 
-    const full_ctx_cap: u32 = ctx_override orelse if (no_draft) 262144 else 131072;
-
     const t0 = nowNs();
     var gf = try gguf.GgufFile.open(alloc, model_path);
     defer gf.close();
+    const arch = gf.architecture();
     const tok = try tokenizer.Tokenizer.init(alloc, &gf);
 
-    var eng = try engine.Engine.init(alloc, model_path, hsaco_path, full_ctx_cap);
-    eng.fp8_prefill = fp8_prefill;
-    eng.spin_wait = spin_wait;
-    if (kv_f16) {
-        std.debug.print("[server] Warning: --kv-f16 is not supported (full-attention KV uses Q4_0); ignoring --kv-f16\n", .{});
-    }
-    var draft_opt: ?dflash2.DFlash2Draft = null;
-    if (!no_draft and spec_mode != .off) {
-        draft_opt = dflash2.DFlash2Draft.init(alloc, &eng, draft_path, draft_hsaco_path) catch |err| blk: {
-            std.debug.print("[server] Warning: could not load draft model ({}): falling back to c1\n", .{err});
-            break :blk null;
+    const full_ctx_cap: u32 = ctx_override orelse if (arch == .qwen4exp) 65536 else if (no_draft) 262144 else 131072;
+
+    var state: ServerState = undefined;
+    if (arch == .qwen4exp) {
+        var qeng = try qwen4_engine.Qwen4Engine.init(alloc, model_path, qwen4_hsaco_path, .{
+            .full_ctx_cap = full_ctx_cap,
+            .ple_path = if (ple_path) |p| p.ptr else null,
+            .mtp_path = if (mtp_path) |p| p.ptr else null,
+            .mtp_quant_iq2_xs = mtp_quant_iq2_xs,
+            .mtp_shortlist = mtp_shortlist,
+            .kv_kvarn = kv_kvarn,
+            .fp8_prefill = fp8_prefill,
+            .spin_wait = spin_wait,
+        });
+        qeng.initPrefill(qwen4_prefill_hsaco_path) catch |err| {
+            std.debug.print("[server] Warning: Qwen4 prefill HSACO not loaded ({}): using decode fallback\n", .{err});
+        };
+        try qeng.initAuxSlot();
+        const has_mtp = qeng.mtp.enabled and !no_draft and mtp_depth > 0 and spec_mode != .off;
+        state = ServerState{
+            .alloc = alloc,
+            .io = io,
+            .arch = .qwen4exp,
+            .qwen4 = qeng,
+            .tok = tok,
+            .draft = null,
+            .cache = try prefix_cache.PrefixCache.init(alloc, qeng.totalStateBytes(), 0),
+            .samp = try sampler.Sampler.init(alloc, qeng.n_vocab, 0),
+            .verify_logits_buf = &.{},
+            .n_max = @min(@max(mtp_depth, 1), 3),
+            .mtp_depth = if (has_mtp) @min(mtp_depth, 3) else 0,
+            .suffix_min_match = suffix_min_match,
+            .spec_mode = if (has_mtp) spec_mode else .off,
+            .model_name = "Qwen4-35B-A3B",
+            .d_keepalive = try qeng.rt.alloc(64),
+        };
+    } else {
+        var eng = try engine.Engine.init(alloc, model_path, hsaco_path, full_ctx_cap);
+        eng.fp8_prefill = fp8_prefill;
+        eng.spin_wait = spin_wait;
+        if (kv_f16) {
+            std.debug.print("[server] Warning: --kv-f16 is not supported (full-attention KV uses Q4_0); ignoring --kv-f16\n", .{});
+        }
+        var draft_opt: ?dflash2.DFlash2Draft = null;
+        if (!no_draft and spec_mode != .off) {
+            draft_opt = dflash2.DFlash2Draft.init(alloc, &eng, draft_path, draft_hsaco_path) catch |err| blk: {
+                std.debug.print("[server] Warning: could not load draft model ({}): falling back to c1\n", .{err});
+                break :blk null;
+            };
+        }
+        try eng.initPrefill(prefill_hsaco_path);
+        try eng.initAuxSlot();
+
+        const n_vocab = eng.n_vocab_unpadded;
+        state = ServerState{
+            .alloc = alloc,
+            .io = io,
+            .arch = .inkling2_loop,
+            .eng = eng,
+            .qwen4 = null,
+            .tok = tok,
+            .draft = draft_opt,
+            .cache = try prefix_cache.PrefixCache.init(alloc, eng.totalConvHistBytes(), eng.swa_cap),
+            .samp = try sampler.Sampler.init(alloc, n_vocab, 0),
+            .verify_logits_buf = try alloc.alloc(f32, 8 * n_vocab),
+            .n_max = @min(@max(n_max, 1), 7),
+            .suffix_min_match = suffix_min_match,
+            .spec_mode = if (draft_opt != null) spec_mode else .off,
+            .model_name = "Inkling-2-Mini",
+            .d_keepalive = try eng.rt.alloc(64),
         };
     }
-    try eng.initPrefill(prefill_hsaco_path);
-    try eng.initAuxSlot();
-
-    const n_vocab = eng.n_vocab_unpadded;
-    var state = ServerState{
-        .alloc = alloc,
-        .io = io,
-        .eng = eng,
-        .tok = tok,
-        .draft = draft_opt,
-        .cache = try prefix_cache.PrefixCache.init(alloc, eng.totalConvHistBytes(), eng.swa_cap),
-        .samp = try sampler.Sampler.init(alloc, n_vocab, 0),
-        .verify_logits_buf = try alloc.alloc(f32, 8 * n_vocab),
-        .n_max = @min(@max(n_max, 1), 7),
-        .suffix_min_match = suffix_min_match,
-        .spec_mode = if (draft_opt != null) spec_mode else .off,
-        .model_name = "Inkling-2-Mini",
-        .d_keepalive = try eng.rt.alloc(64),
-    };
 
     const load_ms = (nowNs() - t0) / 1_000_000;
-    const vram_mib = try state.eng.vramUsedMiB();
+    const vram_mib = if (state.qwen4) |*q| try q.vramUsedMiB() else try state.eng.vramUsedMiB();
     std.debug.print("Loaded {s} in {d} ms | VRAM: {d} MiB | ctx={d} | spec={s} (n_max={d})\n", .{
         state.model_name,
         load_ms,

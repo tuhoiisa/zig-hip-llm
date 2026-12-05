@@ -1,5 +1,6 @@
 const std = @import("std");
 const engine = @import("engine.zig");
+const engine_iface = @import("engine_iface.zig");
 
 pub const Checkpoint = struct {
     valid: bool = false,
@@ -132,5 +133,57 @@ pub const PrefixCache = struct {
         try self.cached_tokens.appendSlice(self.alloc, tokens);
         self.cached_next_tok = next_tok;
         self.has_cached_next_tok = true;
+    }
+
+    /// Save GPU recurrent state (Inkling conv_hist or Qwen4 63.09 MiB GDN+PLE) into host checkpoint slot.
+    pub fn saveCheckpointAny(self: *PrefixCache, eng: engine_iface.AnyEngine, slot_idx: usize, prefix_len: usize, next_tok: u32) !void {
+        if (slot_idx >= self.slots.len) return;
+        try eng.saveStateHost(self.slots[slot_idx].conv_hist_host);
+        self.slots[slot_idx].len = prefix_len;
+        self.slots[slot_idx].next_tok = next_tok;
+        self.slots[slot_idx].valid = true;
+    }
+
+    /// Architecture-agnostic prefix cache lookup & state restore (supports Qwen4 full QSA + 63.09 MiB GDN+PLE).
+    pub fn preparePrefillAny(self: *PrefixCache, eng: engine_iface.AnyEngine, new_tokens: []const u32) !LookupResult {
+        const cached = self.cached_tokens.items;
+        const raw_lcp = self.commonPrefixLen(new_tokens);
+        const lcp = if (new_tokens.len > 1) @min(raw_lcp, new_tokens.len - 1) else 0;
+
+        if (lcp == cached.len and cached.len > 0 and new_tokens.len > cached.len) {
+            std.debug.print("[prefix-cache] hit {d}/{d} tokens (prefilling {d} new tokens)\n", .{
+                lcp, new_tokens.len, new_tokens.len - lcp,
+            });
+            return .{ .start_pos = lcp, .exact_hit = false, .cached_next_tok = 0 };
+        }
+
+        // For Qwen4 (swa_cap == 0, full QSA KV + host-pinned GDN+PLE checkpoint), any s.len <= lcp is valid.
+        const unlimited_slack = (self.swa_cap == 0);
+        const swa_slack: usize = if (self.swa_cap > 1024) self.swa_cap - 1024 else 0;
+        var best_slot: ?usize = null;
+        var best_len: usize = 0;
+        for (self.slots, 0..) |s, idx| {
+            if (!s.valid or s.len == 0) continue;
+            const slack_ok = unlimited_slack or ((cached.len - s.len) <= swa_slack);
+            if (s.len <= lcp and s.len < new_tokens.len and slack_ok) {
+                if (s.len > best_len) {
+                    best_len = s.len;
+                    best_slot = idx;
+                }
+            }
+        }
+
+        if (best_slot) |si| {
+            try eng.restoreStateHost(self.slots[si].conv_hist_host);
+            try eng.setPos(@intCast(best_len));
+            std.debug.print("[prefix-cache] hit {d}/{d} tokens via slot {d} (prefilling {d} new tokens)\n", .{
+                best_len, new_tokens.len, si, new_tokens.len - best_len,
+            });
+            return .{ .start_pos = best_len, .exact_hit = false, .cached_next_tok = 0 };
+        }
+
+        try eng.resetState();
+        self.invalidate();
+        return .{ .start_pos = 0, .exact_hit = false, .cached_next_tok = 0 };
     }
 };
