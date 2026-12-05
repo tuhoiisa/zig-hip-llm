@@ -56,3 +56,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - Measure `c1` decode tok/s (`--mtp-depth 0`) vs MTP speculative decode (`--mtp-depth 2` / `--mtp-depth 3`, with and without `--mtp-shortlist 65536`).
 - Measure `pp512` / `pp2048` prefill tok/s (FP16 and `--fp8-prefill`).
 - Run `64K` and `256K` NIAH passkey retrieval tests to confirm QSA block indexer (`top-512` GPU radix select) + GDN WY chunked prefill accuracy.
+
+## Status after first GPU boot (2026-12-05)
+- Qwen4 loads (~2-5 s, 15.1 GiB VRAM, PLE table 10,986 MiB in host RAM), serves HTTP, decodes ~40-53 tok/s (c1, no MTP).
+- **Output is NOT yet correct** (topical but degenerate text). Fixed so far: PLE layout (shared V, BF16 conv1d, per-stream norms), real GGUF KV key names, Q5_K and IQ3_XXS kernels, server/keepalive crash on the Qwen4 path, RoPE pairing switched to rotate_half (i, i+32) (unverified).
+- Next: needs a reference (llama.cpp b12973+ with qwen4exp) to diff per-layer residual stats / logits. Suspects: RoPE pairing, GDN key-head mapping (v/2 vs v%16), GDN qkv/ba channel order, IQ3_S/Q5_K dot kernels, HC math, MoE router/shared gate.

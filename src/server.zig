@@ -51,6 +51,23 @@ const ServerState = struct {
 };
 
 fn keepAliveThread(state: *ServerState) void {
+    if (state.arch == .qwen4exp) {
+        if (state.qwen4) |*qeng| {
+            _ = qeng.rt.hipSetDevice(0);
+            while (!state.keepalive_stop.load(.acquire)) {
+                state.io.sleep(.fromSeconds(8), .awake) catch {};
+                if (state.keepalive_stop.load(.acquire)) break;
+                if (state.gpu_mutex.tryLock()) {
+                    defer state.gpu_mutex.unlock(state.io);
+                    if (state.d_keepalive) |ptr| {
+                        _ = qeng.rt.hipMemsetAsync(ptr, 0, 1, qeng.stream);
+                        _ = qeng.rt.hipStreamSynchronize(qeng.stream);
+                    }
+                }
+            }
+        }
+        return;
+    }
     _ = state.eng.rt.hipSetDevice(0);
     while (!state.keepalive_stop.load(.acquire)) {
         state.io.sleep(.fromSeconds(8), .awake) catch {};
@@ -1062,7 +1079,11 @@ fn handleChatCompletions(state: *ServerState, req: *std.http.Server.Request) !vo
 
 fn handleConnection(state: *ServerState, stream: std.Io.net.Stream) void {
     defer stream.close(state.io);
-    _ = state.eng.rt.hipSetDevice(0);
+    if (state.qwen4) |*qeng| {
+        _ = qeng.rt.hipSetDevice(0);
+    } else {
+        _ = state.eng.rt.hipSetDevice(0);
+    }
     var read_buf: [16384]u8 = undefined;
     var write_buf: [16384]u8 = undefined;
     var net_reader = stream.reader(state.io, &read_buf);

@@ -458,8 +458,8 @@ pub const GgufFile = struct {
         cfg.vocab_size = self.getU32("qwen4exp.vocab_size", cfg.vocab_size);
 
         cfg.full_attention_interval = self.getU32("qwen4exp.full_attention_interval", 4);
-        cfg.hc_count = self.getU32("qwen4exp.hc_count", self.getU32("qwen4exp.hyper_connections.count", 4));
-        cfg.hc_lowrank = self.getU32("qwen4exp.hc_lowrank", self.getU32("qwen4exp.hyper_connections.lowrank", 256));
+        cfg.hc_count = self.getU32("qwen4exp.hyper_connection.count", self.getU32("qwen4exp.hc_count", self.getU32("qwen4exp.hyper_connections.count", 4)));
+        cfg.hc_lowrank = self.getU32("qwen4exp.hyper_connection.low_rank", self.getU32("qwen4exp.hc_lowrank", self.getU32("qwen4exp.hyper_connections.lowrank", 256)));
 
         cfg.ssm_num_qk_heads = self.getU32("qwen4exp.ssm.group_count", 16);
         cfg.ssm_num_v_heads = self.getU32("qwen4exp.ssm.time_step_rank", 32);
@@ -482,10 +482,10 @@ pub const GgufFile = struct {
                 else => {},
             }
         }
-        cfg.qsa_idx_n_head = self.getU32("qwen4exp.qsa.indexer_head_count", 4);
-        cfg.qsa_idx_head_dim = self.getU32("qwen4exp.qsa.indexer_head_dim", 128);
+        cfg.qsa_idx_n_head = self.getU32("qwen4exp.attention.indexer.head_count", self.getU32("qwen4exp.qsa.indexer_head_count", 4));
+        cfg.qsa_idx_head_dim = self.getU32("qwen4exp.attention.indexer.key_length", self.getU32("qwen4exp.qsa.indexer_head_dim", 128));
         cfg.qsa_compress_ratio = self.getU32("qwen4exp.qsa.compress_ratio", 4);
-        cfg.qsa_budget = self.getU32("qwen4exp.qsa.budget", 2048);
+        cfg.qsa_budget = self.getU32("qwen4exp.attention.indexer.top_k", self.getU32("qwen4exp.qsa.budget", 2048));
 
         cfg.n_expert = self.getU32("qwen4exp.expert_count", 256);
         cfg.n_expert_used = self.getU32("qwen4exp.expert_used_count", 8);

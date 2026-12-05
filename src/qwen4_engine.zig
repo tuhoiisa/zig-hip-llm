@@ -50,6 +50,7 @@ pub const Qwen4DecodeKernels = struct {
     gemv_bf16_f32: hip.hipFunction_t,
     gemv_q4_k_q8_1: hip.hipFunction_t,
     gemv_q6_k_q8_1: hip.hipFunction_t,
+    gemv_q5_k_q8_1: hip.hipFunction_t,
     gemv_iq4_nl_q8_1: hip.hipFunction_t,
     moe_gemv_iq2_q8_1: hip.hipFunction_t,
     moe_gemv_q34_q8_1: hip.hipFunction_t,
@@ -97,6 +98,7 @@ pub const Qwen4DecodeKernels = struct {
             .gemv_bf16_f32 = try getF(rt, hmod, "qwen4_gemv_bf16_f32"),
             .gemv_q4_k_q8_1 = try getF(rt, hmod, "qwen4_gemv_q4_k_q8_1"),
             .gemv_q6_k_q8_1 = try getF(rt, hmod, "qwen4_gemv_q6_k_q8_1"),
+            .gemv_q5_k_q8_1 = try getF(rt, hmod, "qwen4_gemv_q5_k_q8_1"),
             .gemv_iq4_nl_q8_1 = try getF(rt, hmod, "qwen4_gemv_iq4_nl_q8_1"),
             .moe_gemv_iq2_q8_1 = try getF(rt, hmod, "qwen4_moe_gemv_iq2_q8_1"),
             .moe_gemv_q34_q8_1 = try getF(rt, hmod, "qwen4_moe_gemv_q34_q8_1"),
@@ -348,6 +350,30 @@ pub const Qwen4Engine = struct {
         return ptr;
     }
 
+    fn uploadF32Opt(self: *Qwen4Engine, name: []const u8) !?*anyopaque {
+        const ref = self.bundle.findTensor(name) orelse return null;
+        const bytes = ref.data();
+        if (ref.info.ggml_type == .F32) {
+            const ptr = try self.rt.alloc(bytes.len);
+            try self.rt.upload(ptr, bytes);
+            return ptr;
+        } else if (ref.info.ggml_type == .BF16) {
+            const n = bytes.len / 2;
+            const f32_buf = try self.alloc.alloc(f32, n);
+            defer self.alloc.free(f32_buf);
+            for (0..n) |i| {
+                const bf = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little);
+                f32_buf[i] = @bitCast(@as(u32, bf) << 16);
+            }
+            const ptr = try self.rt.alloc(n * 4);
+            try self.rt.upload(ptr, std.mem.sliceAsBytes(f32_buf));
+            return ptr;
+        }
+        const ptr = try self.rt.alloc(bytes.len);
+        try self.rt.upload(ptr, bytes);
+        return ptr;
+    }
+
     fn uploadBf16Opt(self: *Qwen4Engine, name: []const u8) !?*anyopaque {
         const ref = self.bundle.findTensor(name) orelse return null;
         const bytes = ref.data();
@@ -526,7 +552,7 @@ pub const Qwen4Engine = struct {
             hc.is_fused_down_inject = true;
         } else {
             hc.down_inject = try self.uploadSoA(try std.fmt.bufPrint(&b3, "{s}_down.weight", .{prefix}));
-            hc.inject_split = try self.uploadSoA(try std.fmt.bufPrint(&b2, "{s}_inject.weight", .{prefix}));
+            hc.inject_split = try self.uploadSoAOpt(try std.fmt.bufPrint(&b2, "{s}_inject.weight", .{prefix}));
             hc.is_fused_down_inject = false;
         }
         return hc;
@@ -547,7 +573,7 @@ pub const Qwen4Engine = struct {
                     .norm_key = try self.uploadRawOpt(try std.fmt.bufPrint(&b, "blk.{d}.ple_norm_key.weight", .{l})),
                     .norm_query = try self.uploadRawOpt(try std.fmt.bufPrint(&b, "blk.{d}.ple_norm_query.weight", .{l})),
                     .norm_conv = try self.uploadRawOpt(try std.fmt.bufPrint(&b, "blk.{d}.ple_norm_conv.weight", .{l})),
-                    .conv_w = try self.uploadRawOpt(try std.fmt.bufPrint(&b, "blk.{d}.ple_conv1d.weight", .{l})),
+                    .conv_w = try self.uploadF32Opt(try std.fmt.bufPrint(&b, "blk.{d}.ple_conv1d.weight", .{l})),
                 };
             }
 
@@ -870,6 +896,11 @@ pub const Qwen4Engine = struct {
                 var args = [_]?*anyopaque{ @ptrCast(&w_a), @ptrCast(&x_a), @ptrCast(&y_a), @ptrCast(&m_a), @ptrCast(&o_a), @ptrCast(&i_a) };
                 try self.rt.launch(self.dk.gemv_q6_k_q8_1, (out_dim + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
             },
+            .Q5_K => {
+                var x_a = x_q8;
+                var args = [_]?*anyopaque{ @ptrCast(&w_a), @ptrCast(&x_a), @ptrCast(&y_a), @ptrCast(&m_a), @ptrCast(&o_a), @ptrCast(&i_a) };
+                try self.rt.launch(self.dk.gemv_q5_k_q8_1, (out_dim + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            },
             else => {
                 var x_a = x_q8;
                 var args = [_]?*anyopaque{ @ptrCast(&w_a), @ptrCast(&x_a), @ptrCast(&y_a), @ptrCast(&m_a), @ptrCast(&o_a), @ptrCast(&i_a) };
@@ -993,7 +1024,7 @@ pub const Qwen4Engine = struct {
                     try self.rt.launch(self.dk.ple_dequant_q8_1, (dim + 255) / 256, m, 1, 256, 1, 1, 0, self.stream, &args);
                 }
                 try self.launchDenseGemv(self.ple_w.key_proj, self.d_ple_eq8, self.d_ple_e, self.d_ple_k, m, 4 * dim, dim);
-                try self.launchDenseGemv(self.ple_w.val_proj, self.d_ple_eq8, self.d_ple_e, self.d_ple_v, m, 4 * dim, dim);
+                try self.launchDenseGemv(self.ple_w.val_proj, self.d_ple_eq8, self.d_ple_e, self.d_ple_v, m, self.ple_w.val_proj.rows, dim);
                 {
                     var r_a = self.d_R; var k_a = self.d_ple_k; var v_a = self.d_ple_v;
                     var nk_a = self.ple_w.norm_key; var nq_a = self.ple_w.norm_query; var nc_a = self.ple_w.norm_conv;

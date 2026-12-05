@@ -394,11 +394,11 @@ __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void ple_gate_conv_fuse_f32(float* __restrict__ R,              // [M, hc_count, dim]
                             const float* __restrict__ key_in,   // [M, hc_count, dim]
-                            const float* __restrict__ val_in,   // [M, hc_count, dim]
-                            const float* __restrict__ w_nkey,   // [dim]
-                            const float* __restrict__ w_nquery, // [dim]
-                            const float* __restrict__ w_nconv,  // [dim]
-                            const float* __restrict__ conv_w,   // [hc_count, 4, dim]
+                            const float* __restrict__ val_in,   // [M, dim] (shared across hc_count)
+                            const float* __restrict__ w_nkey,   // [hc_count, dim]
+                            const float* __restrict__ w_nquery, // [hc_count, dim]
+                            const float* __restrict__ w_nconv,  // [hc_count, dim]
+                            const float* __restrict__ conv_w,   // [hc_count, dim, 4] (GGML 4x8192)
                             float* __restrict__ conv_hist,      // [16, hc_count, dim] ring buffer
                             const uint32_t* __restrict__ pos_ptr,
                             uint32_t M, uint32_t dim, uint32_t hc_count,
@@ -409,12 +409,15 @@ void ple_gate_conv_fuse_f32(float* __restrict__ R,              // [M, hc_count,
     uint32_t lane = tid & 63u;
     uint32_t base_pos = pos_ptr[0];
     float zc = zero_centered ? 1.0f : 0.0f;
+    const float* wn_k = w_nkey + (uint64_t)s * dim;
+    const float* wn_q = w_nquery + (uint64_t)s * dim;
+    const float* wn_c = w_nconv + (uint64_t)s * dim;
 
     for (uint32_t m = 0; m < M; m++) {
         uint32_t pos = base_pos + m;
         float* rr = R + ((uint64_t)m * hc_count + s) * dim;
         const float* kr = key_in + ((uint64_t)m * hc_count + s) * dim;
-        const float* vr = val_in + ((uint64_t)m * hc_count + s) * dim;
+        const float* vr = val_in + (uint64_t)m * dim;
 
         float ss_k = 0.0f, ss_q = 0.0f;
         for (uint32_t i = tid; i < dim; i += 256u) {
@@ -432,8 +435,8 @@ void ple_gate_conv_fuse_f32(float* __restrict__ R,              // [M, hc_count,
 
         float dot = 0.0f;
         for (uint32_t i = tid; i < dim; i += 256u) {
-            float K = kr[i] * inv_k * (w_nkey[i] + zc);
-            float Q = rr[i] * inv_q * (w_nquery[i] + zc);
+            float K = kr[i] * inv_k * (wn_k[i] + zc);
+            float Q = rr[i] * inv_q * (wn_q[i] + zc);
             dot += K * Q;
         }
         dot = w64_sum(dot);
@@ -456,17 +459,17 @@ void ple_gate_conv_fuse_f32(float* __restrict__ R,              // [M, hc_count,
         float inv_u = __builtin_amdgcn_rsqf((lds_ple_a[0] + lds_ple_a[1] + lds_ple_a[2] + lds_ple_a[3]) / (float)dim + eps);
 
         uint32_t slot0 = pos & 15u;
-        const float* cw = conv_w + (uint64_t)s * 4u * dim;
         for (uint32_t i = tid; i < dim; i += 256u) {
             float u = g_ple * vr[i];
-            float n_val = u * inv_u * (w_nconv[i] + zc);
+            float n_val = u * inv_u * (wn_c[i] + zc);
             conv_hist[((uint64_t)slot0 * hc_count + s) * dim + i] = n_val;
-            float csum = cw[i] * n_val;
+            const float* cw_c = conv_w + ((uint64_t)s * dim + i) * 4u;
+            float csum = cw_c[3u] * n_val;
             for (uint32_t k = 1u; k < 4u; k++) {
                 uint32_t off = k * 3u; // dilation = 3
                 if (pos >= off) {
                     uint32_t sl = (pos - off) & 15u;
-                    csum += cw[(uint64_t)k * dim + i] * conv_hist[((uint64_t)sl * hc_count + s) * dim + i];
+                    csum += cw_c[3u - k] * conv_hist[((uint64_t)sl * hc_count + s) * dim + i];
                 }
             }
             rr[i] += u + fast_silu(csum);
@@ -665,21 +668,17 @@ void qsa_qkv_rope_store_q4_0(const float* __restrict__ q_interleaved, // [M, 819
         q2 *= inv * (q_norm[lane + 128u] + zc);
         q3 *= inv * (q_norm[lane + 192u] + zc);
 
-        // Partial RoPE on first 64 dims (interleaved pairs (2i, 2i+1) for i=0..31)
-        if (lane < 32u) {
-            float x0 = (lane < 32u) ? q0 : 0.0f;
-            // For lane 0..31, dim 2*lane and 2*lane+1 are held in lane 2*lane and 2*lane+1 -> read via bpermute
-            union { float f; int i; } u0, u1;
-            u0.f = q0; u1.f = q0;
-            u0.i = __builtin_amdgcn_ds_bpermute((int)((2u * lane) << 2), u0.i);
-            u1.i = __builtin_amdgcn_ds_bpermute((int)((2u * lane + 1u) << 2), u1.i);
-            float freq = (float)pos * __builtin_powf(theta, -((float)(2u * lane)) / 64.0f);
+        // Partial RoPE on first 64 dims, rotate_half (NeoX) pairing: (i, i+32), i=0..31.
+        {
+            union { float f; int i; } pq;
+            pq.f = q0;
+            pq.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ 32u) << 2), pq.i);
+            float freq = (float)pos * __builtin_powf(theta, -((float)(2u * (lane & 31u))) / 64.0f);
             float c = __builtin_cosf(freq);
             float s = __builtin_sinf(freq);
-            qo[2u * lane]      = u0.f * c - u1.f * s;
-            qo[2u * lane + 1u] = u0.f * s + u1.f * c;
-            (void)x0;
+            q0 = (lane < 32u) ? (q0 * c - pq.f * s) : (pq.f * s + q0 * c);
         }
+        qo[lane] = q0;
         qo[lane + 64u] = q1;
         qo[lane + 128u] = q2;
         qo[lane + 192u] = q3;
@@ -701,14 +700,13 @@ void qsa_qkv_rope_store_q4_0(const float* __restrict__ q_interleaved, // [M, 819
         k3 *= inv * (k_norm[lane + 192u] + zc);
 
         // Rotate first 64 dims in-place via bpermute
-        uint32_t pair_i = lane >> 1;
         union { float f; int i; } partner;
         partner.f = k0;
-        partner.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ 1u) << 2), partner.i);
-        float freq = (float)pos * __builtin_powf(theta, -((float)(2u * pair_i)) / 64.0f);
+        partner.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ 32u) << 2), partner.i);
+        float freq = (float)pos * __builtin_powf(theta, -((float)(2u * (lane & 31u))) / 64.0f);
         float c = __builtin_cosf(freq);
         float s = __builtin_sinf(freq);
-        k0 = ((lane & 1u) == 0u) ? (k0 * c - partner.f * s) : (partner.f * s + k0 * c);
+        k0 = (lane < 32u) ? (k0 * c - partner.f * s) : (partner.f * s + k0 * c);
 
         // Store 8 Q4_0 blocks (32 elems each) into SoA KV cache:
         // total_blocks = capacity * 16 (2 heads * 8 blocks/head)
@@ -786,14 +784,13 @@ void qsa_idx_pool_fp8_f32(const float* __restrict__ ik_in,    // [M, 128]
             m1 *= inv * (k_norm[lane + 64u] + zc);
 
             uint32_t b = pos >> 2;
-            uint32_t pair_i = lane >> 1;
             union { float f; int i; } partner;
             partner.f = m0;
-            partner.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ 1u) << 2), partner.i);
-            float freq = (float)(b * 4u) * __builtin_powf(theta, -((float)(2u * pair_i)) / 64.0f);
+            partner.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ 32u) << 2), partner.i);
+            float freq = (float)(b * 4u) * __builtin_powf(theta, -((float)(2u * (lane & 31u))) / 64.0f);
             float c = __builtin_cosf(freq);
             float s = __builtin_sinf(freq);
-            m0 = ((lane & 1u) == 0u) ? (m0 * c - partner.f * s) : (partner.f * s + m0 * c);
+            m0 = (lane < 32u) ? (m0 * c - partner.f * s) : (partner.f * s + m0 * c);
 
             uint8_t* dst = k_idx_fp8 + (uint64_t)b * 128u;
             dst[lane] = f32_to_fp8_e4m3(m0);
@@ -827,8 +824,7 @@ void qsa_idx_score_f32(const float* __restrict__ iq_raw,   // [4, 128]
     float k1 = fp8_e4m3_to_f32(kb[lane + 64u]);
     float zc = zero_centered ? 1.0f : 0.0f;
 
-    uint32_t pair_i = lane >> 1;
-    float freq = (float)pos * __builtin_powf(theta, -((float)(2u * pair_i)) / 64.0f);
+    float freq = (float)pos * __builtin_powf(theta, -((float)(2u * (lane & 31u))) / 64.0f);
     float c = __builtin_cosf(freq);
     float s = __builtin_sinf(freq);
 
@@ -843,8 +839,8 @@ void qsa_idx_score_f32(const float* __restrict__ iq_raw,   // [4, 128]
         q1 *= inv * (q_norm[lane + 64u] + zc);
         union { float f; int i; } partner;
         partner.f = q0;
-        partner.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ 1u) << 2), partner.i);
-        q0 = ((lane & 1u) == 0u) ? (q0 * c - partner.f * s) : (partner.f * s + q0 * c);
+        partner.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ 32u) << 2), partner.i);
+        q0 = (lane < 32u) ? (q0 * c - partner.f * s) : (partner.f * s + q0 * c);
 
         float d = w64_sum(q0 * k0 + q1 * k1);
         if (d > 0.0f) total += d;
@@ -1448,6 +1444,56 @@ void qwen4_gemv_q4_k_q8_1(const uint8_t* __restrict__ W,
     }
 }
 
+// Q5_K sub-block (32 weights) -> 8 packed unsigned-byte words; sub = 0..7
+static inline float dot_soa_q5k_sub32(const uint8_t* qp_row, const uint8_t* mp_row,
+                                      uint32_t b, uint32_t sub, const block_q8_1_exact* xb) {
+    const uint8_t* mp = mp_row + (uint64_t)b * 16u;
+    float d = fp16_to_f32((uint16_t)mp[0] | ((uint16_t)mp[1] << 8));
+    float dmin = fp16_to_f32((uint16_t)mp[2] | ((uint16_t)mp[3] << 8));
+    const uint8_t* sc = mp + 4u;
+    uint32_t s_val = (sub < 4u) ? (sc[sub] & 63u) : ((sc[sub + 4u] & 0xFu) | ((sc[sub - 4u] >> 6) << 4));
+    uint32_t m_val = (sub < 4u) ? (sc[sub + 4u] & 63u) : ((sc[sub + 4u] >> 4) | ((sc[sub] >> 6) << 4));
+    const uint32_t* qs4 = (const uint32_t*)(qp_row + (uint64_t)b * 160u + (sub >> 1) * 32u);
+    const uint32_t* qh4 = (const uint32_t*)(qp_row + (uint64_t)b * 160u + 128u);
+    uint32_t sh = (sub & 1u) * 4u;
+    const int32_t* x4 = (const int32_t*)xb->qs;
+    int32_t idot = 0;
+    for (uint32_t k = 0; k < 8u; k++) {
+        uint32_t lo = (qs4[k] >> sh) & 0x0F0F0F0Fu;
+        uint32_t hb = ((qh4[k] >> sub) & 0x01010101u) << 4;
+        idot = __builtin_amdgcn_sudot4(0, (int32_t)(lo | hb), 1, x4[k], idot, 0);
+    }
+    return d * (float)s_val * xb->d * (float)idot - dmin * (float)m_val * xb->s;
+}
+
+// SoA Q5_K (qb=160, mb=16) x Q8_1 sudot4 GEMV (dense, subwave8: 32 rows/WG)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_gemv_q5_k_q8_1(const uint8_t* __restrict__ W,
+                          const block_q8_1_exact* __restrict__ X,
+                          float* __restrict__ Y,
+                          uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t sub = tid & 7u;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 32u + (tid >> 3);
+    if (row >= out_dim) return;
+    uint32_t nb = in_dim >> 8;
+    uint64_t total_blocks = (uint64_t)out_dim * nb;
+    const uint8_t* qp_row = W + ((uint64_t)row * nb) * 160u;
+    const uint8_t* mp_row = W + total_blocks * 160u + ((uint64_t)row * nb) * 16u;
+    float acc[4] = {0,0,0,0};
+    for (uint32_t b = 0; b < nb; b++) {
+        for (uint32_t m = 0; m < M; m++) {
+            const block_q8_1_exact* xb = X + ((uint64_t)m * nb + b) * 8u + sub;
+            acc[m] += dot_soa_q5k_sub32(qp_row, mp_row, b, sub, xb);
+        }
+    }
+    for (uint32_t m = 0; m < M; m++) {
+        float res = subwave8_sum(acc[m]);
+        if (sub == 0u) Y[(uint64_t)m * out_dim + row] = res;
+    }
+}
+
 // SoA Q6_K (qb=208, mb=2) x Q8_1 sudot4 GEMV (LM head & dense, subwave8: 32 rows/WG)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
@@ -1692,6 +1738,33 @@ static inline float dot_soa_q34_sub32(const uint8_t* qp_row, const uint8_t* mp_r
             idot = __builtin_amdgcn_sudot4(1, w1, 1, x4[g * 2u + 1u], idot, 0);
         }
         return dl * xb->d * (float)idot;
+    } else if (gtype == 13u) {
+        return dot_soa_q5k_sub32(qp_row, mp_row, b, sub, xb);
+    } else if (gtype == 18u) {
+        // IQ3_XXS SoA: qb=96 (64 grid idx + 32 scales/signs), mb=2 (d)
+        float d = fp16_to_f32(((const uint16_t*)mp_row)[b]);
+        const uint8_t* qp = qp_row + (uint64_t)b * 96u;
+        const uint8_t* qs = qp + sub * 8u;
+        uint32_t aux = *(const uint32_t*)(qp + 64u + sub * 4u);
+        float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        int32_t idot = 0;
+        for (uint32_t g = 0; g < 4u; g++) {
+            uint32_t g1 = iq3xxs_grid[qs[2u * g + 0u]];
+            uint32_t g2 = iq3xxs_grid[qs[2u * g + 1u]];
+            uint8_t signs = ksigns_iq2xs[(aux >> (7u * g)) & 127u];
+            int32_t w0 = 0, w1 = 0;
+            for (uint32_t k = 0; k < 4u; k++) {
+                int32_t v0 = (int32_t)((g1 >> (8u * k)) & 0xFFu);
+                if (signs & kmask_iq2xs[k]) v0 = -v0;
+                w0 |= (v0 & 0xFF) << (8u * k);
+                int32_t v1 = (int32_t)((g2 >> (8u * k)) & 0xFFu);
+                if (signs & kmask_iq2xs[k + 4u]) v1 = -v1;
+                w1 |= (v1 & 0xFF) << (8u * k);
+            }
+            idot = __builtin_amdgcn_sudot4(1, w0, 1, x4[g * 2u], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, w1, 1, x4[g * 2u + 1u], idot, 0);
+        }
+        return db * xb->d * (float)idot;
     } else if (gtype == 23u) {
         const uint8_t* mp = mp_row + (uint64_t)b * 8u;
         float d = fp16_to_f32((uint16_t)mp[0] | ((uint16_t)mp[1] << 8));
