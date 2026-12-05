@@ -209,9 +209,10 @@ void qwen4_qsa_block_sparse_wmma(const float* __restrict__ Q,          // [T_q, 
                                  const uint8_t* __restrict__ v_soa,    // SoA Q4_0 or KVarN KV cache
                                  const uint32_t* __restrict__ sel_blks,// [n_sel] or null for dense
                                  float* __restrict__ O,                // [T_q, 16, 256]
-                                 uint32_t q_start_pos, uint32_t T_q,
+                                 const uint32_t* __restrict__ pos_ptr, uint32_t T_q,
                                  uint32_t n_sel_blks, uint32_t capacity, float qk_scale,
                                  uint32_t is_kvarn) {
+    uint32_t q_start_pos = pos_ptr[0];
     uint32_t q_blk = __builtin_amdgcn_workgroup_id_x() * 16u;
     uint32_t kvh = __builtin_amdgcn_workgroup_id_y(); // 0..1
     uint32_t tid = __builtin_amdgcn_workitem_id_x();

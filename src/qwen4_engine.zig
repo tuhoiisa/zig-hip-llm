@@ -377,6 +377,8 @@ pub const Qwen4Engine = struct {
     decode_graph_exec: hip.hipGraphExec_t = null,
     prefill_graph_m4: hip.hipGraph_t = null,
     prefill_graph_exec_m4: hip.hipGraphExec_t = null,
+    prefill_graph_wmma_128: hip.hipGraph_t = null,
+    prefill_graph_exec_wmma_128: hip.hipGraphExec_t = null,
     verify_graphs: [5]hip.hipGraph_t = @splat(null),
     verify_graph_execs: [5]hip.hipGraphExec_t = @splat(null),
 
@@ -1557,21 +1559,10 @@ pub const Qwen4Engine = struct {
         }
     }
 
-    /// Wave32 WMMA chunked prefill (clen <= 64): uses FP16 WMMA dense GEMMs, WY-chunk64 GDN,
-    /// and Wave32 WMMA FlashAttention (Q4_0 & --kv-kvarn) while keeping all recurrent + indexer states exact.
-    fn prefillChunkWmma(self: *Qwen4Engine, chunk: []const u32) !void {
+    fn buildPrefillWmmaGraphBody(self: *Qwen4Engine, clen: u32) !void {
         const pk = self.pk orelse return error.PrefillNotInitialized;
-        const clen: u32 = @intCast(chunk.len);
         const dim = self.cfg.hidden_size;
         const zc: u32 = if (self.zero_centered_norm) 1 else 0;
-        const q_start_pos = self.pos;
-
-        const ple_bytes = self.gatherPleRowsHost(chunk);
-        @memcpy(self.h_stage.tok_ids[0..chunk.len], chunk);
-        try hip.check(self.rt.hipMemcpyAsync(self.ps.tok_ids, &self.h_stage.tok_ids, chunk.len * 4, hip.hipMemcpyHostToDevice, self.stream));
-        if (ple_bytes > 0) {
-            try hip.check(self.rt.hipMemcpyAsync(self.d_ple_staged, &self.h_stage.ple_rows, ple_bytes, hip.hipMemcpyHostToDevice, self.stream));
-        }
 
         // Embed tokens -> ps.R [clen, 4, 2048]
         {
@@ -1662,7 +1653,7 @@ pub const Qwen4Engine = struct {
                     var q_a = self.ps.qsa_q; var g_a = self.ps.qsa_gate;
                     var kc_a = self.qsa_k_caches[qsa_i]; var vc_a = self.qsa_v_caches[qsa_i];
                     var sb_a: ?*anyopaque = null; var o_a = self.ps.attn_o;
-                    var qp_a = q_start_pos; var tq_a = clen; var ns_a: u32 = 0; var cap_a = self.full_ctx_cap;
+                    var qp_a = self.d_pos; var tq_a = clen; var ns_a: u32 = 0; var cap_a = self.full_ctx_cap;
                     var qks_a = qk_scale; var kv_a: u32 = if (self.kv_kvarn) 1 else 0;
                     var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&g_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&sb_a), @ptrCast(&o_a), @ptrCast(&qp_a), @ptrCast(&tq_a), @ptrCast(&ns_a), @ptrCast(&cap_a), @ptrCast(&qks_a), @ptrCast(&kv_a) };
                     try self.rt.launch(pk.qsa_block_sparse_wmma, (clen + 15) / 16, 2, 1, 256, 1, 1, 0, self.stream, &args);
@@ -1677,11 +1668,34 @@ pub const Qwen4Engine = struct {
             try self.launchPrefillHcPost(clen);
         }
 
-        // Advance GPU d_pos by clen and sync stream before next chunk reuses h_stage.ple_rows
+        // Advance GPU d_pos by clen
         {
             var p_a = self.d_pos; var d_a = clen;
             var args = [_]?*anyopaque{ @ptrCast(&p_a), @ptrCast(&d_a) };
             try self.rt.launch(self.dk.inc_pos, 1, 1, 1, 64, 1, 1, 0, self.stream, &args);
+        }
+    }
+
+    /// Wave32 WMMA chunked prefill (clen <= 128): uses captured HIP Graph for full C=128 chunks!
+    fn prefillChunkWmma(self: *Qwen4Engine, chunk: []const u32) !void {
+        const clen: u32 = @intCast(chunk.len);
+        const ple_bytes = self.gatherPleRowsHost(chunk);
+        @memcpy(self.h_stage.tok_ids[0..chunk.len], chunk);
+        try hip.check(self.rt.hipMemcpyAsync(self.ps.tok_ids, &self.h_stage.tok_ids, chunk.len * 4, hip.hipMemcpyHostToDevice, self.stream));
+        if (ple_bytes > 0) {
+            try hip.check(self.rt.hipMemcpyAsync(self.d_ple_staged, &self.h_stage.ple_rows, ple_bytes, hip.hipMemcpyHostToDevice, self.stream));
+        }
+
+        if (clen == 128) {
+            if (self.prefill_graph_exec_wmma_128 == null) {
+                try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
+                try self.buildPrefillWmmaGraphBody(128);
+                try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.prefill_graph_wmma_128));
+                try hip.check(self.rt.hipGraphInstantiate(&self.prefill_graph_exec_wmma_128, self.prefill_graph_wmma_128, null, null, 0));
+            }
+            try hip.check(self.rt.hipGraphLaunch(self.prefill_graph_exec_wmma_128, self.stream));
+        } else {
+            try self.buildPrefillWmmaGraphBody(clen);
         }
         try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
         for (chunk) |t| {

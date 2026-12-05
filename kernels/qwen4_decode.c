@@ -1910,6 +1910,18 @@ static inline float dot_soa_iq2_sub32(const uint8_t* qp_row, const uint8_t* mp_r
     }
 }
 
+__attribute__((address_space(4))) static const uint32_t sign_mask4[16] = {
+    0x00000000u, 0x000000FFu, 0x0000FF00u, 0x0000FFFFu,
+    0x00FF0000u, 0x00FF00FFu, 0x00FFFF00u, 0x00FFFFFFu,
+    0xFF000000u, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FFFFu,
+    0xFFFF0000u, 0xFFFF00FFu, 0xFFFFFF00u, 0xFFFFFFFFu,
+};
+
+static inline int32_t swar_apply_signs4(uint32_t grid4, uint32_t s4) {
+    uint32_t m = sign_mask4[s4];
+    return (int32_t)((grid4 ^ m) + (m & 0x01010101u));
+}
+
 static inline float dot_soa_q34_sub32(const uint8_t* qp_row, const uint8_t* mp_row,
                                       uint32_t b, uint32_t sub,
                                       const block_q8_1_exact* xb, uint32_t gtype) {
@@ -1929,15 +1941,8 @@ static inline float dot_soa_q34_sub32(const uint8_t* qp_row, const uint8_t* mp_r
             uint32_t g1 = iq3s_grid[(uint32_t)qs[2u * g + 0u] | (((uint32_t)qh << (8u - 2u * g)) & 256u)];
             uint32_t g2 = iq3s_grid[(uint32_t)qs[2u * g + 1u] | (((uint32_t)qh << (7u - 2u * g)) & 256u)];
             uint8_t signs = signs_p[g];
-            int32_t w0 = 0, w1 = 0;
-            for (uint32_t k = 0; k < 4u; k++) {
-                int32_t v0 = (int32_t)((g1 >> (8u * k)) & 0xFFu);
-                if (signs & kmask_iq2xs[k]) v0 = -v0;
-                w0 |= (v0 & 0xFF) << (8u * k);
-                int32_t v1 = (int32_t)((g2 >> (8u * k)) & 0xFFu);
-                if (signs & kmask_iq2xs[k + 4u]) v1 = -v1;
-                w1 |= (v1 & 0xFF) << (8u * k);
-            }
+            int32_t w0 = swar_apply_signs4(g1, signs & 15u);
+            int32_t w1 = swar_apply_signs4(g2, signs >> 4);
             idot = __builtin_amdgcn_sudot4(1, w0, 1, x4[g * 2u], idot, 0);
             idot = __builtin_amdgcn_sudot4(1, w1, 1, x4[g * 2u + 1u], idot, 0);
         }
@@ -1956,15 +1961,8 @@ static inline float dot_soa_q34_sub32(const uint8_t* qp_row, const uint8_t* mp_r
             uint32_t g1 = iq3xxs_grid[qs[2u * g + 0u]];
             uint32_t g2 = iq3xxs_grid[qs[2u * g + 1u]];
             uint8_t signs = ksigns_iq2xs[(aux >> (7u * g)) & 127u];
-            int32_t w0 = 0, w1 = 0;
-            for (uint32_t k = 0; k < 4u; k++) {
-                int32_t v0 = (int32_t)((g1 >> (8u * k)) & 0xFFu);
-                if (signs & kmask_iq2xs[k]) v0 = -v0;
-                w0 |= (v0 & 0xFF) << (8u * k);
-                int32_t v1 = (int32_t)((g2 >> (8u * k)) & 0xFFu);
-                if (signs & kmask_iq2xs[k + 4u]) v1 = -v1;
-                w1 |= (v1 & 0xFF) << (8u * k);
-            }
+            int32_t w0 = swar_apply_signs4(g1, signs & 15u);
+            int32_t w1 = swar_apply_signs4(g2, signs >> 4);
             idot = __builtin_amdgcn_sudot4(1, w0, 1, x4[g * 2u], idot, 0);
             idot = __builtin_amdgcn_sudot4(1, w1, 1, x4[g * 2u + 1u], idot, 0);
         }
@@ -2193,12 +2191,66 @@ void qwen4_moe_grouped_q34_q8_1(const uint8_t* __restrict__ W_exps,
             slots[k] = pair_slot[off + c0 + k];
         }
         float acc[4] = {0,0,0,0};
-        for (uint32_t b = 0; b < nb; b++) {
-            for (uint32_t k = 0; k < n_tok; k++) {
-                const block_q8_1_exact* xb = x_per_slot
-                    ? (X + ((uint64_t)toks[k] * 9u + slots[k]) * x_nb + b * 8u + sub)
-                    : (X + (uint64_t)toks[k] * x_nb + b * 8u + sub);
-                acc[k] += dot_soa_q34_sub32(qp_row, mp_row, b, sub, xb, gtype_exp);
+        if (gtype_exp == 21u || gtype_exp == 18u) {
+            // Hoisted SWAR decode: unpack each IQ3_S/IQ3_XXS weight block ONCE and reuse across all n_tok tokens!
+            for (uint32_t b = 0; b < nb; b++) {
+                float dl;
+                int32_t wv[8];
+                if (gtype_exp == 21u) {
+                    const uint8_t* mp = mp_row + (uint64_t)b * 14u;
+                    float d = fp16_to_f32((uint16_t)mp[0] | ((uint16_t)mp[1] << 8));
+                    uint8_t qh = mp[2u + sub];
+                    uint8_t scb = mp[10u + (sub >> 1)];
+                    dl = d * (1.0f + 2.0f * (float)((sub & 1u) ? (scb >> 4) : (scb & 0xFu)));
+                    const uint8_t* qp = qp_row + (uint64_t)b * 96u;
+                    const uint8_t* qs = qp + sub * 8u;
+                    const uint8_t* signs_p = qp + 64u + sub * 4u;
+                    for (uint32_t g = 0; g < 4u; g++) {
+                        uint32_t g1 = iq3s_grid[(uint32_t)qs[2u * g + 0u] | (((uint32_t)qh << (8u - 2u * g)) & 256u)];
+                        uint32_t g2 = iq3s_grid[(uint32_t)qs[2u * g + 1u] | (((uint32_t)qh << (7u - 2u * g)) & 256u)];
+                        uint8_t signs = signs_p[g];
+                        wv[g * 2u + 0u] = swar_apply_signs4(g1, signs & 15u);
+                        wv[g * 2u + 1u] = swar_apply_signs4(g2, signs >> 4);
+                    }
+                } else {
+                    float d = fp16_to_f32(((const uint16_t*)mp_row)[b]);
+                    const uint8_t* qp = qp_row + (uint64_t)b * 96u;
+                    const uint8_t* qs = qp + sub * 8u;
+                    uint32_t aux = *(const uint32_t*)(qp + 64u + sub * 4u);
+                    dl = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                    for (uint32_t g = 0; g < 4u; g++) {
+                        uint32_t g1 = iq3xxs_grid[qs[2u * g + 0u]];
+                        uint32_t g2 = iq3xxs_grid[qs[2u * g + 1u]];
+                        uint8_t signs = ksigns_iq2xs[(aux >> (7u * g)) & 127u];
+                        wv[g * 2u + 0u] = swar_apply_signs4(g1, signs & 15u);
+                        wv[g * 2u + 1u] = swar_apply_signs4(g2, signs >> 4);
+                    }
+                }
+                for (uint32_t k = 0; k < n_tok; k++) {
+                    const block_q8_1_exact* xb = x_per_slot
+                        ? (X + ((uint64_t)toks[k] * 9u + slots[k]) * x_nb + b * 8u + sub)
+                        : (X + (uint64_t)toks[k] * x_nb + b * 8u + sub);
+                    const int32_t* x4 = (const int32_t*)xb->qs;
+                    int32_t idot = 0;
+                    idot = __builtin_amdgcn_sudot4(1, wv[0], 1, x4[0], idot, 0);
+                    idot = __builtin_amdgcn_sudot4(1, wv[1], 1, x4[1], idot, 0);
+                    idot = __builtin_amdgcn_sudot4(1, wv[2], 1, x4[2], idot, 0);
+                    idot = __builtin_amdgcn_sudot4(1, wv[3], 1, x4[3], idot, 0);
+                    idot = __builtin_amdgcn_sudot4(1, wv[4], 1, x4[4], idot, 0);
+                    idot = __builtin_amdgcn_sudot4(1, wv[5], 1, x4[5], idot, 0);
+                    idot = __builtin_amdgcn_sudot4(1, wv[6], 1, x4[6], idot, 0);
+                    idot = __builtin_amdgcn_sudot4(1, wv[7], 1, x4[7], idot, 0);
+                    acc[k] += dl * xb->d * (float)idot;
+                }
+            }
+        } else {
+            for (uint32_t b = 0; b < nb; b++) {
+                for (uint32_t k = 0; k < n_tok; k++) {
+                    const block_q8_1_exact* xb = x_per_slot
+                        ? (X + ((uint64_t)toks[k] * 9u + slots[k]) * x_nb + b * 8u + sub)
+                        : (X + (uint64_t)toks[k] * x_nb + b * 8u + sub);
+                    acc[k] += dot_soa_q34_sub32(qp_row, mp_row, b, sub, xb, gtype_exp);
+                }
             }
         }
         for (uint32_t k = 0; k < n_tok; k++) {
