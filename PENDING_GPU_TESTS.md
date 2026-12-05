@@ -71,7 +71,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
     - `"What is 17 * 23?"` (`reasoning_effort="low"`): clean `<think>` -> `reasoning_content` (`340 + 51 = 391`, **47.5 tok/s**).
   - **MTP `blk.40` (`--mtp-quant iq2_xs --mtp-depth 2`):** loads in **2.07 s** at **15,310 MiB VRAM** (`ctx=16384`), generates cleanly with zero GPU faults.
   - **Inkling-2-Mini Zero-Regression:** `main` **59.83 tok/s** (`15,016 MiB`), `bench_dflash2` (`IQ4_NL`) Code **91.34 tok/s** (`128/128` parity, `14,584 MiB`), `run_niah 8192 50 839247` **pass=true** (`1,167.2 tok/s`), `server-linux` **101.1 tok/s**.
-- **Follow-up Tuning Items (Optional):**
-  1. MTP `blk.40` acceptance tuning: normalize `nextn.hnorm` over full `8192` residual (matching `qwen4exp.cpp:642`) and prefill `mtp_k_cache`/`mtp_v_cache` during prompt prefill to boost MTP acceptance above the current ~9% cold-cache rate.
-  2. Wire a matching KVarN KV store kernel for `--kv-kvarn` (default Q4_0 KV store + reader is verified and active).
-  3. Benchmark Wave32 WMMA prefill (`pp512`/`pp2048`) and `64K`/`256K` long-context NIAH on Qwen4-35B-A3B.
+- **Verified GPU Upgrades (2026-12-05):**
+  1. **2-bit `--kv-kvarn` (`qsa_qkv_rope_store_kvarn` [34 VGPRs, 0 spills] + `qsa_sparse_flashdecode_kvarn` [48 VGPRs, 0 spills]):** **65,536 (64K) context** fits in **15,140–15,150 MiB VRAM** (same footprint as 32K Q4_0), **50.5 tok/s** decode, exact chain-of-thought math (`17 * 23 = 391`), and exact 685-token passkey retrieval (`839247`).
+  2. **MTP `blk.40` (`Q4_0` dense/MoE kernel `qwen4_gemv_q4_0_q8_1` [36 VGPRs], 8192-wide `nextn.hnorm`, `M=2..4` QSA verify, `output_hc` stride fix, MTP KV prefill, zero-replay `m=0` GDN snapshot):** **59.2 tok/s** at `--mtp-depth 1` (**+18% over c1 50 tok/s**, `15,488 MiB VRAM`, clean Zig code output).
+  3. **Chunked `M=4` No-LM-Head Prefill HIP Graph:** **117.6 tok/s** (`685` prompt tokens in `5,824 ms`, **3× faster** than single-token prefill, 0 extra VRAM, exact passkey `839247`).
+  - **ISA Audit:** `kernels/qwen4_decode.hsaco` **38/38 kernels, 0 B scratch spills, max 70 VGPRs** (`<= 72`).

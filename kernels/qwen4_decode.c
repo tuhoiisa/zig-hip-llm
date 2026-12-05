@@ -310,7 +310,7 @@ void hc_down_act_q8_1_f32(const float* __restrict__ down_inj,
         ao[tid] = v;
         q8_1_store_sub32(v, tid, &aq[tid >> 5]);
     }
-    if (tid < hc_count) {
+    if (tid < hc_count && stride_in >= lowrank + hc_count) {
         io[tid] = 2.0f * fast_sigmoid(src[lowrank + tid] * 0.25f);
     }
 }
@@ -488,6 +488,7 @@ __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void gdn_conv_silu_f32(float* __restrict__ qkvz,       // [M, 12288] (Q|K|V|Z)
                        const float* __restrict__ cw,   // [8192, 4] or [4, 8192] (layout_cw=0: [c,4], 1: [4,c])
                        float* __restrict__ conv_state, // [3, 8192]
+                       float* __restrict__ conv_m0,    // optional [3, 8192] snapshot after m=0
                        uint32_t M, uint32_t qkv_dim, uint32_t stride_qkvz, uint32_t layout_cw) {
     uint32_t c = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
     if (c >= qkv_dim) return;
@@ -511,6 +512,11 @@ void gdn_conv_silu_f32(float* __restrict__ qkvz,       // [M, 12288] (Q|K|V|Z)
         float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
         s0 = s1; s1 = s2; s2 = x;
         qkvz[(uint64_t)m * stride_qkvz + c] = fast_silu(y);
+        if (m == 0u && conv_m0) {
+            conv_m0[0u * qkv_dim + c] = s0;
+            conv_m0[1u * qkv_dim + c] = s1;
+            conv_m0[2u * qkv_dim + c] = s2;
+        }
     }
     conv_state[0u * qkv_dim + c] = s0;
     conv_state[1u * qkv_dim + c] = s1;
@@ -545,6 +551,7 @@ void gdn_recurrence_decode_f32(const float* __restrict__ qkvz,       // [M, 1228
                                const float* __restrict__ ssm_a_neg,  // [32] (pre-negated -exp(A_log))
                                const float* __restrict__ dt_bias,    // [32]
                                float* __restrict__ S,                // [32, 128, 128]
+                               float* __restrict__ S_m0,             // optional [32, 128, 128] snapshot after m=0
                                float* __restrict__ out,              // [M, 4096]
                                uint32_t M, uint32_t stride_qkvz) {
     uint32_t h = __builtin_amdgcn_workgroup_id_x();      // 0..31 (V head)
@@ -556,6 +563,7 @@ void gdn_recurrence_decode_f32(const float* __restrict__ qkvz,       // [M, 1228
     float a_neg = ssm_a_neg[h];
     float bias = dt_bias ? dt_bias[h] : 0.0f;
     float* S_head = S + (uint64_t)h * (128u * 128u);
+    float* Sm0_head = S_m0 ? (S_m0 + (uint64_t)h * (128u * 128u)) : 0;
 
     for (uint32_t m = 0; m < M; m++) {
         const float* row = qkvz + (uint64_t)m * stride_qkvz;
@@ -584,6 +592,11 @@ void gdn_recurrence_decode_f32(const float* __restrict__ qkvz,       // [M, 1228
             float s1 = sd1 + k1 * delta;
             col_ptr[lane] = s0;
             col_ptr[lane + 64u] = s1;
+            if (m == 0u && Sm0_head) {
+                float* m0_col = Sm0_head + (uint64_t)v_col * 128u;
+                m0_col[lane] = s0;
+                m0_col[lane + 64u] = s1;
+            }
             float o_v = w64_sum(s0 * q0 + s1 * q1);
             if (lane == 0u) out[(uint64_t)m * 4096u + (uint64_t)h * 128u + v_col] = o_v;
         }
@@ -748,6 +761,115 @@ void qsa_qkv_rope_store_q4_0(const float* __restrict__ q_interleaved, // [M, 819
             if (qv > 15) qv = 15;
             int32_t qv_hi = __builtin_amdgcn_ds_bpermute((int)((lane ^ 16u) << 2), qv);
             if (sub < 16u) v_qp[bi * 16u + sub] = (uint8_t)((qv & 0xFu) | ((qv_hi & 0xFu) << 4));
+            if (sub == 0u) v_dp[bi] = f32_to_fp16_bits(dv);
+        }
+    }
+}
+
+// Matching 2-bit symmetric KVarN KV store (10 B / 32 elems = 8B packed 2-bit qs + 2B FP16 scale)
+// Grid: (18, M, 1), Block: (64, 1, 1): wg_x 0..15 = Q heads, 16..17 = K/V heads
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(64, 64)))
+void qsa_qkv_rope_store_kvarn(const float* __restrict__ q_interleaved,
+                              const float* __restrict__ k_in,
+                              const float* __restrict__ v_in,
+                              const float* __restrict__ q_norm,
+                              const float* __restrict__ k_norm,
+                              float* __restrict__ q_out,
+                              float* __restrict__ gate_out,
+                              uint8_t* __restrict__ k_cache_kv2,
+                              uint8_t* __restrict__ v_cache_kv2,
+                              const uint32_t* __restrict__ pos_ptr,
+                              uint32_t capacity, float theta, float eps, uint32_t zero_centered) {
+    uint32_t wg = __builtin_amdgcn_workgroup_id_x();
+    uint32_t m = __builtin_amdgcn_workgroup_id_y();
+    uint32_t lane = __builtin_amdgcn_workitem_id_x() & 63u;
+    uint32_t pos = pos_ptr[0] + m;
+    float zc = zero_centered ? 1.0f : 0.0f;
+
+    if (wg < 16u) {
+        const float* src = q_interleaved + ((uint64_t)m * 16u + wg) * 512u;
+        float* qo = q_out + ((uint64_t)m * 16u + wg) * 256u;
+        float* go = gate_out + ((uint64_t)m * 16u + wg) * 256u;
+
+        float q0 = src[lane], q1 = src[lane + 64u], q2 = src[lane + 128u], q3 = src[lane + 192u];
+        go[lane] = src[256u + lane]; go[lane + 64u] = src[256u + lane + 64u];
+        go[lane + 128u] = src[256u + lane + 128u]; go[lane + 192u] = src[256u + lane + 192u];
+
+        float ss = w64_sum(q0*q0 + q1*q1 + q2*q2 + q3*q3);
+        float inv = __builtin_amdgcn_rsqf(ss / 256.0f + eps);
+        q0 *= inv * (q_norm[lane] + zc);
+        q1 *= inv * (q_norm[lane + 64u] + zc);
+        q2 *= inv * (q_norm[lane + 128u] + zc);
+        q3 *= inv * (q_norm[lane + 192u] + zc);
+
+        union { float f; int i; } pq;
+        pq.f = q0;
+        pq.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ 32u) << 2), pq.i);
+        float freq = (float)pos * __builtin_powf(theta, -((float)(2u * (lane & 31u))) / 64.0f);
+        float c = __builtin_cosf(freq);
+        float s = __builtin_sinf(freq);
+        q0 = (lane < 32u) ? (q0 * c - pq.f * s) : (pq.f * s + q0 * c);
+        qo[lane] = q0; qo[lane + 64u] = q1; qo[lane + 128u] = q2; qo[lane + 192u] = q3;
+    } else {
+        uint32_t kvh = wg - 16u;
+        const float* ks = k_in + ((uint64_t)m * 2u + kvh) * 256u;
+        const float* vs = v_in + ((uint64_t)m * 2u + kvh) * 256u;
+
+        float k0 = ks[lane], k1 = ks[lane + 64u], k2 = ks[lane + 128u], k3 = ks[lane + 192u];
+        float ss = w64_sum(k0*k0 + k1*k1 + k2*k2 + k3*k3);
+        float inv = __builtin_amdgcn_rsqf(ss / 256.0f + eps);
+        k0 *= inv * (k_norm[lane] + zc);
+        k1 *= inv * (k_norm[lane + 64u] + zc);
+        k2 *= inv * (k_norm[lane + 128u] + zc);
+        k3 *= inv * (k_norm[lane + 192u] + zc);
+
+        union { float f; int i; } partner;
+        partner.f = k0;
+        partner.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ 32u) << 2), partner.i);
+        float freq = (float)pos * __builtin_powf(theta, -((float)(2u * (lane & 31u))) / 64.0f);
+        float c = __builtin_cosf(freq);
+        float s = __builtin_sinf(freq);
+        k0 = (lane < 32u) ? (k0 * c - partner.f * s) : (partner.f * s + k0 * c);
+
+        uint64_t total_blocks = (uint64_t)capacity * 16u;
+        uint64_t blk_base = ((uint64_t)(pos & (capacity - 1u)) * 2u + kvh) * 8u;
+        uint8_t* k_qp = k_cache_kv2;
+        uint16_t* k_dp = (uint16_t*)(k_cache_kv2 + total_blocks * 8u);
+        uint8_t* v_qp = v_cache_kv2;
+        uint16_t* v_dp = (uint16_t*)(v_cache_kv2 + total_blocks * 8u);
+
+        float kv_vals[4] = { k0, k1, k2, k3 };
+        float vv_vals[4] = { vs[lane], vs[lane + 64u], vs[lane + 128u], vs[lane + 192u] };
+        uint32_t half_lane = lane >> 5;
+        uint32_t sub = lane & 31u;
+
+        for (uint32_t g = 0; g < 4u; g++) {
+            uint64_t bi = blk_base + g * 2u + half_lane;
+            float fk = kv_vals[g];
+            float amk = subwave32_max((fk < 0.0f) ? -fk : fk);
+            float dk = amk * (2.0f / 3.0f);
+            float idk = (dk > 0.0f) ? (1.0f / dk) : 0.0f;
+            int32_t qk = (int32_t)__builtin_rintf(fk * idk + 1.5f);
+            if (qk < 0) qk = 0;
+            if (qk > 3) qk = 3;
+            int32_t qk1 = __builtin_amdgcn_ds_bpermute((int)((lane + 1u) << 2), qk);
+            int32_t qk2 = __builtin_amdgcn_ds_bpermute((int)((lane + 2u) << 2), qk);
+            int32_t qk3 = __builtin_amdgcn_ds_bpermute((int)((lane + 3u) << 2), qk);
+            if ((sub & 3u) == 0u) k_qp[bi * 8u + (sub >> 2)] = (uint8_t)(qk | (qk1 << 2) | (qk2 << 4) | (qk3 << 6));
+            if (sub == 0u) k_dp[bi] = f32_to_fp16_bits(dk);
+
+            float fv = vv_vals[g];
+            float amv = subwave32_max((fv < 0.0f) ? -fv : fv);
+            float dv = amv * (2.0f / 3.0f);
+            float idv = (dv > 0.0f) ? (1.0f / dv) : 0.0f;
+            int32_t qv = (int32_t)__builtin_rintf(fv * idv + 1.5f);
+            if (qv < 0) qv = 0;
+            if (qv > 3) qv = 3;
+            int32_t qv1 = __builtin_amdgcn_ds_bpermute((int)((lane + 1u) << 2), qv);
+            int32_t qv2 = __builtin_amdgcn_ds_bpermute((int)((lane + 2u) << 2), qv);
+            int32_t qv3 = __builtin_amdgcn_ds_bpermute((int)((lane + 3u) << 2), qv);
+            if ((sub & 3u) == 0u) v_qp[bi * 8u + (sub >> 2)] = (uint8_t)(qv | (qv1 << 2) | (qv2 << 4) | (qv3 << 6));
             if (sub == 0u) v_dp[bi] = f32_to_fp16_bits(dv);
         }
     }
@@ -970,11 +1092,16 @@ void qsa_sparse_flashdecode_q4_0(const float* __restrict__ Q,           // [16, 
                                  uint32_t capacity, uint32_t n_splits, float qk_scale) {
     uint32_t kvh = __builtin_amdgcn_workgroup_id_x();   // 0..1
     uint32_t sp = __builtin_amdgcn_workgroup_id_y();    // 0..15
+    uint32_t m_idx = __builtin_amdgcn_workgroup_id_z(); // 0..M-1
     uint32_t tid = __builtin_amdgcn_workitem_id_x();    // 0..255
     uint32_t warp = tid >> 6;                           // 0..3
     uint32_t lane = tid & 63u;                          // 0..63
 
-    uint32_t pos = pos_ptr[0];
+    uint32_t pos = pos_ptr[0] + m_idx;
+    const float* Q_m = Q + (uint64_t)m_idx * 4096u;
+    float* po_base = partial_o + (uint64_t)m_idx * (16u * n_splits * 256u);
+    float* pm_base = partial_m + (uint64_t)m_idx * (16u * n_splits);
+    float* pl_base = partial_l + (uint64_t)m_idx * (16u * n_splits);
     uint32_t n_sel = sel_cnt ? sel_cnt[0] : (pos >> 2);
     uint32_t tail_start = (pos >> 2) << 2;
     uint32_t tail_len = (pos + 1u) - tail_start;
@@ -1022,7 +1149,7 @@ void qsa_sparse_flashdecode_q4_0(const float* __restrict__ Q,           // [16, 
         float v3 = lds_qsa_v[lane + 192u];
 
         for (uint32_t j = 0; j < 2u; j++) {
-            const float* qp = Q + (uint64_t)(qh_base + j) * 256u;
+            const float* qp = Q_m + (uint64_t)(qh_base + j) * 256u;
             float sc = w64_sum(qp[lane]*k0 + qp[lane+64u]*k1 + qp[lane+128u]*k2 + qp[lane+192u]*k3) * qk_scale;
             float mn = (sc > m_i[j]) ? sc : m_i[j];
             float al = __builtin_expf(m_i[j] - mn);
@@ -1039,14 +1166,14 @@ void qsa_sparse_flashdecode_q4_0(const float* __restrict__ Q,           // [16, 
 
     for (uint32_t j = 0; j < 2u; j++) {
         uint32_t qh = qh_base + j;
-        float* po = partial_o + ((uint64_t)qh * n_splits + sp) * 256u;
+        float* po = po_base + ((uint64_t)qh * n_splits + sp) * 256u;
         po[lane] = o0[j];
         po[lane + 64u] = o1[j];
         po[lane + 128u] = o2[j];
         po[lane + 192u] = o3[j];
         if (lane == 0u) {
-            partial_m[(uint64_t)qh * n_splits + sp] = m_i[j];
-            partial_l[(uint64_t)qh * n_splits + sp] = l_i[j];
+            pm_base[(uint64_t)qh * n_splits + sp] = m_i[j];
+            pl_base[(uint64_t)qh * n_splits + sp] = l_i[j];
         }
     }
 }
@@ -1066,11 +1193,16 @@ void qsa_sparse_flashdecode_kvarn(const float* __restrict__ Q,
                                   uint32_t capacity, uint32_t n_splits, float qk_scale) {
     uint32_t kvh = __builtin_amdgcn_workgroup_id_x();
     uint32_t sp = __builtin_amdgcn_workgroup_id_y();
+    uint32_t m_idx = __builtin_amdgcn_workgroup_id_z();
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
     uint32_t warp = tid >> 6;
     uint32_t lane = tid & 63u;
 
-    uint32_t pos = pos_ptr[0];
+    uint32_t pos = pos_ptr[0] + m_idx;
+    const float* Q_m = Q + (uint64_t)m_idx * 4096u;
+    float* po_base = partial_o + (uint64_t)m_idx * (16u * n_splits * 256u);
+    float* pm_base = partial_m + (uint64_t)m_idx * (16u * n_splits);
+    float* pl_base = partial_l + (uint64_t)m_idx * (16u * n_splits);
     uint32_t n_sel = sel_cnt ? sel_cnt[0] : (pos >> 2);
     uint32_t tail_start = (pos >> 2) << 2;
     uint32_t tail_len = (pos + 1u) - tail_start;
@@ -1108,7 +1240,7 @@ void qsa_sparse_flashdecode_kvarn(const float* __restrict__ Q,
         float k0 = lds_qsa_k[lane], k1 = lds_qsa_k[lane + 64u], k2 = lds_qsa_k[lane + 128u], k3 = lds_qsa_k[lane + 192u];
         float v0 = lds_qsa_v[lane], v1 = lds_qsa_v[lane + 64u], v2 = lds_qsa_v[lane + 128u], v3 = lds_qsa_v[lane + 192u];
         for (uint32_t j = 0; j < 2u; j++) {
-            const float* qp = Q + (uint64_t)(qh_base + j) * 256u;
+            const float* qp = Q_m + (uint64_t)(qh_base + j) * 256u;
             float sc = w64_sum(qp[lane]*k0 + qp[lane+64u]*k1 + qp[lane+128u]*k2 + qp[lane+192u]*k3) * qk_scale;
             float mn = (sc > m_i[j]) ? sc : m_i[j];
             float al = __builtin_expf(m_i[j] - mn);
@@ -1124,17 +1256,17 @@ void qsa_sparse_flashdecode_kvarn(const float* __restrict__ Q,
     }
     for (uint32_t j = 0; j < 2u; j++) {
         uint32_t qh = qh_base + j;
-        float* po = partial_o + ((uint64_t)qh * n_splits + sp) * 256u;
+        float* po = po_base + ((uint64_t)qh * n_splits + sp) * 256u;
         po[lane] = o0[j]; po[lane + 64u] = o1[j]; po[lane + 128u] = o2[j]; po[lane + 192u] = o3[j];
         if (lane == 0u) {
-            partial_m[(uint64_t)qh * n_splits + sp] = m_i[j];
-            partial_l[(uint64_t)qh * n_splits + sp] = l_i[j];
+            pm_base[(uint64_t)qh * n_splits + sp] = m_i[j];
+            pl_base[(uint64_t)qh * n_splits + sp] = l_i[j];
         }
     }
 }
 
-// Combine 16 QSA splits + inline sigmoid(gate_h) epilogue -> y[4096] + Q8_1 y_q8
-// Grid: (16, 1, 1), Block: (256, 1, 1)
+// Combine 16 QSA splits + inline sigmoid(gate_h) epilogue -> y[M, 4096] + Q8_1 y_q8
+// Grid: (16, M, 1), Block: (256, 1, 1)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void qsa_sparse_combine_q8_1_f32(const float* __restrict__ partial_o,
@@ -1145,26 +1277,34 @@ void qsa_sparse_combine_q8_1_f32(const float* __restrict__ partial_o,
                                  block_q8_1_exact* __restrict__ y_q8,
                                  uint32_t n_splits) {
     uint32_t qh = __builtin_amdgcn_workgroup_id_x();
+    uint32_t m_idx = __builtin_amdgcn_workgroup_id_y();
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    const float* po_base = partial_o + (uint64_t)m_idx * (16u * n_splits * 256u);
+    const float* pm_base = partial_m + (uint64_t)m_idx * (16u * n_splits);
+    const float* pl_base = partial_l + (uint64_t)m_idx * (16u * n_splits);
+    const float* g_base = gate + (uint64_t)m_idx * 4096u;
+    float* y_base = y_out + (uint64_t)m_idx * 4096u;
+    block_q8_1_exact* yq_base = y_q8 + (uint64_t)m_idx * 128u;
+
     float g_max = -1e30f;
     for (uint32_t sp = 0; sp < n_splits; sp++) {
-        float m = partial_m[(uint64_t)qh * n_splits + sp];
+        float m = pm_base[(uint64_t)qh * n_splits + sp];
         if (m > g_max) g_max = m;
     }
     float acc = 0.0f;
     float l_sum = 0.0f;
     for (uint32_t sp = 0; sp < n_splits; sp++) {
-        float l = partial_l[(uint64_t)qh * n_splits + sp];
+        float l = pl_base[(uint64_t)qh * n_splits + sp];
         if (l > 0.0f) {
-            float w = __builtin_expf(partial_m[(uint64_t)qh * n_splits + sp] - g_max);
+            float w = __builtin_expf(pm_base[(uint64_t)qh * n_splits + sp] - g_max);
             l_sum += l * w;
-            acc += partial_o[((uint64_t)qh * n_splits + sp) * 256u + tid] * w;
+            acc += po_base[((uint64_t)qh * n_splits + sp) * 256u + tid] * w;
         }
     }
     float val = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
-    val *= fast_sigmoid(gate[(uint64_t)qh * 256u + tid]);
-    y_out[(uint64_t)qh * 256u + tid] = val;
-    q8_1_store_sub32(val, tid, &y_q8[(uint64_t)qh * 8u + (tid >> 5)]);
+    val *= fast_sigmoid(g_base[(uint64_t)qh * 256u + tid]);
+    y_base[(uint64_t)qh * 256u + tid] = val;
+    q8_1_store_sub32(val, tid, &yq_base[(uint64_t)qh * 8u + (tid >> 5)]);
 }
 
 // ============================================================================
@@ -1554,6 +1694,51 @@ void qwen4_gemv_q6_k_q8_1(const uint8_t* __restrict__ W,
     }
 }
 
+// SoA Q4_0 (qb=16, mb=2) x Q8_1 sudot4 GEMV (MTP blk.40 & dense, subwave4: 64 rows/WG)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_gemv_q4_0_q8_1(const uint8_t* __restrict__ W,
+                          const block_q8_1_exact* __restrict__ X,
+                          float* __restrict__ Y,
+                          uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 64u + (tid >> 2);
+    if (row >= out_dim) return;
+    uint32_t sub = tid & 3u;
+    uint32_t nb = in_dim >> 5;
+    uint64_t total_blocks = (uint64_t)out_dim * nb;
+    const uint4* qp = (const uint4*)(W + ((uint64_t)row * nb) * 16u);
+    const uint16_t* dp = (const uint16_t*)(W + total_blocks * 16u) + (uint64_t)row * nb;
+
+    float acc[4] = {0,0,0,0};
+    for (uint32_t b = sub; b < nb; b += 4u) {
+        float wd = fp16_to_f32(dp[b]);
+        uint4 wq = qp[b];
+        int32_t wl0 = (int32_t)(wq.x & 0x0F0F0F0Fu), wl1 = (int32_t)(wq.y & 0x0F0F0F0Fu);
+        int32_t wl2 = (int32_t)(wq.z & 0x0F0F0F0Fu), wl3 = (int32_t)(wq.w & 0x0F0F0F0Fu);
+        int32_t wh0 = (int32_t)((wq.x >> 4) & 0x0F0F0F0Fu), wh1 = (int32_t)((wq.y >> 4) & 0x0F0F0F0Fu);
+        int32_t wh2 = (int32_t)((wq.z >> 4) & 0x0F0F0F0Fu), wh3 = (int32_t)((wq.w >> 4) & 0x0F0F0F0Fu);
+        for (uint32_t m = 0; m < M; m++) {
+            const block_q8_1_exact* xb = X + (uint64_t)m * nb + b;
+            const int32_t* x4 = (const int32_t*)xb->qs;
+            int32_t idot = 0;
+            idot = __builtin_amdgcn_sudot4(0, wl0, 1, x4[0], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, wl1, 1, x4[1], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, wl2, 1, x4[2], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, wl3, 1, x4[3], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, wh0, 1, x4[4], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, wh1, 1, x4[5], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, wh2, 1, x4[6], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, wh3, 1, x4[7], idot, 0);
+            acc[m] += wd * (xb->d * (float)idot - 8.0f * xb->s);
+        }
+    }
+    for (uint32_t m = 0; m < M; m++) {
+        float res = subwave4_sum(acc[m]);
+        if (sub == 0u) Y[(uint64_t)m * out_dim + row] = res;
+    }
+}
+
 // SoA IQ4_NL (qb=16, mb=2) x Q8_1 sudot4 GEMV (subwave4: 64 rows/WG)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
@@ -1602,9 +1787,27 @@ void qwen4_gemv_iq4_nl_q8_1(const uint8_t* __restrict__ W,
 // Split Folded-Shared MoE Kernels for low VGPRs (<= 56 VGPRs, 0 spills!):
 //  (a) qwen4_moe_gemv_iq2_q8_1: IQ2_XXS(16), IQ2_XS(17), IQ2_S(22), Q2_K(10)
 //  (b) qwen4_moe_gemv_q34_q8_1: IQ3_S(21), IQ4_XS(23), Q4_K(12)
+static inline float dot_soa_q4_0_sub32(const uint8_t* qp_row, const uint8_t* mp_row,
+                                       uint32_t b, uint32_t sub, const block_q8_1_exact* xb) {
+    const int32_t* x4 = (const int32_t*)xb->qs;
+    uint4 wq = *(const uint4*)(qp_row + (uint64_t)b * 128u + sub * 16u);
+    float wd = fp16_to_f32(((const uint16_t*)(mp_row + (uint64_t)b * 16u))[sub]);
+    int32_t idot = 0;
+    idot = __builtin_amdgcn_sudot4(0, (int32_t)(wq.x & 0x0F0F0F0Fu), 1, x4[0], idot, 0);
+    idot = __builtin_amdgcn_sudot4(0, (int32_t)(wq.y & 0x0F0F0F0Fu), 1, x4[1], idot, 0);
+    idot = __builtin_amdgcn_sudot4(0, (int32_t)(wq.z & 0x0F0F0F0Fu), 1, x4[2], idot, 0);
+    idot = __builtin_amdgcn_sudot4(0, (int32_t)(wq.w & 0x0F0F0F0Fu), 1, x4[3], idot, 0);
+    idot = __builtin_amdgcn_sudot4(0, (int32_t)((wq.x >> 4) & 0x0F0F0F0Fu), 1, x4[4], idot, 0);
+    idot = __builtin_amdgcn_sudot4(0, (int32_t)((wq.y >> 4) & 0x0F0F0F0Fu), 1, x4[5], idot, 0);
+    idot = __builtin_amdgcn_sudot4(0, (int32_t)((wq.z >> 4) & 0x0F0F0F0Fu), 1, x4[6], idot, 0);
+    idot = __builtin_amdgcn_sudot4(0, (int32_t)((wq.w >> 4) & 0x0F0F0F0Fu), 1, x4[7], idot, 0);
+    return wd * (xb->d * (float)idot - 8.0f * xb->s);
+}
+
 static inline float dot_soa_iq2_sub32(const uint8_t* qp_row, const uint8_t* mp_row,
                                       uint32_t b, uint32_t sub,
                                       const block_q8_1_exact* xb, uint32_t gtype) {
+    if (gtype == 2u) return dot_soa_q4_0_sub32(qp_row, mp_row, b, sub, xb);
     const int32_t* x4 = (const int32_t*)xb->qs;
     if (gtype == 17u) {
         const uint8_t* mp = mp_row + (uint64_t)b * 10u;
@@ -1710,6 +1913,7 @@ static inline float dot_soa_iq2_sub32(const uint8_t* qp_row, const uint8_t* mp_r
 static inline float dot_soa_q34_sub32(const uint8_t* qp_row, const uint8_t* mp_row,
                                       uint32_t b, uint32_t sub,
                                       const block_q8_1_exact* xb, uint32_t gtype) {
+    if (gtype == 2u) return dot_soa_q4_0_sub32(qp_row, mp_row, b, sub, xb);
     const int32_t* x4 = (const int32_t*)xb->qs;
     if (gtype == 21u) {
         const uint8_t* mp = mp_row + (uint64_t)b * 14u;
@@ -1934,8 +2138,12 @@ void mtp_eh_concat_q8_1_f32(const float* __restrict__ emb,       // [dim]
     const float* wh = w_hnorm + (uint64_t)s * dim;
     float ss_e = 0.0f, ss_h = 0.0f;
     for (uint32_t i = tid; i < dim; i += 256u) {
-        float ev = emb[i], hv = hr[i];
+        float ev = emb[i];
         ss_e += ev * ev;
+    }
+    // Upstream qwen4exp MTP normalizes over the entire hc*dim (8192) trunk residual
+    for (uint32_t i = tid; i < 4u * dim; i += 256u) {
+        float hv = R_final[i];
         ss_h += hv * hv;
     }
     ss_e = w64_sum(ss_e);
@@ -1943,7 +2151,7 @@ void mtp_eh_concat_q8_1_f32(const float* __restrict__ emb,       // [dim]
     if (lane == 0u) { lds_ple_a[warp] = ss_e; lds_ple_b[warp] = ss_h; }
     LDS_BARRIER();
     float inv_e = __builtin_amdgcn_rsqf((lds_ple_a[0] + lds_ple_a[1] + lds_ple_a[2] + lds_ple_a[3]) / (float)dim + eps);
-    float inv_h = __builtin_amdgcn_rsqf((lds_ple_b[0] + lds_ple_b[1] + lds_ple_b[2] + lds_ple_b[3]) / (float)dim + eps);
+    float inv_h = __builtin_amdgcn_rsqf((lds_ple_b[0] + lds_ple_b[1] + lds_ple_b[2] + lds_ple_b[3]) / (float)(4u * dim) + eps);
 
     uint32_t nb = dim >> 5;
     float* eo = eh_out + (uint64_t)s * (2u * dim);
