@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const gguf = @import("gguf.zig");
 const tokenizer = @import("tokenizer.zig");
 const engine = @import("engine.zig");
@@ -9,11 +10,17 @@ extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(
 extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) std.os.windows.BOOL;
 
 fn nowNs() u64 {
-    var cnt: i64 = 0;
-    var freq: i64 = 0;
-    _ = QueryPerformanceCounter(&cnt);
-    _ = QueryPerformanceFrequency(&freq);
-    return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq)));
+    if (builtin.os.tag == .windows) {
+        var cnt: i64 = 0;
+        var freq: i64 = 0;
+        _ = QueryPerformanceCounter(&cnt);
+        _ = QueryPerformanceFrequency(&freq);
+        return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq)));
+    } else {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @intCast(@as(i128, ts.sec) * 1_000_000_000 + ts.nsec);
+    }
 }
 
 const BenchResult = struct {
@@ -223,6 +230,7 @@ pub fn main(init: std.process.Init) !void {
 
     var n_max_opt: usize = 4;
     var do_sweep = false;
+    var spin_wait = (builtin.os.tag == .windows);
     var draft_path: [:0]const u8 = "models/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf";
     var args_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     defer args_it.deinit();
@@ -230,6 +238,10 @@ pub fn main(init: std.process.Init) !void {
     while (args_it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--sweep")) {
             do_sweep = true;
+        } else if (std.mem.eql(u8, arg, "--no-spin-wait")) {
+            spin_wait = false;
+        } else if (std.mem.eql(u8, arg, "--spin-wait")) {
+            spin_wait = true;
         } else if (std.mem.eql(u8, arg, "--n-max")) {
             if (args_it.next()) |v| {
                 n_max_opt = std.fmt.parseInt(usize, v, 10) catch 4;
@@ -246,6 +258,7 @@ pub fn main(init: std.process.Init) !void {
     const tok = try tokenizer.Tokenizer.init(alloc, &gf);
 
     var eng = try engine.Engine.init(alloc, model_path, "kernels/inkling_decode.hsaco", 131072);
+    eng.spin_wait = spin_wait;
     var draft = try dflash2.DFlash2Draft.init(alloc, &eng, draft_path, "kernels/dflash2.hsaco");
     try eng.initPrefill("kernels/inkling_prefill.hsaco");
     std.debug.print("=== M5 DFlash2 ({s} | 128K Target KV + SWA-2048 Draft | VRAM: {d} MiB / cap 15565 MiB) ===\n", .{ draft_path, try eng.vramUsedMiB() });

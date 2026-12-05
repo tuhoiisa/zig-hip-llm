@@ -204,3 +204,28 @@
     - `JSON`: **`80.13 tok/s`** (`draft=5.45ms`, `verify=33.00ms`, `mean_accept=2.10/4 = 52.4%`).
     - `Boiler`: **`83.82 tok/s`** (`draft=5.54ms`, `verify=34.13ms`, `mean_accept=2.37/4 = 59.2%`).
   - Rebuilt `zig-out/server.exe`, `zig-out/launcher.exe`, and `zig-out/server-linux` (`x86_64-linux-gnu`); live `server.exe` (`T=0.70`, `14,814 MiB` VRAM): `prompt=23` (`spec_acc=26/28 = 92.9%`, `55.3 tok/s`), `prompt=5513` (`gen=128` `39.0 tok/s`, `spec_acc=78/148 = 52.7%`, `suffix_hits=4`).
+
+---
+
+## P5: Phase 5.1 (`IQ4_NL` DFlash2 + `sudot4` LM Head) & Phase 5.2 (`hipEventQuery` Spin-Wait) on Linux ROCm (`gfx1200`) — **COMPLETE**
+- **Environment:** Native Linux ROCm KFD (`CachyOS`, `AMD Ryzen 7 9700X`, `AMD Radeon RX 9060 XT 16 GB` `gfx1200`, `libamdhip64.so.7` HIP `10.2-1`, `zig 0.17.1` linked with `-lc` for glibc `dlopen`/`dlsym` symbol resolution).
+- **Phase 5.1 — `IQ4_NL` DFlash2 Drafter + Dual-Schema Loader + `sudot4` LM Head (`kernels/dflash2.c`, `src/dflash2.zig`, `src/server.zig`, `src/bench_dflash2.zig`):**
+  - Added `gemm_iq4_nl_q8_1_m` (`subwave4` + `kvalues_iq4nl[16]` + `v_dot4_i32_iu8` / `sudot4` for `M <= 8`), compiling cleanly under `zig clang -target amdgcn-amd-amdhsa -mcpu=gfx1200 -mwavefrontsize64 -O3` with **`43 VGPRs` and `0` scratch spills**.
+  - Added per-tensor `WeightTensor` (`Q8_0` vs `IQ4_NL`) 16B-aligned SoA repacking (`0%` VRAM overhead) and dual-schema GGUF tensor name resolution supporting both `ggml` (`blk.{d}.*`) and HuggingFace/Ember (`layers.{d}.*`, `hidden_norm.weight`, `norm.weight`, `candidate_selector.*`) naming, reusing target `eng.tok_norm` when `token_embd_norm.weight` is omitted and slicing `201,024`-padded codebooks to `200,058`.
+  - Upgraded DFlash2's `M=7` LM head (`200,058 x 2,304` `Q6_K`) from scalar `gemm_m4_q6_k` to `rmsnorm_q8_1_m8_f32` + `gemm_m8_q6_k_q8_1` (`sudot4`, `0` extra VRAM), shaving another `-0.21 ms` off `draft_ms` on both `Q8_0` and `IQ4_NL`.
+  - Defaulted `src/server.zig` to `models/dflash2-Inkling-2-Mini-IQ4_NL.gguf` when present, falling back to `models/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf`.
+- **Phase 5.2 — `hipEventQuery` Spin-Wait Re-Measurement on Linux ROCm (`src/hip.zig`, `src/engine.zig`, `src/dflash2.zig`, `src/main.zig`, `src/bench_dflash2.zig`, `src/server.zig`):**
+  - Ran noise-controlled `Control 1 (--no-spin-wait)` -> `Candidate (--spin-wait)` -> `Control 2 (--no-spin-wait)` A/B experiments on Linux ROCm KFD:
+    - `main` (`c1` 7x64 median): `58.82` -> `57.68` -> `57.30 tok/s` (neutral/noise; warm startup `1.39s`, `0` GTT spill).
+    - `bench_dflash2` (`Q8_0`, `n_max=4`): `draft_ms = 6.14 -> 6.16 -> 6.09 ms`, `Code = 83.89 -> 84.04 -> 85.07 tok/s` (`0.02 ms` delta = noise).
+    - `bench_dflash2` (`IQ4_NL`, `n_max=4`, pre-`sudot4` LM head): `draft_ms = 5.33 -> 5.35 -> 5.32 ms`, `Code = 88.79 -> 88.39 -> 88.24 tok/s` (`0.02 ms` delta = noise).
+  - **Verdict (Linux Adaptation):** Unlike Windows WDDM interrupt-wakeup jitter, ROCm KFD's `hipStreamSynchronize` already waits directly on user-mode HSA completion signals (`hsa_signal_wait_scacquire`) without kernel-wakeup jitter, while `hipEventRecord` + `hipEventQuery` adds a barrier packet and burns 100% of a CPU core. Defaulted `spin_wait = (builtin.os.tag == .windows)` (`--spin-wait` opt-in on Linux, `--no-spin-wait` opt-out on Windows).
+- **Verified Gates (Linux ROCm `gfx1200`, `HIP_VISIBLE_DEVICES=0`):**
+  - **`Q8_0` vs `IQ4_NL` DFlash2 (`n_max=4`, 128K Target KV + SWA-2048 Draft):**
+    - `Q8_0`: `14,790 MiB` VRAM, `draft=5.91ms`, `verify=33.99ms`, `Code = 85.54 tok/s` (`2.51/4 = 62.8%`, **`128/128` parity**), `JSON = 75.86 tok/s`, `Boiler = 82.64 tok/s`.
+    - `IQ4_NL`: **`14,584 MiB` VRAM (`-206 MiB` engine / `-303 MiB` `amdgpu` residency, `0` GTT spill)**, **`draft=5.09–5.12ms` (`-1.02 ms` / `-16.6%` vs `6.14ms` baseline)**, **`Code = 89.57 tok/s`** (`2.61/4 = 65.3%`, **`128/128` parity**), `JSON = 74.90 tok/s`, `Boiler = 83.87 tok/s` (`84.97 tok/s` at `n_max=5`). `128/128` Code parity verified across full `n_max ∈ {3, 4, 5, 7}` sweep (`Code n_max=7 = 89.54 tok/s`, `3.59/7 = 51.2%`).
+  - **Regression & Stability Gates:**
+    - `bench_spec` (`DSpark Q4_0`, 128K KV, `14,538 MiB`): `JSON n_max=2` `57.35 tok/s` **`128/128` parity**, `Code n_max=2` `63.91 tok/s` **`128/128` parity** **PASS**.
+    - `bench_prefill_niah` (256K KV, `15,452 MiB`): FP16 **`12/12` parity** (`pp512 = 1,096.41`, `pp2048 = 1,125.78 tok/s`); `--fp8-prefill` **`12/12` parity** (`pp512 = 1,243.81`, `pp2048 = 1,307.47 tok/s`) **PASS**.
+    - `run_niah 8192 50 839247`: **`1,136.7 tok/s` (`7.2s`), `pass=true`** **PASS**.
+    - Live `zig-out/server-linux` (`ctx=131072`, `IQ4_NL` DFlash2, `--fp8-prefill`, `14,776 MiB` VRAM, `15,578 / 16,304 MiB` total card residency, `0` GTT spill): loaded in **`1.84s`**, Turn 1 `T=0.70` **`75.7 tok/s`** (`spec_acc=55.7%`, `suffix_hits=9`), Turn 2 SSE + `PrefixCache` (`hit 24/75` via slot 0) **`61.7 tok/s`** **PASS**.

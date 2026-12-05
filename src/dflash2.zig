@@ -136,9 +136,17 @@ pub const DFlash2Draft = struct {
         scores: [7][16][16]f32 = undefined,
     };
 
-    fn uploadWeightSoA(alloc: std.mem.Allocator, rt: *const hip.HipRuntime, gf: *const gguf.GgufFile, name: []const u8) !WeightTensor {
-        const idx = gf.tensor_map.get(name) orelse {
-            std.debug.print("[dflash2] MissingTensor (SoA): {s}\n", .{name});
+    fn resolveTensorIdx(gf: *const gguf.GgufFile, name: []const u8, alt_name: []const u8) ?usize {
+        if (gf.tensor_map.get(name)) |idx| return idx;
+        if (alt_name.len > 0) {
+            if (gf.tensor_map.get(alt_name)) |idx| return idx;
+        }
+        return null;
+    }
+
+    fn uploadWeightSoA(alloc: std.mem.Allocator, rt: *const hip.HipRuntime, gf: *const gguf.GgufFile, name: []const u8, alt_name: []const u8) !WeightTensor {
+        const idx = resolveTensorIdx(gf, name, alt_name) orelse {
+            std.debug.print("[dflash2] MissingTensor (SoA): {s} / {s}\n", .{ name, alt_name });
             return error.MissingTensor;
         };
         const t = gf.tensors[idx];
@@ -170,9 +178,9 @@ pub const DFlash2Draft = struct {
         return .{ .ptr = ptr, .gtype = t.ggml_type };
     }
 
-    fn uploadRaw(rt: *const hip.HipRuntime, gf: *const gguf.GgufFile, name: []const u8) !?*anyopaque {
-        const idx = gf.tensor_map.get(name) orelse {
-            std.debug.print("[dflash2] MissingTensor (Raw): {s}\n", .{name});
+    fn uploadRaw(rt: *const hip.HipRuntime, gf: *const gguf.GgufFile, name: []const u8, alt_name: []const u8) !?*anyopaque {
+        const idx = resolveTensorIdx(gf, name, alt_name) orelse {
+            std.debug.print("[dflash2] MissingTensor (Raw): {s} / {s}\n", .{ name, alt_name });
             return error.MissingTensor;
         };
         const data = gf.tensorData(gf.tensors[idx]);
@@ -181,12 +189,13 @@ pub const DFlash2Draft = struct {
         return ptr;
     }
 
-    fn uploadPinnedMapped(rt: *const hip.HipRuntime, gf: *const gguf.GgufFile, name: []const u8) !?*anyopaque {
-        const idx = gf.tensor_map.get(name) orelse {
-            std.debug.print("[dflash2] MissingTensor (Pinned): {s}\n", .{name});
+    fn uploadPinnedMapped(rt: *const hip.HipRuntime, gf: *const gguf.GgufFile, name: []const u8, alt_name: []const u8, max_bytes: usize) !?*anyopaque {
+        const idx = resolveTensorIdx(gf, name, alt_name) orelse {
+            std.debug.print("[dflash2] MissingTensor (Pinned): {s} / {s}\n", .{ name, alt_name });
             return error.MissingTensor;
         };
-        const data = gf.tensorData(gf.tensors[idx]);
+        const full_data = gf.tensorData(gf.tensors[idx]);
+        const data = full_data[0..@min(full_data.len, max_bytes)];
         var host_ptr: ?*anyopaque = null;
         try hip.check(rt.hipHostMalloc(&host_ptr, data.len, hip.hipHostMallocPortable | hip.hipHostMallocMapped));
         @memcpy(@as([*]u8, @ptrCast(host_ptr.?))[0..data.len], data);
@@ -204,22 +213,23 @@ pub const DFlash2Draft = struct {
         const layers = try alloc.alloc(DFlash2Layer, 5);
         for (0..5) |l| {
             var buf: [64]u8 = undefined;
+            var alt: [80]u8 = undefined;
             layers[l] = .{
-                .attn_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_norm.weight", .{l})),
-                .attn_conv_base = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_conv_base", .{l})),
-                .attn_conv_proj = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_conv_proj.weight", .{l})),
-                .wq = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q.weight", .{l})),
-                .wk = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k.weight", .{l})),
-                .wv = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v.weight", .{l})),
-                .wo = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_output.weight", .{l})),
-                .q_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_norm.weight", .{l})),
-                .k_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_norm.weight", .{l})),
-                .ffn_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_norm.weight", .{l})),
-                .ffn_conv_base = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_conv_base", .{l})),
-                .ffn_conv_proj = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_conv_proj.weight", .{l})),
-                .ffn_gate = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate.weight", .{l})),
-                .ffn_up = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_up.weight", .{l})),
-                .ffn_down = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down.weight", .{l})),
+                .attn_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_norm.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.input_layernorm.weight", .{l})),
+                .attn_conv_base = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_conv_base", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.attention_conv.base_kernel", .{l})),
+                .attn_conv_proj = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_conv_proj.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.attention_conv.kernel_projection.weight", .{l})),
+                .wq = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.self_attn.q_proj.weight", .{l})),
+                .wk = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.self_attn.k_proj.weight", .{l})),
+                .wv = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.self_attn.v_proj.weight", .{l})),
+                .wo = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_output.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.self_attn.o_proj.weight", .{l})),
+                .q_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_norm.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.self_attn.q_norm.weight", .{l})),
+                .k_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_norm.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.self_attn.k_norm.weight", .{l})),
+                .ffn_norm = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_norm.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.post_attention_layernorm.weight", .{l})),
+                .ffn_conv_base = try uploadRaw(rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_conv_base", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.mlp_conv.base_kernel", .{l})),
+                .ffn_conv_proj = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_conv_proj.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.mlp_conv.kernel_projection.weight", .{l})),
+                .ffn_gate = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.mlp.gate_proj.weight", .{l})),
+                .ffn_up = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_up.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.mlp.up_proj.weight", .{l})),
+                .ffn_down = try uploadWeightSoA(alloc, rt, &gf, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down.weight", .{l}), try std.fmt.bufPrint(&alt, "layers.{d}.mlp.down_proj.weight", .{l})),
             };
         }
 
@@ -235,6 +245,7 @@ pub const DFlash2Draft = struct {
 
         const dim: usize = 2304;
         const max_m: usize = 8;
+        const cb_max_bytes: usize = @as(usize, eng.n_vocab_unpadded) * 8 * 34;
         var h_stage_ptr: ?*anyopaque = null;
         try hip.check(rt.hipHostMalloc(&h_stage_ptr, @sizeOf(HostStaging), 0));
         const h_stage: *HostStaging = @ptrCast(@alignCast(h_stage_ptr.?));
@@ -243,13 +254,13 @@ pub const DFlash2Draft = struct {
             .eng = eng,
             .dk = dk,
             .alloc = alloc,
-            .tok_embd_norm = try uploadRaw(rt, &gf, "token_embd_norm.weight"),
-            .fc_w = try uploadWeightSoA(alloc, rt, &gf, "fc.weight"),
-            .enc_out_norm = try uploadRaw(rt, &gf, "enc.output_norm.weight"),
-            .out_norm = try uploadRaw(rt, &gf, "output_norm.weight"),
-            .sel_hidden = try uploadWeightSoA(alloc, rt, &gf, "selector_hidden.weight"),
-            .sel_pred = try uploadPinnedMapped(rt, &gf, "selector_predecessor.weight"),
-            .sel_succ = try uploadPinnedMapped(rt, &gf, "selector_successor.weight"),
+            .tok_embd_norm = if (gf.tensor_map.contains("token_embd_norm.weight")) try uploadRaw(rt, &gf, "token_embd_norm.weight", "") else eng.tok_norm,
+            .fc_w = try uploadWeightSoA(alloc, rt, &gf, "fc.weight", ""),
+            .enc_out_norm = try uploadRaw(rt, &gf, "enc.output_norm.weight", "hidden_norm.weight"),
+            .out_norm = try uploadRaw(rt, &gf, "output_norm.weight", "norm.weight"),
+            .sel_hidden = try uploadWeightSoA(alloc, rt, &gf, "selector_hidden.weight", "candidate_selector.hidden_projection.weight"),
+            .sel_pred = try uploadPinnedMapped(rt, &gf, "selector_predecessor.weight", "candidate_selector.predecessor_codebook", cb_max_bytes),
+            .sel_succ = try uploadPinnedMapped(rt, &gf, "selector_successor.weight", "candidate_selector.successor_codebook", cb_max_bytes),
             .layers = layers,
             .k_caches = k_caches,
             .v_caches = v_caches,
@@ -485,17 +496,26 @@ pub const DFlash2Draft = struct {
         }
 
         // 3. Output norm + LM head + Top-16 + Bilinear Selector (positions 1..7)
-        try self.launchRmsNorm(self.d_x, self.out_norm, self.d_x, M, self.dim);
         const h_pos1: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_x.?) + @as(usize, self.dim) * 4);
         {
+            var x_a = h_pos1;
+            var w_a = self.out_norm;
+            var y_a = h_pos1;
+            var yq_a = self.eng.d_p_q8_cur;
+            var d_a = self.dim;
+            var eps_a = self.rms_eps;
+            var args = [_]?*anyopaque{ @ptrCast(&x_a), @ptrCast(&w_a), @ptrCast(&y_a), @ptrCast(&yq_a), @ptrCast(&d_a), @ptrCast(&eps_a) };
+            try rt.launch(self.eng.k.rmsnorm_q8_1_m8_f32, 7, 1, 1, 256, 1, 1, 0, stream, &args);
+        }
+        {
             var w_arg = self.eng.output;
-            var x_arg = h_pos1;
+            var x_arg = self.eng.d_p_q8_cur;
             var y_arg = self.d_logits;
             var m_arg: u32 = 7;
             var o_arg = self.eng.n_vocab_unpadded;
             var i_arg = self.dim;
             var args = [_]?*anyopaque{ @ptrCast(&w_arg), @ptrCast(&x_arg), @ptrCast(&y_arg), @ptrCast(&m_arg), @ptrCast(&o_arg), @ptrCast(&i_arg) };
-            try rt.launch(self.eng.k.gemm_m4_q6_k, (self.eng.n_vocab_unpadded + 31) / 32, 1, 1, 256, 1, 1, 0, stream, &args);
+            try rt.launch(self.eng.k.gemm_m8_q6_k_q8_1, (self.eng.n_vocab_unpadded + 31) / 32, 1, 1, 256, 1, 1, 0, stream, &args);
         }
         {
             var l_arg = self.d_logits;

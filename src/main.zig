@@ -21,10 +21,22 @@ fn nowNs() u64 {
     }
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
+
+    var spin_wait = (builtin.os.tag == .windows);
+    var args_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
+    defer args_it.deinit();
+    _ = args_it.next();
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--no-spin-wait")) {
+            spin_wait = false;
+        } else if (std.mem.eql(u8, arg, "--spin-wait")) {
+            spin_wait = true;
+        }
+    }
 
     const model_path = "models/Inkling-2-Mini-APEX-I-MiniPlus-V2.1.gguf";
     const hsaco_path = "kernels/inkling_decode.hsaco";
@@ -35,6 +47,7 @@ pub fn main() !void {
     const tok = try tokenizer.Tokenizer.init(alloc, &gf);
 
     var eng = try engine.Engine.init(alloc, model_path, hsaco_path, 262144);
+    eng.spin_wait = spin_wait;
     const startup_ms = (nowNs() - t_start) / 1_000_000;
     const vram_mib = try eng.vramUsedMiB();
     std.debug.print("Engine loaded in {d} ms | VRAM used: {d} MiB\n", .{ startup_ms, vram_mib });

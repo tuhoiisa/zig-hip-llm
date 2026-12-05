@@ -226,9 +226,12 @@ fn isKernelStale(io: std.Io, kt: KernelTarget) bool {
     return c_stat.mtime.toNanoseconds() > h_stat.mtime.toNanoseconds();
 }
 
+const server_bin = if (builtin.os.tag == .windows) "zig-out/server.exe" else "zig-out/server-linux";
+const server_emit = if (builtin.os.tag == .windows) "-femit-bin=zig-out/server.exe" else "-femit-bin=zig-out/server-linux";
+
 fn checkBuildFreshness(state: *LauncherState) BuildFreshness {
     const cwd = std.Io.Dir.cwd();
-    const exe_stat = cwd.statFile(state.io, "zig-out/server.exe", .{}) catch return .missing;
+    const exe_stat = cwd.statFile(state.io, server_bin, .{}) catch return .missing;
     const exe_ns = exe_stat.mtime.toNanoseconds();
 
     for (kernel_targets) |kt| {
@@ -335,10 +338,15 @@ fn runBuildSyncLocked(state: *LauncherState) bool {
 
     var ok = kernels_ok;
     if (ok) {
-        appendLog(state, "[launcher] Building zig-out/server.exe (-O ReleaseFast)...");
+        appendLog(state, "[launcher] Building server binary (-O ReleaseFast)...");
         std.Io.Dir.cwd().createDir(state.io, "zig-out", .default_dir) catch {};
-        const argv = [_][]const u8{ zig_exe, "build-exe", "-O", "ReleaseFast", "src\\server.zig", "-femit-bin=zig-out\\server.exe" };
-        ok = runCmdSync(state, &argv);
+        if (builtin.os.tag == .windows) {
+            const argv = [_][]const u8{ zig_exe, "build-exe", "-O", "ReleaseFast", "src/server.zig", server_emit };
+            ok = runCmdSync(state, &argv);
+        } else {
+            const argv = [_][]const u8{ zig_exe, "build-exe", "-O", "ReleaseFast", "-lc", "src/server.zig", server_emit };
+            ok = runCmdSync(state, &argv);
+        }
     }
 
     appendLog(state, if (ok) "[launcher] Build succeeded." else "[launcher] Build failed!");
@@ -433,7 +441,7 @@ fn startServer(state: *LauncherState, cfg: StartConfig) void {
     const alloc = arena.allocator();
 
     var argv_list: std.ArrayList([]const u8) = .empty;
-    argv_list.append(alloc, "zig-out\\server.exe") catch return;
+    argv_list.append(alloc, server_bin) catch return;
     argv_list.append(alloc, "--host") catch return;
     argv_list.append(alloc, "127.0.0.1") catch return;
     argv_list.append(alloc, "--port") catch return;

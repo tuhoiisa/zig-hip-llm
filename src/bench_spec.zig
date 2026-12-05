@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const gguf = @import("gguf.zig");
 const tokenizer = @import("tokenizer.zig");
 const engine = @import("engine.zig");
@@ -9,11 +10,17 @@ extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(
 extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) std.os.windows.BOOL;
 
 fn nowNs() u64 {
-    var cnt: i64 = 0;
-    var freq: i64 = 0;
-    _ = QueryPerformanceCounter(&cnt);
-    _ = QueryPerformanceFrequency(&freq);
-    return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq)));
+    if (builtin.os.tag == .windows) {
+        var cnt: i64 = 0;
+        var freq: i64 = 0;
+        _ = QueryPerformanceCounter(&cnt);
+        _ = QueryPerformanceFrequency(&freq);
+        return @intCast(@divTrunc(@as(i128, cnt) * 1_000_000_000, @as(i128, freq)));
+    } else {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @intCast(@as(i128, ts.sec) * 1_000_000_000 + ts.nsec);
+    }
 }
 
 fn runSpec(
@@ -75,7 +82,7 @@ fn runSpec(
     }
 
     const spec_tokens = try alloc.alloc(u32, gen_len);
-    var sfx = suffix.SuffixMatcher.init(alloc);
+    var sfx = suffix.SuffixMatcher.init(alloc, 4);
     defer sfx.deinit();
     for (prompt_ids) |pid| try sfx.push(pid);
     try sfx.push(last_out_tok);
@@ -180,10 +187,10 @@ pub fn main() !void {
     defer gf.close();
     const tok = try tokenizer.Tokenizer.init(alloc, &gf);
 
-    var eng = try engine.Engine.init(alloc, model_path, "kernels/inkling_decode.hsaco", 262144);
-    try eng.initPrefill("kernels/inkling_prefill.hsaco");
+    var eng = try engine.Engine.init(alloc, model_path, "kernels/inkling_decode.hsaco", 131072);
     var draft_q4 = try dspark.DsparkDraft.init(alloc, &eng, "models/dspark-Inkling-2-Mini-Q4_0.gguf", "kernels/dspark.hsaco");
-    std.debug.print("=== Gate 3 (256K Target KV + Folded Q4_0 + Zero-Replay Checkpoints | VRAM: {d} MiB / cap 15565 MiB) ===\n", .{try eng.vramUsedMiB()});
+    try eng.initPrefill("kernels/inkling_prefill.hsaco");
+    std.debug.print("=== Gate 3 (128K Target KV + Folded Q4_0 + Zero-Replay Checkpoints | VRAM: {d} MiB / cap 15565 MiB) ===\n", .{try eng.vramUsedMiB()});
 
     const json_prompt = "Generate a structured JSON configuration object for a GPU inference server with host, port, model_path, max_ctx, and quantization fields:\n```json\n{\n";
     const code_prompt = "Write a Python function implementing binary search with type hints and edge-case handling:\n```python\ndef binary_search(";

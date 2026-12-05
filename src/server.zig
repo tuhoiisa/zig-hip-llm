@@ -903,7 +903,10 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     var model_path: [:0]const u8 = "models/Inkling-2-Mini-APEX-I-MiniPlus-V2.1.gguf";
-    var draft_path: [:0]const u8 = "models/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf";
+    var draft_path: [:0]const u8 = if (std.Io.Dir.cwd().statFile(io, "models/dflash2-Inkling-2-Mini-IQ4_NL.gguf", .{})) |_|
+        "models/dflash2-Inkling-2-Mini-IQ4_NL.gguf"
+    else |_|
+        "models/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf";
     var hsaco_path: [:0]const u8 = "kernels/inkling_decode.hsaco";
     var prefill_hsaco_path: [:0]const u8 = "kernels/inkling_prefill.hsaco";
     var draft_hsaco_path: [:0]const u8 = "kernels/dflash2.hsaco";
@@ -916,7 +919,7 @@ pub fn main(init: std.process.Init) !void {
     var spec_mode: adaptive.SpecMode = .auto;
     var fp8_prefill = false;
     var kv_f16 = false;
-    var spin_wait = true;
+    var spin_wait = (builtin.os.tag == .windows);
 
     var args_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     _ = args_it.next();
@@ -947,6 +950,8 @@ pub fn main(init: std.process.Init) !void {
             kv_f16 = true;
         } else if (std.mem.eql(u8, arg, "--no-spin-wait")) {
             spin_wait = false;
+        } else if (std.mem.eql(u8, arg, "--spin-wait")) {
+            spin_wait = true;
         } else if (std.mem.eql(u8, arg, "--hsaco")) {
             if (args_it.next()) |v| hsaco_path = v;
         } else if (std.mem.eql(u8, arg, "--prefill-hsaco")) {

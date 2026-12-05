@@ -36,6 +36,7 @@ A zero-dependency **Zig + native AMDGPU C (`gfx1200` / RDNA 4)** LLM inference e
 | DSpark Q4_0 Speculative (JSON, `n_max=3`) | **57.28 tok/s** (`54.9%` accept) | 15,448 MiB | **PASS** (`128/128` parity, `34.86 ms` verify) |
 | DSpark Q4_0 Speculative (Code, `n_max=2`) | **58.44 tok/s** (`55.8%` accept) | 15,207 MiB | **PASS** (`128/128` parity, 256K KV) |
 | DFlash2 Q8_0 Speculative (Code, `n_max=7`) | **91.92 tok/s** (`47.6%` accept) | 14,298 MiB | **PASS** (`128/128` parity, `40.48 ms` verify, `5.41 ms` draft, 128K KV) |
+| DFlash2 IQ4_NL Speculative (Code, `n_max=4`, Linux ROCm) | **89.57 tok/s** (`65.3%` accept) | 14,584 MiB | **PASS** (`128/128` parity, `5.12 ms` draft, `-206 MiB` VRAM vs Q8_0, 128K KV) |
 | DFlash2 Q8_0 Speculative (JSON, `n_max=7`) | **78.02 tok/s** (`38.4%` accept) | 14,298 MiB | `40.86 ms` verify, `5.48 ms` draft, 128K KV |
 | DFlash2 Q8_0 Speculative (Boiler, `n_max=7`) | **67.00 tok/s** (`31.8%` accept) | 14,298 MiB | **PASS** (`128/128` parity, `41.87 ms` verify, `5.34 ms` draft, 128K KV) |
 
@@ -85,9 +86,14 @@ Zero-dependency OpenAI-compatible server (`GET /health`, `GET /v1/models`, `POST
 ```powershell
 $env:HIP_VISIBLE_DEVICES = "0"
 
-# Build & run with DFlash2 Q8_0 + 128K target KV (~14.3 GiB VRAM)
+# Build & run with DFlash2 IQ4_NL/Q8_0 + 128K target KV (~14.6 GiB VRAM)
+# Windows:
 zig build-exe -O ReleaseFast src/server.zig -femit-bin=zig-out/server.exe
 ./zig-out/server.exe --host 127.0.0.1 --port 8080
+
+# Linux ROCm (pass -lc for glibc dlopen/dlsym on libamdhip64.so):
+HIP_VISIBLE_DEVICES=0 zig build-exe -O ReleaseFast -lc src/server.zig -femit-bin=zig-out/server-linux
+HIP_VISIBLE_DEVICES=0 ./zig-out/server-linux --host 127.0.0.1 --port 8080 --fp8-prefill
 
 # Or c1-only with 256K target KV (~14.8 GiB VRAM)
 ./zig-out/server.exe --no-draft --host 127.0.0.1 --port 8080

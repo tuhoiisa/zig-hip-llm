@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const gguf = @import("gguf.zig");
 const hip = @import("hip.zig");
 const sampler = @import("sampler.zig");
@@ -399,7 +400,7 @@ pub const Engine = struct {
     pk: ?PrefillKernels = null,
     fp8_prefill: bool = false,
     kv_q4rot: bool = false,
-    spin_wait: bool = true,
+    spin_wait: bool = (builtin.os.tag == .windows),
     sync_event: hip.hipEvent_t = null,
     stream: hip.hipStream_t,
     alloc: std.mem.Allocator,

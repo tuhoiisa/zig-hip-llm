@@ -110,7 +110,11 @@ pub const HipRuntime = struct {
         var mod: ModHandle = if (is_windows)
             (LoadLibraryA("C:\\Windows\\System32\\amdhip64_7.dll") orelse return error.HipDllNotFound)
         else
-            (std.DynLib.open("libamdhip64.so") catch std.DynLib.open("libamdhip64.so.6") catch return error.HipDllNotFound);
+            (std.DynLib.open("libamdhip64.so") catch
+                std.DynLib.open("libamdhip64.so.7") catch
+                std.DynLib.open("libamdhip64.so.6") catch
+                std.DynLib.open("/opt/rocm/lib/libamdhip64.so") catch
+                return error.HipDllNotFound);
         errdefer {
             if (is_windows) {
                 _ = FreeLibrary(mod);
