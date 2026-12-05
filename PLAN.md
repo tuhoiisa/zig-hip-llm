@@ -229,3 +229,24 @@
     - `bench_prefill_niah` (256K KV, `15,452 MiB`): FP16 **`12/12` parity** (`pp512 = 1,096.41`, `pp2048 = 1,125.78 tok/s`); `--fp8-prefill` **`12/12` parity** (`pp512 = 1,243.81`, `pp2048 = 1,307.47 tok/s`) **PASS**.
     - `run_niah 8192 50 839247`: **`1,136.7 tok/s` (`7.2s`), `pass=true`** **PASS**.
     - Live `zig-out/server-linux` (`ctx=131072`, `IQ4_NL` DFlash2, `--fp8-prefill`, `14,776 MiB` VRAM, `15,578 / 16,304 MiB` total card residency, `0` GTT spill): loaded in **`1.84s`**, Turn 1 `T=0.70` **`75.7 tok/s`** (`spec_acc=55.7%`, `suffix_hits=9`), Turn 2 SSE + `PrefixCache` (`hit 24/75` via slot 0) **`61.7 tok/s`** **PASS**.
+
+---
+
+## Q0–Q4: Native Qwen4-35B-A3B (`qwen4exp`) Architecture Support (Offline / Compile + ISA Verified) — **COMPLETE (GPU RUNS PENDING)**
+- **Constraint:** Implemented and verified strictly **offline** (zero GPU/HIP executions) while the RX 9060 XT was in active gaming use. Post-gaming GPU runtime & differential-logit verification commands are recorded in `PENDING_GPU_TESTS.md`.
+- **Zero Regression on `Inkling-2-Mini`:** `kernels/inkling_decode.c`, `kernels/inkling_prefill.c`, and `kernels/dflash2.c` were **not modified**. `InklingEngine` remains intact behind `src/engine_iface.zig` (`AnyEngine`).
+- **Phase Q0 (`src/gguf.zig`, `src/quant_repack.zig`, `src/engine_iface.zig`, `src/tokenizer.zig`):**
+  - Added `general.architecture` auto-detection (`inkling2_loop` vs `qwen4exp`), `Qwen4Config` metadata parser, and `GgufBundle` multi-shard auto-discovery (`-00001-of-0000N.gguf`) + pageable host-mmap `--ple` + companion `--mtp` (`output.weight` deduplication).
+  - Extracted shared 16B-aligned SoA `uint4` weight repacking (`Q4_0`, `Q5_0`, `Q8_0`, `IQ4_NL`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`) + PLE 64-bit XOR hash math into `src/quant_repack.zig` (bit-exact round-trip CPU unit tests PASS).
+  - Added Qwen4 BPE `allow_special=false` anti-injection encoding, ChatML formatter, `reasoning_effort` (`off`/`low`/`high`/`xhigh`, mapping `none->off`, `medium->high`), `enable_thinking`, and `preserve_thinking` in `src/tokenizer.zig` (CPU unit tests PASS).
+- **Phase Q1 (`kernels/qwen4_tables.h`, `kernels/qwen4_decode.c`, `src/qwen4_engine.zig`):**
+  - Implemented 35 Wave64 `gfx1200` decode kernels: 4-stream HC (`hc_norm_q8_1`, `hc_down_act_q8_1`, `hc_up_mix_q8_1`, `hc_post_write`), Layer-2 N-gram PLE (`ple_dequant_16x128_q8_1`, `ple_gate_conv_fuse` with `dilation=3`), GDN (`gdn_conv_silu`, `gdn_qk_l2norm`, single-pass column-major `gdn_recurrence_decode` at **22 VGPRs**, `gdn_gated_rmsnorm_q8_1`), QSA + 100% GPU 2-pass 8-bit LDS radix `qsa_idx_topk512` + `qsa_sparse_flashdecode_{q4_0,kvarn}` (**50 / 48 VGPRs**), folded-shared 256-expert MoE (`qwen4_moe_gemv_{iq2,q34}_q8_1` at **54 / 57 VGPRs**), and 3-pass multi-WG GPU sampler.
+  - **ISA Gate Q1:** All 35 kernels in `kernels/qwen4_decode.hsaco`: **0 B scratch spills**, **max VGPRs = 70 <= 72**, **0 forbidden `gfx1250` instructions**.
+- **Phase Q2 (`kernels/qwen4_prefill.c`):**
+  - Implemented Wave32 WMMA prefill kernels: Chunked WY-representation GDN (`C=64`, **91 VGPRs**), Block-Sparse Zero-Shuffle QSA FlashAttention (`D=256`, **100 VGPRs**), FP16 WMMA GEMM (**80 VGPRs**), `1×128` block-scaled Double-K FP8 E4M3 WMMA GEMM (**95 VGPRs**), and Grouped 256-expert MoE WMMA (**82 VGPRs**).
+  - **ISA Gate Q2:** All 5 kernels in `kernels/qwen4_prefill.hsaco`: **0 B scratch spills**, **max VGPRs = 100 <= 128**, **27× `v_wmma_f32_16x16x16_f16` + 16× `v_wmma_f32_16x16x16_fp8_fp8`**, **0 forbidden `gfx1250` instructions**.
+- **Phase Q3 (`src/quant_repack.zig`, `src/qwen4_engine.zig`):**
+  - Wired embedded/companion MTP (`blk.40`, dense QSA, no indexer) with load-time `IQ2_XS` expert compression (`--mtp-quant iq2_xs`, CPU unit test PASS), optional `--mtp-shortlist`, `M=2..4` verify HIP Graphs, and exact atomic rollback of GDN FP32 states, GDN `conv1d`, PLE `conv1d`, PLE 2-token history, and QSA KV + indexer count.
+- **Phase Q4 (`src/prefix_cache.zig`, `src/server.zig`, `src/launcher.zig`):**
+  - Added architecture-agnostic `PrefixCache` (`63.09 MiB` GDN+PLE host checkpoints), Qwen4 OpenAI `/v1/chat/completions` (`reasoning_effort`, `enable_thinking`, `preserve_thinking`, `<think>`/`</think>` -> `reasoning_content` SSE, XML `<tool_call>` parsing, `SuffixMatcher` + MTP + `AdaptiveController`), and `launcher.zig` `qwen4_*.hsaco` freshness & CLI options.
+  - **Compile Gate Q4:** All Linux native binaries (`main`, `bench_dflash2`, `bench_spec`, `run_niah`, `server-linux`, `launcher-linux`) and all pure-CPU unit tests PASS.
