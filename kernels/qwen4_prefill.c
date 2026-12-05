@@ -71,7 +71,7 @@ void qwen4_gdn_wy_chunk64_wmma(const float* __restrict__ qkvz,       // [T, 1228
     uint32_t lane = tid & 31u;  // 0..31
     uint32_t lw = lane & 15u;   // 0..15
     uint32_t lg = lane >> 4;    // 0..1
-    uint32_t qk_h = h >> 1;
+    uint32_t qk_h = h & 15u;    // upstream ggml tiled K-head mapping (ik1 = iv1 % nek1)
 
     float a_neg = ssm_a_neg[h];
     float bias = dt_bias ? dt_bias[h] : 0.0f;
@@ -205,12 +205,13 @@ __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void qwen4_qsa_block_sparse_wmma(const float* __restrict__ Q,          // [T_q, 16, 256]
                                  const float* __restrict__ Gate,       // [T_q, 16, 256]
-                                 const uint8_t* __restrict__ k_soa,    // SoA Q4_0 KV cache
-                                 const uint8_t* __restrict__ v_soa,    // SoA Q4_0 KV cache
+                                 const uint8_t* __restrict__ k_soa,    // SoA Q4_0 or KVarN KV cache
+                                 const uint8_t* __restrict__ v_soa,    // SoA Q4_0 or KVarN KV cache
                                  const uint32_t* __restrict__ sel_blks,// [n_sel] or null for dense
                                  float* __restrict__ O,                // [T_q, 16, 256]
                                  uint32_t q_start_pos, uint32_t T_q,
-                                 uint32_t n_sel_blks, uint32_t capacity, float qk_scale) {
+                                 uint32_t n_sel_blks, uint32_t capacity, float qk_scale,
+                                 uint32_t is_kvarn) {
     uint32_t q_blk = __builtin_amdgcn_workgroup_id_x() * 16u;
     uint32_t kvh = __builtin_amdgcn_workgroup_id_y(); // 0..1
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
@@ -227,10 +228,9 @@ void qwen4_qsa_block_sparse_wmma(const float* __restrict__ Q,          // [T_q, 
     float m_row = -1e30f;
     float l_row = 0.0f;
 
-    // 4 passes of 64 dims (4 WMMA tiles = 32 VGPRs) -> <= 104 VGPRs, 0 spills!
     uint64_t total_blocks = (uint64_t)capacity * 16u;
-    const uint16_t* k_dp = (const uint16_t*)(k_soa + total_blocks * 16u);
-    const uint16_t* v_dp = (const uint16_t*)(v_soa + total_blocks * 16u);
+    const uint16_t* k_dp = (const uint16_t*)(k_soa + total_blocks * (is_kvarn ? 8u : 16u));
+    const uint16_t* v_dp = (const uint16_t*)(v_soa + total_blocks * (is_kvarn ? 8u : 16u));
 
     for (uint32_t d_qtr = 0; d_qtr < 8u; d_qtr++) {
         uint32_t d_off = d_qtr * 32u;
@@ -241,31 +241,57 @@ void qwen4_qsa_block_sparse_wmma(const float* __restrict__ Q,          // [T_q, 
 
         for (uint32_t kv0 = 0; kv0 < total_kv; kv0 += 16u) {
             uint32_t kv_len = (total_kv - kv0 < 16u) ? (total_kv - kv0) : 16u;
-            for (uint32_t idx = tid; idx < 16u * 128u; idx += 256u) {
-                uint32_t kp = idx >> 7;
-                uint32_t el = idx & 127u;
-                uint32_t bi = el >> 4;
-                uint32_t sub = el & 15u;
-                if (kp < kv_len) {
-                    uint32_t g_kv = kv0 + kp;
-                    uint32_t pos_kv = (sel_blks && g_kv < n_sel_blks * 4u)
-                        ? (sel_blks[g_kv >> 2] * 4u + (g_kv & 3u))
-                        : g_kv;
-                    uint64_t blk_base = ((uint64_t)(pos_kv & (capacity - 1u)) * 2u + kvh) * 8u;
-                    float dk = fp16_to_f32(k_dp[blk_base + bi]);
-                    uint8_t qk = k_soa[(blk_base + bi) * 16u + sub];
-                    lds_fa_k[kp * 264u + bi * 32u + sub]       = (half)(dk * (float)((int32_t)(qk & 0xFu) - 8));
-                    lds_fa_k[kp * 264u + bi * 32u + sub + 16u] = (half)(dk * (float)((int32_t)(qk >> 4) - 8));
+            if (!is_kvarn) {
+                for (uint32_t idx = tid; idx < 16u * 128u; idx += 256u) {
+                    uint32_t kp = idx >> 7;
+                    uint32_t el = idx & 127u;
+                    uint32_t bi = el >> 4;
+                    uint32_t sub = el & 15u;
+                    if (kp < kv_len) {
+                        uint32_t g_kv = kv0 + kp;
+                        uint32_t pos_kv = (sel_blks && g_kv < n_sel_blks * 4u)
+                            ? (sel_blks[g_kv >> 2] * 4u + (g_kv & 3u))
+                            : g_kv;
+                        uint64_t blk_base = ((uint64_t)(pos_kv & (capacity - 1u)) * 2u + kvh) * 8u;
+                        float dk = fp16_to_f32(k_dp[blk_base + bi]);
+                        uint8_t qk = k_soa[(blk_base + bi) * 16u + sub];
+                        lds_fa_k[kp * 264u + bi * 32u + sub]       = (half)(dk * (float)((int32_t)(qk & 0xFu) - 8));
+                        lds_fa_k[kp * 264u + bi * 32u + sub + 16u] = (half)(dk * (float)((int32_t)(qk >> 4) - 8));
 
-                    float dv = fp16_to_f32(v_dp[blk_base + bi]);
-                    uint8_t qv = v_soa[(blk_base + bi) * 16u + sub];
-                    lds_fa_v[kp * 264u + bi * 32u + sub]       = (half)(dv * (float)((int32_t)(qv & 0xFu) - 8));
-                    lds_fa_v[kp * 264u + bi * 32u + sub + 16u] = (half)(dv * (float)((int32_t)(qv >> 4) - 8));
-                } else {
-                    lds_fa_k[kp * 264u + bi * 32u + sub] = (half)0.0f;
-                    lds_fa_k[kp * 264u + bi * 32u + sub + 16u] = (half)0.0f;
-                    lds_fa_v[kp * 264u + bi * 32u + sub] = (half)0.0f;
-                    lds_fa_v[kp * 264u + bi * 32u + sub + 16u] = (half)0.0f;
+                        float dv = fp16_to_f32(v_dp[blk_base + bi]);
+                        uint8_t qv = v_soa[(blk_base + bi) * 16u + sub];
+                        lds_fa_v[kp * 264u + bi * 32u + sub]       = (half)(dv * (float)((int32_t)(qv & 0xFu) - 8));
+                        lds_fa_v[kp * 264u + bi * 32u + sub + 16u] = (half)(dv * (float)((int32_t)(qv >> 4) - 8));
+                    } else {
+                        lds_fa_k[kp * 264u + bi * 32u + sub] = (half)0.0f;
+                        lds_fa_k[kp * 264u + bi * 32u + sub + 16u] = (half)0.0f;
+                        lds_fa_v[kp * 264u + bi * 32u + sub] = (half)0.0f;
+                        lds_fa_v[kp * 264u + bi * 32u + sub + 16u] = (half)0.0f;
+                    }
+                }
+            } else {
+                for (uint32_t idx = tid; idx < 16u * 256u; idx += 256u) {
+                    uint32_t kp = idx >> 8;
+                    uint32_t d = idx & 255u;
+                    if (kp < kv_len) {
+                        uint32_t g_kv = kv0 + kp;
+                        uint32_t pos_kv = (sel_blks && g_kv < n_sel_blks * 4u)
+                            ? (sel_blks[g_kv >> 2] * 4u + (g_kv & 3u))
+                            : g_kv;
+                        uint64_t blk_base = ((uint64_t)(pos_kv & (capacity - 1u)) * 2u + kvh) * 8u;
+                        uint32_t bi = d >> 5;
+                        uint32_t el = d & 31u;
+                        float dk = fp16_to_f32(k_dp[blk_base + bi]);
+                        uint8_t bk = k_soa[(blk_base + bi) * 8u + (el >> 2)];
+                        lds_fa_k[kp * 264u + d] = (half)(dk * ((float)((bk >> ((el & 3u) * 2u)) & 3u) - 1.5f));
+
+                        float dv = fp16_to_f32(v_dp[blk_base + bi]);
+                        uint8_t bv = v_soa[(blk_base + bi) * 8u + (el >> 2)];
+                        lds_fa_v[kp * 264u + d] = (half)(dv * ((float)((bv >> ((el & 3u) * 2u)) & 3u) - 1.5f));
+                    } else {
+                        lds_fa_k[kp * 264u + d] = (half)0.0f;
+                        lds_fa_v[kp * 264u + d] = (half)0.0f;
+                    }
                 }
             }
             LDS_BARRIER();
@@ -538,4 +564,134 @@ void qwen4_moe_grouped_wmma(const half* __restrict__ A_toks,       // [T_chunk, 
             }
         }
     }
+}
+
+// ============================================================================
+// 4. Prefill FP32->FP16 Cast & SoA Quantized Weight -> FP16 Dequant Helpers
+// ============================================================================
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_f32_to_f16(const float* __restrict__ src, half* __restrict__ dst, uint32_t n) {
+    uint32_t i = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+    if (i < n) dst[i] = (half)src[i];
+}
+
+static inline float bf16_to_f32(uint16_t b) {
+    union { uint32_t u; float f; } v;
+    v.u = ((uint32_t)b) << 16;
+    return v.f;
+}
+
+// Dequantize SoA dense weight [out_dim, in_dim] -> FP16 [out_dim, in_dim] for Wave32 WMMA GEMM
+// Grid: (ceil(in_dim / 256), out_dim, 1), Block: (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_dequant_soa_to_f16(const uint8_t* __restrict__ W,
+                              half* __restrict__ dst,
+                              uint32_t out_dim, uint32_t in_dim, uint32_t gtype) {
+    uint32_t col = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+    uint32_t row = __builtin_amdgcn_workgroup_id_y();
+    if (row >= out_dim || col >= in_dim) return;
+    float val = 0.0f;
+
+    if (gtype == 30u) {
+        // BF16
+        const uint16_t* wb = (const uint16_t*)W;
+        val = bf16_to_f32(wb[(uint64_t)row * in_dim + col]);
+    } else if (gtype == 8u) {
+        // SoA Q8_0: qb=32, mb=2
+        uint32_t nb = in_dim >> 5;
+        uint32_t b = col >> 5;
+        uint32_t l = col & 31u;
+        uint64_t total_blocks = (uint64_t)out_dim * nb;
+        uint64_t bi = (uint64_t)row * nb + b;
+        float d = fp16_to_f32(((const uint16_t*)(W + total_blocks * 32u))[bi]);
+        int8_t q = (int8_t)W[bi * 32u + l];
+        val = d * (float)q;
+    } else if (gtype == 2u) {
+        // SoA Q4_0: qb=16, mb=2
+        uint32_t nb = in_dim >> 5;
+        uint32_t b = col >> 5;
+        uint32_t l = col & 31u;
+        uint64_t total_blocks = (uint64_t)out_dim * nb;
+        uint64_t bi = (uint64_t)row * nb + b;
+        float d = fp16_to_f32(((const uint16_t*)(W + total_blocks * 16u))[bi]);
+        uint8_t q = W[bi * 16u + (l & 15u)];
+        int32_t nib = (l < 16u) ? (int32_t)(q & 0xFu) : (int32_t)(q >> 4);
+        val = d * (float)(nib - 8);
+    } else if (gtype == 20u) {
+        // SoA IQ4_NL: qb=16, mb=2
+        uint32_t nb = in_dim >> 5;
+        uint32_t b = col >> 5;
+        uint32_t l = col & 31u;
+        uint64_t total_blocks = (uint64_t)out_dim * nb;
+        uint64_t bi = (uint64_t)row * nb + b;
+        float d = fp16_to_f32(((const uint16_t*)(W + total_blocks * 16u))[bi]);
+        uint8_t q = W[bi * 16u + (l & 15u)];
+        uint8_t nib = (l < 16u) ? (q & 0xFu) : (q >> 4);
+        val = d * (float)kvalues_iq4nl[nib];
+    } else if (gtype == 12u) {
+        // SoA Q4_K: qb=128, mb=16
+        uint32_t nb = in_dim >> 8;
+        uint32_t b = col >> 8;
+        uint32_t l = col & 255u;
+        uint64_t total_blocks = (uint64_t)out_dim * nb;
+        uint64_t bi = (uint64_t)row * nb + b;
+        const uint8_t* qp = W + bi * 128u;
+        const uint8_t* mp = W + total_blocks * 128u + bi * 16u;
+        float d = fp16_to_f32((uint16_t)mp[0] | ((uint16_t)mp[1] << 8));
+        float dmin = fp16_to_f32((uint16_t)mp[2] | ((uint16_t)mp[3] << 8));
+        const uint8_t* sc = mp + 4u;
+        uint32_t is = l >> 5;
+        uint32_t s_val = (is < 4u) ? (sc[is] & 63u) : ((sc[is + 4u] & 0xFu) | ((sc[is - 4u] >> 6) << 4));
+        uint32_t m_val = (is < 4u) ? (sc[is + 4u] & 63u) : ((sc[is + 4u] >> 4) | ((sc[is] >> 6) << 4));
+        uint32_t grp = l >> 6;
+        uint32_t off = l & 63u;
+        uint8_t qb = qp[grp * 32u + (off & 31u)];
+        uint8_t q = (off < 32u) ? (qb & 0xFu) : (qb >> 4);
+        val = d * (float)s_val * (float)q - dmin * (float)m_val;
+    } else if (gtype == 13u) {
+        // SoA Q5_K: qb=160 (qs[128] + qh[32]), mb=16
+        uint32_t nb = in_dim >> 8;
+        uint32_t b = col >> 8;
+        uint32_t l = col & 255u;
+        uint64_t total_blocks = (uint64_t)out_dim * nb;
+        uint64_t bi = (uint64_t)row * nb + b;
+        const uint8_t* qp = W + bi * 160u;
+        const uint8_t* mp = W + total_blocks * 160u + bi * 16u;
+        float d = fp16_to_f32((uint16_t)mp[0] | ((uint16_t)mp[1] << 8));
+        float dmin = fp16_to_f32((uint16_t)mp[2] | ((uint16_t)mp[3] << 8));
+        const uint8_t* sc = mp + 4u;
+        uint32_t is = l >> 5;
+        uint32_t s_val = (is < 4u) ? (sc[is] & 63u) : ((sc[is + 4u] & 0xFu) | ((sc[is - 4u] >> 6) << 4));
+        uint32_t m_val = (is < 4u) ? (sc[is + 4u] & 63u) : ((sc[is + 4u] >> 4) | ((sc[is] >> 6) << 4));
+        uint32_t grp = l >> 6;
+        uint32_t off = l & 63u;
+        uint8_t qb = qp[grp * 32u + (off & 31u)];
+        uint32_t lo = (off < 32u) ? (qb & 0xFu) : (qb >> 4);
+        uint32_t hi = (qp[128u + (l & 31u)] & (1u << is)) ? 16u : 0u;
+        val = d * (float)s_val * (float)(lo | hi) - dmin * (float)m_val;
+    } else if (gtype == 14u) {
+        // SoA Q6_K: qb=208, mb=2
+        uint32_t nb = in_dim >> 8;
+        uint32_t b = col >> 8;
+        uint32_t l = col & 255u;
+        uint64_t total_blocks = (uint64_t)out_dim * nb;
+        uint64_t bi = (uint64_t)row * nb + b;
+        const uint8_t* qp = W + bi * 208u;
+        float d = fp16_to_f32(((const uint16_t*)(W + total_blocks * 208u))[bi]);
+        uint32_t half_idx = l >> 7;
+        uint32_t rem = l & 127u;
+        uint32_t qtr = rem >> 5;
+        uint32_t ll = rem & 31u;
+        const uint8_t* ql = qp + half_idx * 64u + ((qtr & 1u) * 32u);
+        const uint8_t* qh = qp + 128u + half_idx * 32u;
+        const int8_t* sc = (const int8_t*)(qp + 192u + half_idx * 8u + qtr * 2u + (ll >> 4));
+        uint32_t shift_ql = (qtr >> 1) * 4u;
+        uint32_t shift_qh = qtr * 2u;
+        int32_t q = (int32_t)(((ql[ll] >> shift_ql) & 0xFu) | (((qh[ll] >> shift_qh) & 3u) << 4)) - 32;
+        val = d * (float)sc[0] * (float)q;
+    }
+
+    dst[(uint64_t)row * in_dim + col] = (half)val;
 }

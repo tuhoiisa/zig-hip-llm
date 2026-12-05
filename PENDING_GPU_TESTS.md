@@ -74,5 +74,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - **Verified GPU Upgrades (2026-12-05):**
   1. **2-bit `--kv-kvarn` (`qsa_qkv_rope_store_kvarn` [34 VGPRs, 0 spills] + `qsa_sparse_flashdecode_kvarn` [48 VGPRs, 0 spills]):** **65,536 (64K) context** fits in **15,140–15,150 MiB VRAM** (same footprint as 32K Q4_0), **50.5 tok/s** decode, exact chain-of-thought math (`17 * 23 = 391`), and exact 685-token passkey retrieval (`839247`).
   2. **MTP `blk.40` (`Q4_0` dense/MoE kernel `qwen4_gemv_q4_0_q8_1` [36 VGPRs], 8192-wide `nextn.hnorm`, `M=2..4` QSA verify, `output_hc` stride fix, MTP KV prefill, zero-replay `m=0` GDN snapshot):** **59.2 tok/s** at `--mtp-depth 1` (**+18% over c1 50 tok/s**, `15,488 MiB VRAM`, clean Zig code output).
-  3. **Chunked `M=4` No-LM-Head Prefill HIP Graph:** **117.6 tok/s** (`685` prompt tokens in `5,824 ms`, **3× faster** than single-token prefill, 0 extra VRAM, exact passkey `839247`).
-  - **ISA Audit:** `kernels/qwen4_decode.hsaco` **38/38 kernels, 0 B scratch spills, max 70 VGPRs** (`<= 72`).
+  3. **Wave32 WMMA Chunk-64 Prefill (`kernels/qwen4_prefill.hsaco`, 7/7 kernels, 0 spills, max 104 VGPRs, 27× FP16 WMMA, 16× FP8 WMMA, +74 MiB scratch -> `15,214 MiB` VRAM at 64K `--kv-kvarn`, 0 GTT spill):**
+     - `pp512+` (`674` new tokens): **180.9 tok/s** (**4.6× faster** than single-token prefill), exact passkey `839247`.
+     - `pp2048+` (`2,130` new tokens): **172.3 tok/s**, exact passkey `519402` (exercises QSA block indexer `> 2048` tokens).
+     - `8K NIAH` (`7,861` tokens, 50% depth, 64K `--kv-kvarn`): **100% exact passkey `742918`**.
+     - `M = 4` no-LM-head HIP Graph (`117.6 tok/s`) preserved as tail/fallback when `qwen4_prefill.hsaco` is absent or chunks are `< 16` tokens.
+  - **ISA Audits:** `kernels/qwen4_decode.hsaco` **38/38 kernels, 0 B spills, max 70 VGPRs** (`<= 72`); `kernels/qwen4_prefill.hsaco` **7/7 kernels, 0 B spills, max 104 VGPRs** (`<= 128`).
