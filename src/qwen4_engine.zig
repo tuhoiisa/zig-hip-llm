@@ -29,6 +29,7 @@ pub const Qwen4DecodeKernels = struct {
     hc_norm_q8_1: hip.hipFunction_t,
     hc_down_act_q8_1: hip.hipFunction_t,
     hc_up_mix_q8_1: hip.hipFunction_t,
+    hc_up_mix_gemv_q8_0_q8_1: hip.hipFunction_t,
     hc_post_write: hip.hipFunction_t,
     ple_dequant_q8_1: hip.hipFunction_t,
     ple_gate_conv_fuse: hip.hipFunction_t,
@@ -45,10 +46,13 @@ pub const Qwen4DecodeKernels = struct {
     qsa_sparse_flashdecode_kvarn: hip.hipFunction_t,
     qsa_sparse_combine_q8_1: hip.hipFunction_t,
     moe_router: hip.hipFunction_t,
+    moe_topk: hip.hipFunction_t,
     swiglu_q8_1: hip.hipFunction_t,
     moe_reduce: hip.hipFunction_t,
     gemv_q8_0_q8_1: hip.hipFunction_t,
+    gemv_q8_0_q8_1_wide: hip.hipFunction_t,
     gemv_bf16_f32: hip.hipFunction_t,
+    gemv_bf16_f32_wide: hip.hipFunction_t,
     gemv_q4_k_q8_1: hip.hipFunction_t,
     gemv_q6_k_q8_1: hip.hipFunction_t,
     gemv_q5_k_q8_1: hip.hipFunction_t,
@@ -56,6 +60,8 @@ pub const Qwen4DecodeKernels = struct {
     gemv_q4_0_q8_1: hip.hipFunction_t,
     moe_gemv_iq2_q8_1: hip.hipFunction_t,
     moe_gemv_q34_q8_1: hip.hipFunction_t,
+    moe_gate_up_swiglu_q34_q8_1: hip.hipFunction_t,
+    moe_down_reduce_q34_q8_1: hip.hipFunction_t,
     moe_group_sort: hip.hipFunction_t,
     moe_grouped_q34_q8_1: hip.hipFunction_t,
     scatter_shexp: hip.hipFunction_t,
@@ -83,6 +89,7 @@ pub const Qwen4DecodeKernels = struct {
             .hc_norm_q8_1 = try getF(rt, hmod, "hc_norm_q8_1_f32"),
             .hc_down_act_q8_1 = try getF(rt, hmod, "hc_down_act_q8_1_f32"),
             .hc_up_mix_q8_1 = try getF(rt, hmod, "hc_up_mix_q8_1_f32"),
+            .hc_up_mix_gemv_q8_0_q8_1 = try getF(rt, hmod, "hc_up_mix_gemv_q8_0_q8_1"),
             .hc_post_write = try getF(rt, hmod, "hc_post_write_f32"),
             .ple_dequant_q8_1 = try getF(rt, hmod, "ple_dequant_16x128_q8_1_f32"),
             .ple_gate_conv_fuse = try getF(rt, hmod, "ple_gate_conv_fuse_f32"),
@@ -99,10 +106,13 @@ pub const Qwen4DecodeKernels = struct {
             .qsa_sparse_flashdecode_kvarn = try getF(rt, hmod, "qsa_sparse_flashdecode_kvarn"),
             .qsa_sparse_combine_q8_1 = try getF(rt, hmod, "qsa_sparse_combine_q8_1_f32"),
             .moe_router = try getF(rt, hmod, "qwen4_moe_router_f32"),
+            .moe_topk = try getF(rt, hmod, "qwen4_moe_topk_f32"),
             .swiglu_q8_1 = try getF(rt, hmod, "qwen4_swiglu_q8_1_f32"),
             .moe_reduce = try getF(rt, hmod, "qwen4_moe_reduce_f32"),
             .gemv_q8_0_q8_1 = try getF(rt, hmod, "qwen4_gemv_q8_0_q8_1"),
+            .gemv_q8_0_q8_1_wide = try getF(rt, hmod, "qwen4_gemv_q8_0_q8_1_wide"),
             .gemv_bf16_f32 = try getF(rt, hmod, "qwen4_gemv_bf16_f32"),
+            .gemv_bf16_f32_wide = try getF(rt, hmod, "qwen4_gemv_bf16_f32_wide"),
             .gemv_q4_k_q8_1 = try getF(rt, hmod, "qwen4_gemv_q4_k_q8_1"),
             .gemv_q6_k_q8_1 = try getF(rt, hmod, "qwen4_gemv_q6_k_q8_1"),
             .gemv_q5_k_q8_1 = try getF(rt, hmod, "qwen4_gemv_q5_k_q8_1"),
@@ -110,6 +120,8 @@ pub const Qwen4DecodeKernels = struct {
             .gemv_q4_0_q8_1 = try getF(rt, hmod, "qwen4_gemv_q4_0_q8_1"),
             .moe_gemv_iq2_q8_1 = try getF(rt, hmod, "qwen4_moe_gemv_iq2_q8_1"),
             .moe_gemv_q34_q8_1 = try getF(rt, hmod, "qwen4_moe_gemv_q34_q8_1"),
+            .moe_gate_up_swiglu_q34_q8_1 = try getF(rt, hmod, "qwen4_moe_gate_up_swiglu_q34_q8_1"),
+            .moe_down_reduce_q34_q8_1 = try getF(rt, hmod, "qwen4_moe_down_reduce_q34_q8_1"),
             .moe_group_sort = try getF(rt, hmod, "qwen4_moe_group_sort_u32"),
             .moe_grouped_q34_q8_1 = try getF(rt, hmod, "qwen4_moe_grouped_q34_q8_1"),
             .scatter_shexp = try getF(rt, hmod, "qwen4_scatter_shexp_f32"),
@@ -130,9 +142,12 @@ pub const Qwen4PrefillKernels = struct {
     gdn_wy_chunk64_wmma: hip.hipFunction_t,
     qsa_block_sparse_wmma: hip.hipFunction_t,
     gemm_f16_wmma: hip.hipFunction_t,
+    gemm_f16_wmma_sm: hip.hipFunction_t,
     gemm_fp8_1x128_wmma: hip.hipFunction_t,
     moe_grouped_wmma: hip.hipFunction_t,
+    moe_grouped_iq3_wmma: hip.hipFunction_t,
     f32_to_f16: hip.hipFunction_t,
+    swiglu_to_f16: hip.hipFunction_t,
     dequant_soa_to_f16: hip.hipFunction_t,
 
     pub fn load(rt: *const hip.HipRuntime, path: [*:0]const u8) !Qwen4PrefillKernels {
@@ -143,9 +158,12 @@ pub const Qwen4PrefillKernels = struct {
             .gdn_wy_chunk64_wmma = try Qwen4DecodeKernels.getF(rt, hmod, "qwen4_gdn_wy_chunk64_wmma"),
             .qsa_block_sparse_wmma = try Qwen4DecodeKernels.getF(rt, hmod, "qwen4_qsa_block_sparse_wmma"),
             .gemm_f16_wmma = try Qwen4DecodeKernels.getF(rt, hmod, "qwen4_gemm_f16_wmma"),
+            .gemm_f16_wmma_sm = try Qwen4DecodeKernels.getF(rt, hmod, "qwen4_gemm_f16_wmma_sm"),
             .gemm_fp8_1x128_wmma = try Qwen4DecodeKernels.getF(rt, hmod, "qwen4_gemm_fp8_1x128_wmma"),
             .moe_grouped_wmma = try Qwen4DecodeKernels.getF(rt, hmod, "qwen4_moe_grouped_wmma"),
+            .moe_grouped_iq3_wmma = try Qwen4DecodeKernels.getF(rt, hmod, "qwen4_moe_grouped_iq3_wmma"),
             .f32_to_f16 = try Qwen4DecodeKernels.getF(rt, hmod, "qwen4_f32_to_f16"),
+            .swiglu_to_f16 = try Qwen4DecodeKernels.getF(rt, hmod, "qwen4_swiglu_to_f16"),
             .dequant_soa_to_f16 = try Qwen4DecodeKernels.getF(rt, hmod, "qwen4_dequant_soa_to_f16"),
         };
     }
@@ -216,11 +234,11 @@ pub const MtpWeights = struct {
 };
 
 pub const HostStaging = struct {
-    tok_ids: [128]u32 = @splat(0),
+    tok_ids: [256]u32 = @splat(0),
     pos: u32 = 0,
     out_ids: [4]u32 = @splat(0),
-    // 144 KiB pinned staging for CPU-gathered PLE IQ4_NL rows (up to 128 tokens x 1,152 B/tok)
-    ple_rows: [147456]u8 align(64) = @splat(0),
+    // 288 KiB pinned staging for CPU-gathered PLE IQ4_NL rows (up to 256 tokens x 1,152 B/tok)
+    ple_rows: [294912]u8 align(64) = @splat(0),
 };
 
 pub const PrefillScratch = struct {
@@ -381,6 +399,10 @@ pub const Qwen4Engine = struct {
     prefill_graph_exec_wmma_128: hip.hipGraphExec_t = null,
     verify_graphs: [5]hip.hipGraph_t = @splat(null),
     verify_graph_execs: [5]hip.hipGraphExec_t = @splat(null),
+    mtp_draft_graphs: [2]hip.hipGraph_t = @splat(null),
+    mtp_draft_graph_execs: [2]hip.hipGraphExec_t = @splat(null),
+    mtp_kv_graph: hip.hipGraph_t = null,
+    mtp_kv_graph_exec: hip.hipGraphExec_t = null,
 
     /// Audit RMSNorm mean(w) to detect zero-centred (mean ~ 0.0 -> 1 + w) vs pre-shifted (mean ~ 1.0 -> w).
     fn auditNormMean(ref: gguf.TensorRef) f32 {
@@ -768,7 +790,7 @@ pub const Qwen4Engine = struct {
         self.d_x = try self.rt.alloc(4 * 2048 * 4);
         self.d_xq8 = try self.rt.alloc(4 * 64 * 40);
         self.d_y = try self.rt.alloc(4 * 2048 * 4);
-        self.d_ple_staged = try self.rt.alloc(147456);
+        self.d_ple_staged = try self.rt.alloc(294912);
         self.d_ple_e = try self.rt.alloc(4 * 2048 * 4);
         self.d_ple_eq8 = try self.rt.alloc(4 * 64 * 40);
         self.d_ple_k = try self.rt.alloc(4 * 8192 * 4);
@@ -803,7 +825,7 @@ pub const Qwen4Engine = struct {
 
     pub fn initPrefill(self: *Qwen4Engine, prefill_hsaco_path: [*:0]const u8) !void {
         self.pk = try Qwen4PrefillKernels.load(&self.rt, prefill_hsaco_path);
-        const C: usize = 128;
+        const C: usize = 256;
         self.ps = .{
             .ready = true,
             .tok_ids = try self.rt.alloc(C * 4),
@@ -985,12 +1007,20 @@ pub const Qwen4Engine = struct {
             .BF16 => {
                 var x_a = x_f32;
                 var args = [_]?*anyopaque{ @ptrCast(&w_a), @ptrCast(&x_a), @ptrCast(&y_a), @ptrCast(&m_a), @ptrCast(&o_a), @ptrCast(&i_a) };
-                try self.rt.launch(self.dk.gemv_bf16_f32, (out_dim + 63) / 64, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                if (out_dim <= 512 and in_dim >= 1024) {
+                    try self.rt.launch(self.dk.gemv_bf16_f32_wide, (out_dim + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                } else {
+                    try self.rt.launch(self.dk.gemv_bf16_f32, (out_dim + 63) / 64, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
             },
             .Q8_0 => {
                 var x_a = x_q8;
                 var args = [_]?*anyopaque{ @ptrCast(&w_a), @ptrCast(&x_a), @ptrCast(&y_a), @ptrCast(&m_a), @ptrCast(&o_a), @ptrCast(&i_a) };
-                try self.rt.launch(self.dk.gemv_q8_0_q8_1, (out_dim + 63) / 64, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                if (out_dim <= 512 and in_dim >= 2048) {
+                    try self.rt.launch(self.dk.gemv_q8_0_q8_1_wide, (out_dim + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                } else {
+                    try self.rt.launch(self.dk.gemv_q8_0_q8_1, (out_dim + 63) / 64, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
             },
             .IQ4_NL => {
                 var x_a = x_q8;
@@ -1044,12 +1074,20 @@ pub const Qwen4Engine = struct {
             var args = [_]?*anyopaque{ @ptrCast(&di_a), @ptrCast(&a_a), @ptrCast(&aq_a), @ptrCast(&inj_a), @ptrCast(&lr_a), @ptrCast(&hc_a), @ptrCast(&st_a) };
             try self.rt.launch(self.dk.hc_down_act_q8_1, 1, m, 1, 256, 1, 1, 0, self.stream, &args);
         }
-        try self.launchDenseGemv(hc.up, self.d_hc_aq8, self.d_hc_a, self.d_hc_up, m, hc_c * dim, lr);
-        {
-            var u_a = self.d_hc_up; var f_a = self.d_hc_f; var x_a = self.d_x; var xq_a = self.d_xq8;
-            var d_a = dim; var h_a = hc_c;
-            var args = [_]?*anyopaque{ @ptrCast(&u_a), @ptrCast(&f_a), @ptrCast(&x_a), @ptrCast(&xq_a), @ptrCast(&d_a), @ptrCast(&h_a) };
-            try self.rt.launch(self.dk.hc_up_mix_q8_1, (dim + 255) / 256, m, 1, 256, 1, 1, 0, self.stream, &args);
+        if (hc.up.gtype == .Q8_0) {
+            var w_a = hc.up.ptr; var a_a = self.d_hc_aq8; var f_a = self.d_hc_f;
+            var x_a = self.d_x; var xq_a = self.d_xq8;
+            var m_a = m; var d_a = dim; var h_a = hc_c; var lr_a = lr;
+            var args = [_]?*anyopaque{ @ptrCast(&w_a), @ptrCast(&a_a), @ptrCast(&f_a), @ptrCast(&x_a), @ptrCast(&xq_a), @ptrCast(&m_a), @ptrCast(&d_a), @ptrCast(&h_a), @ptrCast(&lr_a) };
+            try self.rt.launch(self.dk.hc_up_mix_gemv_q8_0_q8_1, (dim + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
+        } else {
+            try self.launchDenseGemv(hc.up, self.d_hc_aq8, self.d_hc_a, self.d_hc_up, m, hc_c * dim, lr);
+            {
+                var u_a = self.d_hc_up; var f_a = self.d_hc_f; var x_a = self.d_x; var xq_a = self.d_xq8;
+                var d_a = dim; var h_a = hc_c;
+                var args = [_]?*anyopaque{ @ptrCast(&u_a), @ptrCast(&f_a), @ptrCast(&x_a), @ptrCast(&xq_a), @ptrCast(&d_a), @ptrCast(&h_a) };
+                try self.rt.launch(self.dk.hc_up_mix_q8_1, (dim + 255) / 256, m, 1, 256, 1, 1, 0, self.stream, &args);
+            }
         }
     }
 
@@ -1064,52 +1102,81 @@ pub const Qwen4Engine = struct {
         const dim = self.cfg.hidden_size;
         const ffn = self.cfg.expert_ffn_dim;
         {
-            var wr_a = lw.router_bf16; var ws_a = lw.shexp_gate_inp_bf16; var x_a = self.d_x;
+            var wr_a = lw.router_bf16; var x_a = self.d_x; var rl_a = self.d_hc_down;
+            var m_a = m; var o_a: u32 = self.cfg.n_expert; var i_a = dim;
+            var gargs = [_]?*anyopaque{ @ptrCast(&wr_a), @ptrCast(&x_a), @ptrCast(&rl_a), @ptrCast(&m_a), @ptrCast(&o_a), @ptrCast(&i_a) };
+            try self.rt.launch(self.dk.gemv_bf16_f32_wide, (self.cfg.n_expert + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &gargs);
+
+            var ws_a = lw.shexp_gate_inp_bf16;
             var ti_a = self.d_topk_idx; var tw_a = self.d_topk_w;
             var d_a = dim; var np_a: u32 = if (self.cfg.norm_topk_prob) 1 else 0;
-            var args = [_]?*anyopaque{ @ptrCast(&wr_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&tw_a), @ptrCast(&d_a), @ptrCast(&np_a) };
-            try self.rt.launch(self.dk.moe_router, 1, m, 1, 256, 1, 1, 0, self.stream, &args);
+            var args = [_]?*anyopaque{ @ptrCast(&rl_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&tw_a), @ptrCast(&d_a), @ptrCast(&np_a) };
+            try self.rt.launch(self.dk.moe_topk, 1, m, 1, 256, 1, 1, 0, self.stream, &args);
         }
-        const use_iq2_g = (lw.ffn_gate_exps.gtype == .IQ2_XXS or lw.ffn_gate_exps.gtype == .IQ2_XS or lw.ffn_gate_exps.gtype == .IQ2_S or lw.ffn_gate_exps.gtype == .Q2_K);
-        const fn_gu = if (use_iq2_g) self.dk.moe_gemv_iq2_q8_1 else self.dk.moe_gemv_q34_q8_1;
-        {
-            var we_a = lw.ffn_gate_exps.ptr; var ws_a = lw.ffn_gate_shexp.ptr; var x_a = self.d_xq8;
-            var ti_a = self.d_topk_idx; var y_a = self.d_moe_gate;
-            var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+        const can_fuse_gu = (lw.ffn_gate_exps.gtype == lw.ffn_up_exps.gtype and
+            lw.ffn_gate_shexp.gtype == lw.ffn_up_shexp.gtype and
+            (lw.ffn_gate_exps.gtype == .IQ3_S or lw.ffn_gate_exps.gtype == .IQ3_XXS) and
+            lw.ffn_gate_shexp.gtype == .Q5_K);
+        if (can_fuse_gu) {
+            var wge_a = lw.ffn_gate_exps.ptr; var wgs_a = lw.ffn_gate_shexp.ptr;
+            var wue_a = lw.ffn_up_exps.ptr; var wus_a = lw.ffn_up_shexp.ptr;
+            var x_a = self.d_xq8; var ti_a = self.d_topk_idx; var yq_a = self.d_moe_act_q8;
+            var f_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
             var ge_a: u32 = @intFromEnum(lw.ffn_gate_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_gate_shexp.gtype);
-            var xps_a: u32 = 0;
-            var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
-            try self.rt.launch(fn_gu, (ffn + 31) / 32, 9, m, 256, 1, 1, 0, self.stream, &args);
+            var args = [_]?*anyopaque{ @ptrCast(&wge_a), @ptrCast(&wgs_a), @ptrCast(&wue_a), @ptrCast(&wus_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&yq_a), @ptrCast(&f_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a) };
+            try self.rt.launch(self.dk.moe_gate_up_swiglu_q34_q8_1, (ffn + 31) / 32, 9, m, 256, 1, 1, 0, self.stream, &args);
+        } else {
+            const use_iq2_g = (lw.ffn_gate_exps.gtype == .IQ2_XXS or lw.ffn_gate_exps.gtype == .IQ2_XS or lw.ffn_gate_exps.gtype == .IQ2_S or lw.ffn_gate_exps.gtype == .Q2_K);
+            const fn_gu = if (use_iq2_g) self.dk.moe_gemv_iq2_q8_1 else self.dk.moe_gemv_q34_q8_1;
+            {
+                var we_a = lw.ffn_gate_exps.ptr; var ws_a = lw.ffn_gate_shexp.ptr; var x_a = self.d_xq8;
+                var ti_a = self.d_topk_idx; var y_a = self.d_moe_gate;
+                var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_gate_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_gate_shexp.gtype);
+                var xps_a: u32 = 0;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
+                try self.rt.launch(fn_gu, (ffn + 31) / 32, 9, m, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var we_a = lw.ffn_up_exps.ptr; var ws_a = lw.ffn_up_shexp.ptr; var x_a = self.d_xq8;
+                var ti_a = self.d_topk_idx; var y_a = self.d_moe_up;
+                var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_up_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_up_shexp.gtype);
+                var xps_a: u32 = 0;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
+                try self.rt.launch(fn_gu, (ffn + 31) / 32, 9, m, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var g_a = self.d_moe_gate; var u_a = self.d_moe_up; var q_a = self.d_moe_act_q8; var f_a = ffn;
+                var args = [_]?*anyopaque{ @ptrCast(&g_a), @ptrCast(&u_a), @ptrCast(&q_a), @ptrCast(&f_a) };
+                try self.rt.launch(self.dk.swiglu_q8_1, (ffn + 255) / 256, 9, m, 256, 1, 1, 0, self.stream, &args);
+            }
         }
-        {
-            var we_a = lw.ffn_up_exps.ptr; var ws_a = lw.ffn_up_shexp.ptr; var x_a = self.d_xq8;
-            var ti_a = self.d_topk_idx; var y_a = self.d_moe_up;
-            var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
-            var ge_a: u32 = @intFromEnum(lw.ffn_up_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_up_shexp.gtype);
-            var xps_a: u32 = 0;
-            var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
-            try self.rt.launch(fn_gu, (ffn + 31) / 32, 9, m, 256, 1, 1, 0, self.stream, &args);
-        }
-        {
-            var g_a = self.d_moe_gate; var u_a = self.d_moe_up; var q_a = self.d_moe_act_q8; var f_a = ffn;
-            var args = [_]?*anyopaque{ @ptrCast(&g_a), @ptrCast(&u_a), @ptrCast(&q_a), @ptrCast(&f_a) };
-            try self.rt.launch(self.dk.swiglu_q8_1, (ffn + 255) / 256, 9, m, 256, 1, 1, 0, self.stream, &args);
-        }
-        const use_iq2_d = (lw.ffn_down_exps.gtype == .IQ2_XXS or lw.ffn_down_exps.gtype == .IQ2_XS or lw.ffn_down_exps.gtype == .IQ2_S or lw.ffn_down_exps.gtype == .Q2_K);
-        const fn_dn = if (use_iq2_d) self.dk.moe_gemv_iq2_q8_1 else self.dk.moe_gemv_q34_q8_1;
-        {
+        const can_fuse_dn = ((lw.ffn_down_exps.gtype == .IQ3_S or lw.ffn_down_exps.gtype == .IQ3_XXS) and lw.ffn_down_shexp.gtype == .Q5_K);
+        if (can_fuse_dn) {
             var we_a = lw.ffn_down_exps.ptr; var ws_a = lw.ffn_down_shexp.ptr; var x_a = self.d_moe_act_q8;
-            var ti_a = self.d_topk_idx; var y_a = self.d_moe_down;
+            var ti_a = self.d_topk_idx; var tw_a = self.d_topk_w; var y_a = self.d_y;
             var o_a = dim; var i_a = ffn; var ne_a = self.cfg.n_expert;
             var ge_a: u32 = @intFromEnum(lw.ffn_down_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_down_shexp.gtype);
-            var xps_a: u32 = 1;
-            var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
-            try self.rt.launch(fn_dn, (dim + 31) / 32, 9, m, 256, 1, 1, 0, self.stream, &args);
-        }
-        {
-            var e_a = self.d_moe_down; var tw_a = self.d_topk_w; var y_a = self.d_y; var d_a = dim;
-            var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&tw_a), @ptrCast(&y_a), @ptrCast(&d_a) };
-            try self.rt.launch(self.dk.moe_reduce, (dim + 255) / 256, m, 1, 256, 1, 1, 0, self.stream, &args);
+            var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&tw_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a) };
+            try self.rt.launch(self.dk.moe_down_reduce_q34_q8_1, (dim + 15) / 16, m, 1, 256, 1, 1, 0, self.stream, &args);
+        } else {
+            const use_iq2_d = (lw.ffn_down_exps.gtype == .IQ2_XXS or lw.ffn_down_exps.gtype == .IQ2_XS or lw.ffn_down_exps.gtype == .IQ2_S or lw.ffn_down_exps.gtype == .Q2_K);
+            const fn_dn = if (use_iq2_d) self.dk.moe_gemv_iq2_q8_1 else self.dk.moe_gemv_q34_q8_1;
+            {
+                var we_a = lw.ffn_down_exps.ptr; var ws_a = lw.ffn_down_shexp.ptr; var x_a = self.d_moe_act_q8;
+                var ti_a = self.d_topk_idx; var y_a = self.d_moe_down;
+                var o_a = dim; var i_a = ffn; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_down_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_down_shexp.gtype);
+                var xps_a: u32 = 1;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
+                try self.rt.launch(fn_dn, (dim + 31) / 32, 9, m, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var e_a = self.d_moe_down; var tw_a = self.d_topk_w; var y_a = self.d_y; var d_a = dim;
+                var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&tw_a), @ptrCast(&y_a), @ptrCast(&d_a) };
+                try self.rt.launch(self.dk.moe_reduce, (dim + 255) / 256, m, 1, 256, 1, 1, 0, self.stream, &args);
+            }
         }
     }
 
@@ -1170,7 +1237,7 @@ pub const Qwen4Engine = struct {
                     var sm0_a: ?*anyopaque = if (m == 2) self.gdn_states_snap[gdn_i] else null;
                     var o_a = self.d_attn_o; var m_a = m; var st_a: u32 = 12288;
                     var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&ba_a), @ptrCast(&sa_a), @ptrCast(&dt_a), @ptrCast(&s_a), @ptrCast(&sm0_a), @ptrCast(&o_a), @ptrCast(&m_a), @ptrCast(&st_a) };
-                    try self.rt.launch(self.dk.gdn_recurrence_decode, 32, 4, 1, 64, 1, 1, 0, self.stream, &args);
+                    try self.rt.launch(self.dk.gdn_recurrence_decode, 32, 8, 1, 64, 1, 1, 0, self.stream, &args);
                 }
                 {
                     var o_a = self.d_attn_o; var q_a = self.d_qkvz; var wn_a = lw.gdn_ssm_norm;
@@ -1352,33 +1419,69 @@ pub const Qwen4Engine = struct {
         self.h_stage.pos = mtp_pos;
         try hip.check(self.rt.hipMemcpyAsync(self.d_tok_ids, &self.h_stage.tok_ids, 4, hip.hipMemcpyHostToDevice, self.stream));
         try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
-        {
-            var e_a = self.tok_embd.ptr; var t_a = self.d_tok_ids; var r_a = self.d_x;
-            var d_a = dim; var h_a: u32 = 1; var g_a: u32 = @intFromEnum(self.tok_embd.gtype);
-            var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&t_a), @ptrCast(&r_a), @ptrCast(&d_a), @ptrCast(&h_a), @ptrCast(&g_a) };
-            try self.rt.launch(self.dk.embed_init_hc, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
-        }
-        {
-            var e_a = self.d_x; var rf_a = h_ptr; var we_a = self.mtp.enorm; var wh_a = self.mtp.hnorm;
-            var eo_a = self.d_mtp_eh; var eq_a = self.d_mtp_eh_q8; var d_a = dim; var eps_a = self.cfg.rms_norm_eps; var z_a = zc;
-            var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&rf_a), @ptrCast(&we_a), @ptrCast(&wh_a), @ptrCast(&eo_a), @ptrCast(&eq_a), @ptrCast(&d_a), @ptrCast(&eps_a), @ptrCast(&z_a) };
-            try self.rt.launch(self.dk.mtp_eh_concat_q8_1, 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
-        }
-        try self.launchDenseGemv(self.mtp.eh_proj, self.d_mtp_eh_q8, self.d_mtp_eh, self.d_mtp_R, 4, dim, 2 * dim);
-        self.d_R = self.d_mtp_R;
-        const lw = &self.mtp.layer;
-        try self.launchHcPre(lw.hc_attn, 1);
-        try self.launchDenseGemv(lw.qsa_wq, self.d_xq8, self.d_x, self.d_qkvz, 1, 8192, dim);
-        try self.launchDenseGemv(lw.qsa_wk, self.d_xq8, self.d_x, self.d_qsa_k, 1, 512, dim);
-        try self.launchDenseGemv(lw.qsa_wv, self.d_xq8, self.d_x, self.d_qsa_v, 1, 512, dim);
-        {
-            var qi_a = self.d_qkvz; var ki_a = self.d_qsa_k; var vi_a = self.d_qsa_v;
-            var qn_a = lw.qsa_q_norm; var kn_a = lw.qsa_k_norm;
-            var qo_a = self.d_qsa_q; var go_a = self.d_qsa_gate;
-            var kc_a = self.mtp_k_cache; var vc_a = self.mtp_v_cache;
-            var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
-            var args = [_]?*anyopaque{ @ptrCast(&qi_a), @ptrCast(&ki_a), @ptrCast(&vi_a), @ptrCast(&qn_a), @ptrCast(&kn_a), @ptrCast(&qo_a), @ptrCast(&go_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
-            try self.rt.launch(self.dk.qsa_qkv_rope_store_q4_0, 18, 1, 1, 64, 1, 1, 0, self.stream, &args);
+        if (h_ptr == saved_R) {
+            if (self.mtp_kv_graph_exec == null) {
+                try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
+                {
+                    var e_a = self.tok_embd.ptr; var t_a = self.d_tok_ids; var r_a = self.d_x;
+                    var d_a = dim; var h_a: u32 = 1; var g_a: u32 = @intFromEnum(self.tok_embd.gtype);
+                    var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&t_a), @ptrCast(&r_a), @ptrCast(&d_a), @ptrCast(&h_a), @ptrCast(&g_a) };
+                    try self.rt.launch(self.dk.embed_init_hc, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                {
+                    var e_a = self.d_x; var rf_a = saved_R; var we_a = self.mtp.enorm; var wh_a = self.mtp.hnorm;
+                    var eo_a = self.d_mtp_eh; var eq_a = self.d_mtp_eh_q8; var d_a = dim; var eps_a = self.cfg.rms_norm_eps; var z_a = zc;
+                    var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&rf_a), @ptrCast(&we_a), @ptrCast(&wh_a), @ptrCast(&eo_a), @ptrCast(&eq_a), @ptrCast(&d_a), @ptrCast(&eps_a), @ptrCast(&z_a) };
+                    try self.rt.launch(self.dk.mtp_eh_concat_q8_1, 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                try self.launchDenseGemv(self.mtp.eh_proj, self.d_mtp_eh_q8, self.d_mtp_eh, self.d_mtp_R, 4, dim, 2 * dim);
+                self.d_R = self.d_mtp_R;
+                const lw = &self.mtp.layer;
+                try self.launchHcPre(lw.hc_attn, 1);
+                try self.launchDenseGemv(lw.qsa_wk, self.d_xq8, self.d_x, self.d_qsa_k, 1, 512, dim);
+                try self.launchDenseGemv(lw.qsa_wv, self.d_xq8, self.d_x, self.d_qsa_v, 1, 512, dim);
+                {
+                    var qi_a = self.d_qkvz; var ki_a = self.d_qsa_k; var vi_a = self.d_qsa_v;
+                    var qn_a = lw.qsa_q_norm; var kn_a = lw.qsa_k_norm;
+                    var qo_a = self.d_qsa_q; var go_a = self.d_qsa_gate;
+                    var kc_a = self.mtp_k_cache; var vc_a = self.mtp_v_cache;
+                    var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
+                    var args = [_]?*anyopaque{ @ptrCast(&qi_a), @ptrCast(&ki_a), @ptrCast(&vi_a), @ptrCast(&qn_a), @ptrCast(&kn_a), @ptrCast(&qo_a), @ptrCast(&go_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
+                    try self.rt.launch(self.dk.qsa_qkv_rope_store_q4_0, 18, 1, 1, 64, 1, 1, 0, self.stream, &args);
+                }
+                try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.mtp_kv_graph));
+                try hip.check(self.rt.hipGraphInstantiate(&self.mtp_kv_graph_exec, self.mtp_kv_graph, null, null, 0));
+                self.d_R = saved_R;
+            }
+            try hip.check(self.rt.hipGraphLaunch(self.mtp_kv_graph_exec, self.stream));
+        } else {
+            {
+                var e_a = self.tok_embd.ptr; var t_a = self.d_tok_ids; var r_a = self.d_x;
+                var d_a = dim; var h_a: u32 = 1; var g_a: u32 = @intFromEnum(self.tok_embd.gtype);
+                var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&t_a), @ptrCast(&r_a), @ptrCast(&d_a), @ptrCast(&h_a), @ptrCast(&g_a) };
+                try self.rt.launch(self.dk.embed_init_hc, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var e_a = self.d_x; var rf_a = h_ptr; var we_a = self.mtp.enorm; var wh_a = self.mtp.hnorm;
+                var eo_a = self.d_mtp_eh; var eq_a = self.d_mtp_eh_q8; var d_a = dim; var eps_a = self.cfg.rms_norm_eps; var z_a = zc;
+                var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&rf_a), @ptrCast(&we_a), @ptrCast(&wh_a), @ptrCast(&eo_a), @ptrCast(&eq_a), @ptrCast(&d_a), @ptrCast(&eps_a), @ptrCast(&z_a) };
+                try self.rt.launch(self.dk.mtp_eh_concat_q8_1, 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            try self.launchDenseGemv(self.mtp.eh_proj, self.d_mtp_eh_q8, self.d_mtp_eh, self.d_mtp_R, 4, dim, 2 * dim);
+            self.d_R = self.d_mtp_R;
+            const lw = &self.mtp.layer;
+            try self.launchHcPre(lw.hc_attn, 1);
+            try self.launchDenseGemv(lw.qsa_wk, self.d_xq8, self.d_x, self.d_qsa_k, 1, 512, dim);
+            try self.launchDenseGemv(lw.qsa_wv, self.d_xq8, self.d_x, self.d_qsa_v, 1, 512, dim);
+            {
+                var qi_a = self.d_qkvz; var ki_a = self.d_qsa_k; var vi_a = self.d_qsa_v;
+                var qn_a = lw.qsa_q_norm; var kn_a = lw.qsa_k_norm;
+                var qo_a = self.d_qsa_q; var go_a = self.d_qsa_gate;
+                var kc_a = self.mtp_k_cache; var vc_a = self.mtp_v_cache;
+                var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
+                var args = [_]?*anyopaque{ @ptrCast(&qi_a), @ptrCast(&ki_a), @ptrCast(&vi_a), @ptrCast(&qn_a), @ptrCast(&kn_a), @ptrCast(&qo_a), @ptrCast(&go_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
+                try self.rt.launch(self.dk.qsa_qkv_rope_store_q4_0, 18, 1, 1, 64, 1, 1, 0, self.stream, &args);
+            }
         }
         self.h_stage.pos = self.pos;
         try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
@@ -1386,24 +1489,29 @@ pub const Qwen4Engine = struct {
 
     fn launchPrefillGemm(self: *Qwen4Engine, w: WeightBuf, x_f32: ?*anyopaque, y_f32: ?*anyopaque, clen: u32, out_dim: u32, in_dim: u32) !void {
         const pk = self.pk orelse return error.PrefillNotInitialized;
-        // 1. Cast activation x_f32 [clen, in_dim] -> a_f16
+        // 1. Cast activation x_f32 [clen, in_dim] -> a_f16 (4 elems/thread)
         {
             var s_a = x_f32; var d_a = self.ps.a_f16; var n_a: u32 = clen * in_dim;
             var args = [_]?*anyopaque{ @ptrCast(&s_a), @ptrCast(&d_a), @ptrCast(&n_a) };
-            try self.rt.launch(pk.f32_to_f16, (n_a + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            try self.rt.launch(pk.f32_to_f16, ((n_a + 3) / 4 + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
-        // 2. Dequantize SoA weight [out_dim, in_dim] -> w_f16
+        // 2. Dequantize SoA weight [out_dim, in_dim] -> w_f16 (8 elems/thread, 16B coalesced writes)
         {
             var w_a = w.ptr; var d_a = self.ps.w_f16; var o_a = out_dim; var i_a = in_dim; var g_a: u32 = @intFromEnum(w.gtype);
             var args = [_]?*anyopaque{ @ptrCast(&w_a), @ptrCast(&d_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&g_a) };
-            try self.rt.launch(pk.dequant_soa_to_f16, (in_dim + 255) / 256, out_dim, 1, 256, 1, 1, 0, self.stream, &args);
+            const n_grp8: u32 = @intCast((@as(u64, out_dim) * (in_dim >> 3) + 255) / 256);
+            try self.rt.launch(pk.dequant_soa_to_f16, n_grp8, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
         // 3. Wave32 FP16 WMMA GEMM: C[clen, out_dim] = A[clen, in_dim] @ B[out_dim, in_dim]^T
         {
             var a_a = self.ps.a_f16; var b_a = self.ps.w_f16; var c_a = y_f32;
             var m_a = clen; var n_a = out_dim; var k_a = in_dim;
             var args = [_]?*anyopaque{ @ptrCast(&a_a), @ptrCast(&b_a), @ptrCast(&c_a), @ptrCast(&m_a), @ptrCast(&n_a), @ptrCast(&k_a) };
-            try self.rt.launch(pk.gemm_f16_wmma, (out_dim + 63) / 64, (clen + 63) / 64, 1, 128, 1, 1, 0, self.stream, &args);
+            if (out_dim <= 512) {
+                try self.rt.launch(pk.gemm_f16_wmma_sm, (out_dim + 31) / 32, (clen + 31) / 32, 1, 128, 1, 1, 0, self.stream, &args);
+            } else {
+                try self.rt.launch(pk.gemm_f16_wmma, (out_dim + 63) / 64, (clen + 63) / 64, 1, 128, 1, 1, 0, self.stream, &args);
+            }
         }
     }
 
@@ -1446,14 +1554,87 @@ pub const Qwen4Engine = struct {
         const dim = self.cfg.hidden_size;
         const ffn = self.cfg.expert_ffn_dim;
         {
-            var wr_a = lw.router_bf16; var ws_a = lw.shexp_gate_inp_bf16; var x_a = self.ps.x;
+            const w_rt = WeightBuf{ .ptr = lw.router_bf16, .gtype = .BF16, .rows = self.cfg.n_expert, .cols = dim };
+            try self.launchPrefillGemm(w_rt, self.ps.x, self.ps.hc_down, clen, self.cfg.n_expert, dim);
+            var rl_a = self.ps.hc_down; var ws_a = lw.shexp_gate_inp_bf16; var x_a = self.ps.x;
             var ti_a = self.ps.topk_idx; var tw_a = self.ps.topk_w;
             var d_a = dim; var np_a: u32 = if (self.cfg.norm_topk_prob) 1 else 0;
-            var args = [_]?*anyopaque{ @ptrCast(&wr_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&tw_a), @ptrCast(&d_a), @ptrCast(&np_a) };
-            try self.rt.launch(self.dk.moe_router, 1, clen, 1, 256, 1, 1, 0, self.stream, &args);
+            var args = [_]?*anyopaque{ @ptrCast(&rl_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&tw_a), @ptrCast(&d_a), @ptrCast(&np_a) };
+            try self.rt.launch(self.dk.moe_topk, 1, clen, 1, 256, 1, 1, 0, self.stream, &args);
         }
+        const use_wmma_iq3 = (lw.ffn_gate_exps.gtype == .IQ3_S or lw.ffn_gate_exps.gtype == .IQ3_XXS) and self.pk != null;
         const use_iq2_g = (lw.ffn_gate_exps.gtype == .IQ2_XXS or lw.ffn_gate_exps.gtype == .IQ2_XS or lw.ffn_gate_exps.gtype == .IQ2_S or lw.ffn_gate_exps.gtype == .Q2_K);
-        if (!use_iq2_g) {
+        if (use_wmma_iq3) {
+            const pk = self.pk.?;
+            // 1. Bucket all clen*8 (tok, slot) pairs by expert_id [0..255] on GPU
+            {
+                var ti_a = self.ps.topk_idx; var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt;
+                var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot; var t_a = clen;
+                var args = [_]?*anyopaque{ @ptrCast(&ti_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&t_a) };
+                try self.rt.launch(self.dk.moe_group_sort, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            // 2. Cast x_f32 [clen, dim] -> a_f16 ONCE, then Wave32 FP16 WMMA grouped gate & up!
+            {
+                var s_a = self.ps.x; var d_a = self.ps.a_f16; var n_a: u32 = clen * dim;
+                var args = [_]?*anyopaque{ @ptrCast(&s_a), @ptrCast(&d_a), @ptrCast(&n_a) };
+                try self.rt.launch(pk.f32_to_f16, ((n_a + 3) / 4 + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var we_a = lw.ffn_gate_exps.ptr; var a_a = self.ps.a_f16;
+                var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt; var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot;
+                var y_a = self.ps.moe_gate; var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_gate_exps.gtype); var xps_a: u32 = 0;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&a_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&xps_a) };
+                try self.rt.launch(pk.moe_grouped_iq3_wmma, (ffn + 63) / 64, 256, 1, 128, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var we_a = lw.ffn_up_exps.ptr; var a_a = self.ps.a_f16;
+                var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt; var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot;
+                var y_a = self.ps.moe_up; var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_up_exps.gtype); var xps_a: u32 = 0;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&a_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&xps_a) };
+                try self.rt.launch(pk.moe_grouped_iq3_wmma, (ffn + 63) / 64, 256, 1, 128, 1, 1, 0, self.stream, &args);
+            }
+            // 3. Shared expert gate & up via Wave32 WMMA -> scatter into slot 8
+            try self.launchPrefillGemm(lw.ffn_gate_shexp, self.ps.x, self.ps.shexp_tmp, clen, ffn, dim);
+            {
+                var s_a = self.ps.shexp_tmp; var y_a = self.ps.moe_gate; var o_a = ffn;
+                var args = [_]?*anyopaque{ @ptrCast(&s_a), @ptrCast(&y_a), @ptrCast(&o_a) };
+                try self.rt.launch(self.dk.scatter_shexp, (ffn + 255) / 256, clen, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            try self.launchPrefillGemm(lw.ffn_up_shexp, self.ps.x, self.ps.shexp_tmp, clen, ffn, dim);
+            {
+                var s_a = self.ps.shexp_tmp; var y_a = self.ps.moe_up; var o_a = ffn;
+                var args = [_]?*anyopaque{ @ptrCast(&s_a), @ptrCast(&y_a), @ptrCast(&o_a) };
+                try self.rt.launch(self.dk.scatter_shexp, (ffn + 255) / 256, clen, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            // 4. Fused SwiGLU -> FP16 [clen, 9, ffn] into ps.a_f16 + FP32 SwiGLU for WMMA shared down
+            {
+                var g_a = self.ps.moe_gate; var u_a = self.ps.moe_up; var d_a = self.ps.a_f16; var n_a: u32 = clen * 9 * ffn;
+                var args = [_]?*anyopaque{ @ptrCast(&g_a), @ptrCast(&u_a), @ptrCast(&d_a), @ptrCast(&n_a) };
+                try self.rt.launch(pk.swiglu_to_f16, (n_a + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var g_a = self.ps.moe_gate; var u_a = self.ps.moe_up; var o_a = self.ps.shexp_tmp; var f_a = ffn;
+                var args = [_]?*anyopaque{ @ptrCast(&g_a), @ptrCast(&u_a), @ptrCast(&o_a), @ptrCast(&f_a) };
+                try self.rt.launch(self.dk.shexp_swiglu, (ffn + 255) / 256, clen, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            // 5. Wave32 FP16 WMMA grouped routed down (reads ps.a_f16 BEFORE shared down overwrites ps.a_f16!)
+            {
+                var we_a = lw.ffn_down_exps.ptr; var a_a = self.ps.a_f16;
+                var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt; var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot;
+                var y_a = self.ps.moe_down; var o_a = dim; var i_a = ffn; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_down_exps.gtype); var xps_a: u32 = 1;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&a_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&xps_a) };
+                try self.rt.launch(pk.moe_grouped_iq3_wmma, (dim + 63) / 64, 256, 1, 128, 1, 1, 0, self.stream, &args);
+            }
+            try self.launchPrefillGemm(lw.ffn_down_shexp, self.ps.shexp_tmp, self.ps.y, clen, dim, ffn);
+            {
+                var s_a = self.ps.y; var y_a = self.ps.moe_down; var o_a = dim;
+                var args = [_]?*anyopaque{ @ptrCast(&s_a), @ptrCast(&y_a), @ptrCast(&o_a) };
+                try self.rt.launch(self.dk.scatter_shexp, (dim + 255) / 256, clen, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+        } else if (!use_iq2_g) {
             // 1. Bucket all clen*8 (tok, slot) pairs by expert_id [0..255] on GPU
             {
                 var ti_a = self.ps.topk_idx; var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt;
@@ -1616,7 +1797,7 @@ pub const Qwen4Engine = struct {
                     var q_a = self.ps.qkvz; var ba_a = self.ps.ba; var sa_a = lw.gdn_ssm_a_neg; var dt_a = lw.gdn_dt_bias;
                     var s_a = self.gdn_states[gdn_i]; var o_a = self.ps.attn_o; var t_a = clen; var st_a: u32 = 12288;
                     var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&ba_a), @ptrCast(&sa_a), @ptrCast(&dt_a), @ptrCast(&s_a), @ptrCast(&o_a), @ptrCast(&t_a), @ptrCast(&st_a) };
-                    try self.rt.launch(pk.gdn_wy_chunk64_wmma, 32, 1, 1, 128, 1, 1, 0, self.stream, &args);
+                    try self.rt.launch(pk.gdn_wy_chunk64_wmma, 32, 4, 1, 128, 1, 1, 0, self.stream, &args);
                 }
                 {
                     var o_a = self.ps.attn_o; var q_a = self.ps.qkvz; var wn_a = lw.gdn_ssm_norm;
@@ -1656,7 +1837,7 @@ pub const Qwen4Engine = struct {
                     var qp_a = self.d_pos; var tq_a = clen; var ns_a: u32 = 0; var cap_a = self.full_ctx_cap;
                     var qks_a = qk_scale; var kv_a: u32 = if (self.kv_kvarn) 1 else 0;
                     var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&g_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&sb_a), @ptrCast(&o_a), @ptrCast(&qp_a), @ptrCast(&tq_a), @ptrCast(&ns_a), @ptrCast(&cap_a), @ptrCast(&qks_a), @ptrCast(&kv_a) };
-                    try self.rt.launch(pk.qsa_block_sparse_wmma, (clen + 15) / 16, 2, 1, 256, 1, 1, 0, self.stream, &args);
+                    try self.rt.launch(pk.qsa_block_sparse_wmma, (clen + 15) / 16, 2, 4, 256, 1, 1, 0, self.stream, &args);
                 }
                 try self.launchPrefillGemm(lw.qsa_wo, self.ps.attn_o, self.ps.y, clen, dim, 4096);
                 qsa_i += 1;
@@ -1686,10 +1867,10 @@ pub const Qwen4Engine = struct {
             try hip.check(self.rt.hipMemcpyAsync(self.d_ple_staged, &self.h_stage.ple_rows, ple_bytes, hip.hipMemcpyHostToDevice, self.stream));
         }
 
-        if (clen == 128) {
+        if (clen == 256) {
             if (self.prefill_graph_exec_wmma_128 == null) {
                 try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
-                try self.buildPrefillWmmaGraphBody(128);
+                try self.buildPrefillWmmaGraphBody(256);
                 try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.prefill_graph_wmma_128));
                 try hip.check(self.rt.hipGraphInstantiate(&self.prefill_graph_exec_wmma_128, self.prefill_graph_wmma_128, null, null, 0));
             }
@@ -1714,7 +1895,7 @@ pub const Qwen4Engine = struct {
         if (!self.mtp.enabled) {
             if (self.pk != null and self.ps.ready) {
                 while (i + 16 < tokens.len) {
-                    const clen = @min(@as(usize, 128), tokens.len - 1 - i);
+                    const clen = @min(@as(usize, 256), tokens.len - 1 - i);
                     try self.prefillChunkWmma(tokens[i .. i + clen]);
                     i += clen;
                 }
@@ -1836,66 +2017,74 @@ pub const Qwen4Engine = struct {
             self.h_stage.pos = mtp_base_pos + @as(u32, @intCast(step));
             try hip.check(self.rt.hipMemcpyAsync(self.d_tok_ids, &self.h_stage.tok_ids, 4, hip.hipMemcpyHostToDevice, self.stream));
             try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
-            // Embed cur_tok into d_x (1 stream)
-            {
-                var e_a = self.tok_embd.ptr; var t_a = self.d_tok_ids; var r_a = self.d_x;
-                var d_a = dim; var h_a: u32 = 1; var g_a: u32 = @intFromEnum(self.tok_embd.gtype);
-                var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&t_a), @ptrCast(&r_a), @ptrCast(&d_a), @ptrCast(&h_a), @ptrCast(&g_a) };
-                try self.rt.launch(self.dk.embed_init_hc, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
-            }
-            // Concat [RMSNorm(emb, enorm); RMSNorm_8192(h_in, hnorm)] -> eh_proj -> d_mtp_R
-            {
-                var e_a = self.d_x; var rf_a = h_in; var we_a = self.mtp.enorm; var wh_a = self.mtp.hnorm;
-                var eo_a = self.d_mtp_eh; var eq_a = self.d_mtp_eh_q8; var d_a = dim; var eps_a = self.cfg.rms_norm_eps; var z_a = zc;
-                var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&rf_a), @ptrCast(&we_a), @ptrCast(&wh_a), @ptrCast(&eo_a), @ptrCast(&eq_a), @ptrCast(&d_a), @ptrCast(&eps_a), @ptrCast(&z_a) };
-                try self.rt.launch(self.dk.mtp_eh_concat_q8_1, 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
-            }
-            try self.launchDenseGemv(self.mtp.eh_proj, self.d_mtp_eh_q8, self.d_mtp_eh, self.d_mtp_R, 4, dim, 2 * dim);
+            const gidx: usize = if (step == 0) 0 else 1;
+            if (self.mtp_draft_graph_execs[gidx] == null) {
+                try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
+                // Embed cur_tok into d_x (1 stream)
+                {
+                    var e_a = self.tok_embd.ptr; var t_a = self.d_tok_ids; var r_a = self.d_x;
+                    var d_a = dim; var h_a: u32 = 1; var g_a: u32 = @intFromEnum(self.tok_embd.gtype);
+                    var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&t_a), @ptrCast(&r_a), @ptrCast(&d_a), @ptrCast(&h_a), @ptrCast(&g_a) };
+                    try self.rt.launch(self.dk.embed_init_hc, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                // Concat [RMSNorm(emb, enorm); RMSNorm_8192(h_in, hnorm)] -> eh_proj -> d_mtp_R
+                {
+                    var e_a = self.d_x; var rf_a = h_in; var we_a = self.mtp.enorm; var wh_a = self.mtp.hnorm;
+                    var eo_a = self.d_mtp_eh; var eq_a = self.d_mtp_eh_q8; var d_a = dim; var eps_a = self.cfg.rms_norm_eps; var z_a = zc;
+                    var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&rf_a), @ptrCast(&we_a), @ptrCast(&wh_a), @ptrCast(&eo_a), @ptrCast(&eq_a), @ptrCast(&d_a), @ptrCast(&eps_a), @ptrCast(&z_a) };
+                    try self.rt.launch(self.dk.mtp_eh_concat_q8_1, 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                try self.launchDenseGemv(self.mtp.eh_proj, self.d_mtp_eh_q8, self.d_mtp_eh, self.d_mtp_R, 4, dim, 2 * dim);
 
-            // Run 1-layer blk.40 (dense QSA, no indexer) + MoE + nextn.hc_head -> shared output.weight
-            self.d_R = self.d_mtp_R;
+                // Run 1-layer blk.40 (dense QSA, no indexer) + MoE + nextn.hc_head -> shared output.weight
+                self.d_R = self.d_mtp_R;
 
-            const lw = &self.mtp.layer;
-            try self.launchHcPre(lw.hc_attn, 1);
-            try self.launchDenseGemv(lw.qsa_wq, self.d_xq8, self.d_x, self.d_qkvz, 1, 8192, dim);
-            try self.launchDenseGemv(lw.qsa_wk, self.d_xq8, self.d_x, self.d_qsa_k, 1, 512, dim);
-            try self.launchDenseGemv(lw.qsa_wv, self.d_xq8, self.d_x, self.d_qsa_v, 1, 512, dim);
-            {
-                var qi_a = self.d_qkvz; var ki_a = self.d_qsa_k; var vi_a = self.d_qsa_v;
-                var qn_a = lw.qsa_q_norm; var kn_a = lw.qsa_k_norm;
-                var qo_a = self.d_qsa_q; var go_a = self.d_qsa_gate;
-                var kc_a = self.mtp_k_cache; var vc_a = self.mtp_v_cache;
-                var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
-                var args = [_]?*anyopaque{ @ptrCast(&qi_a), @ptrCast(&ki_a), @ptrCast(&vi_a), @ptrCast(&qn_a), @ptrCast(&kn_a), @ptrCast(&qo_a), @ptrCast(&go_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
-                try self.rt.launch(self.dk.qsa_qkv_rope_store_q4_0, 18, 1, 1, 64, 1, 1, 0, self.stream, &args);
+                const lw = &self.mtp.layer;
+                try self.launchHcPre(lw.hc_attn, 1);
+                try self.launchDenseGemv(lw.qsa_wq, self.d_xq8, self.d_x, self.d_qkvz, 1, 8192, dim);
+                try self.launchDenseGemv(lw.qsa_wk, self.d_xq8, self.d_x, self.d_qsa_k, 1, 512, dim);
+                try self.launchDenseGemv(lw.qsa_wv, self.d_xq8, self.d_x, self.d_qsa_v, 1, 512, dim);
+                {
+                    var qi_a = self.d_qkvz; var ki_a = self.d_qsa_k; var vi_a = self.d_qsa_v;
+                    var qn_a = lw.qsa_q_norm; var kn_a = lw.qsa_k_norm;
+                    var qo_a = self.d_qsa_q; var go_a = self.d_qsa_gate;
+                    var kc_a = self.mtp_k_cache; var vc_a = self.mtp_v_cache;
+                    var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
+                    var args = [_]?*anyopaque{ @ptrCast(&qi_a), @ptrCast(&ki_a), @ptrCast(&vi_a), @ptrCast(&qn_a), @ptrCast(&kn_a), @ptrCast(&qo_a), @ptrCast(&go_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
+                    try self.rt.launch(self.dk.qsa_qkv_rope_store_q4_0, 18, 1, 1, 64, 1, 1, 0, self.stream, &args);
+                }
+                {
+                    const qk_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
+                    var q_a = self.d_qsa_q; var kc_a = self.mtp_k_cache; var vc_a = self.mtp_v_cache;
+                    var sb_a: ?*anyopaque = null; var scnt_a: ?*anyopaque = null;
+                    var po_a = self.d_qsa_part_o; var pm_a = self.d_qsa_part_m; var pl_a = self.d_qsa_part_l;
+                    var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var ns_a: u32 = 16; var qks_a = qk_scale;
+                    var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&sb_a), @ptrCast(&scnt_a), @ptrCast(&po_a), @ptrCast(&pm_a), @ptrCast(&pl_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&ns_a), @ptrCast(&qks_a) };
+                    try self.rt.launch(self.dk.qsa_sparse_flashdecode_q4_0, 2, 16, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                {
+                    var po_a = self.d_qsa_part_o; var pm_a = self.d_qsa_part_m; var pl_a = self.d_qsa_part_l;
+                    var g_a = self.d_qsa_gate; var yo_a = self.d_attn_o; var yq_a = self.d_attn_oq8; var ns_a: u32 = 16;
+                    var args = [_]?*anyopaque{ @ptrCast(&po_a), @ptrCast(&pm_a), @ptrCast(&pl_a), @ptrCast(&g_a), @ptrCast(&yo_a), @ptrCast(&yq_a), @ptrCast(&ns_a) };
+                    try self.rt.launch(self.dk.qsa_sparse_combine_q8_1, 16, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                try self.launchDenseGemv(lw.qsa_wo, self.d_attn_oq8, self.d_attn_o, self.d_y, 1, dim, 4096);
+                try self.launchHcPost(1);
+                try self.launchHcPre(lw.hc_ffn, 1);
+                try self.launchMoeBlock(lw, 1);
+                try self.launchHcPost(1);
+                try self.launchHcPre(self.mtp.hc_head, 1);
+                try self.launchDenseGemv(self.output, self.d_xq8, self.d_x, self.d_logits, 1, lm_rows, dim);
+                {
+                    var l_a = self.d_logits; var o_a = self.d_out_ids; var v_a = lm_rows;
+                    var args = [_]?*anyopaque{ @ptrCast(&l_a), @ptrCast(&o_a), @ptrCast(&v_a) };
+                    try self.rt.launch(self.dk.argmax, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.mtp_draft_graphs[gidx]));
+                try hip.check(self.rt.hipGraphInstantiate(&self.mtp_draft_graph_execs[gidx], self.mtp_draft_graphs[gidx], null, null, 0));
+                self.d_R = saved_R;
             }
-            {
-                const qk_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
-                var q_a = self.d_qsa_q; var kc_a = self.mtp_k_cache; var vc_a = self.mtp_v_cache;
-                var sb_a: ?*anyopaque = null; var scnt_a: ?*anyopaque = null;
-                var po_a = self.d_qsa_part_o; var pm_a = self.d_qsa_part_m; var pl_a = self.d_qsa_part_l;
-                var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var ns_a: u32 = 16; var qks_a = qk_scale;
-                var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&sb_a), @ptrCast(&scnt_a), @ptrCast(&po_a), @ptrCast(&pm_a), @ptrCast(&pl_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&ns_a), @ptrCast(&qks_a) };
-                try self.rt.launch(self.dk.qsa_sparse_flashdecode_q4_0, 2, 16, 1, 256, 1, 1, 0, self.stream, &args);
-            }
-            {
-                var po_a = self.d_qsa_part_o; var pm_a = self.d_qsa_part_m; var pl_a = self.d_qsa_part_l;
-                var g_a = self.d_qsa_gate; var yo_a = self.d_attn_o; var yq_a = self.d_attn_oq8; var ns_a: u32 = 16;
-                var args = [_]?*anyopaque{ @ptrCast(&po_a), @ptrCast(&pm_a), @ptrCast(&pl_a), @ptrCast(&g_a), @ptrCast(&yo_a), @ptrCast(&yq_a), @ptrCast(&ns_a) };
-                try self.rt.launch(self.dk.qsa_sparse_combine_q8_1, 16, 1, 1, 256, 1, 1, 0, self.stream, &args);
-            }
-            try self.launchDenseGemv(lw.qsa_wo, self.d_attn_oq8, self.d_attn_o, self.d_y, 1, dim, 4096);
-            try self.launchHcPost(1);
-            try self.launchHcPre(lw.hc_ffn, 1);
-            try self.launchMoeBlock(lw, 1);
-            try self.launchHcPost(1);
-            try self.launchHcPre(self.mtp.hc_head, 1);
-            try self.launchDenseGemv(self.output, self.d_xq8, self.d_x, self.d_logits, 1, lm_rows, dim);
-            {
-                var l_a = self.d_logits; var o_a = self.d_out_ids; var v_a = lm_rows;
-                var args = [_]?*anyopaque{ @ptrCast(&l_a), @ptrCast(&o_a), @ptrCast(&v_a) };
-                try self.rt.launch(self.dk.argmax, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
-            }
+            try hip.check(self.rt.hipGraphLaunch(self.mtp_draft_graph_execs[gidx], self.stream));
             try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.out_ids, self.d_out_ids, 4, hip.hipMemcpyDeviceToHost, self.stream));
             try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
             cur_tok = self.h_stage.out_ids[0];
@@ -2008,5 +2197,299 @@ pub const Qwen4Engine = struct {
         }
 
         return .{ .n_accept = n_accept, .bonus_tok = bonus_tok };
+    }
+
+    fn syncMs(self: *Qwen4Engine, t0: u64) !f64 {
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        const now: u64 = @intCast(@as(i128, ts.sec) * 1_000_000_000 + ts.nsec);
+        return @as(f64, @floatFromInt(now - t0)) / 1e6;
+    }
+
+    fn clockNs() u64 {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        return @intCast(@as(i128, ts.sec) * 1_000_000_000 + ts.nsec);
+    }
+
+    /// Profile per-component GPU times of 1 c1 decode token (averaged over 5 runs).
+    pub fn profileDecodeBreakdown(self: *Qwen4Engine) !void {
+        const dim = self.cfg.hidden_size;
+        const zc: u32 = if (self.zero_centered_norm) 1 else 0;
+        var t_hc: f64 = 0;
+        var t_gdn_proj: f64 = 0;
+        var t_gdn_rec: f64 = 0;
+        var t_qsa_proj: f64 = 0;
+        var t_qsa_attn: f64 = 0;
+        var t_moe_rt: f64 = 0;
+        var t_moe_exps: f64 = 0;
+        var t_lm: f64 = 0;
+        const reps: usize = 5;
+        for (0..reps) |_| {
+            var gdn_i: usize = 0;
+            var qsa_i: usize = 0;
+            try hip.check(self.rt.hipStreamSynchronize(self.stream));
+            for (0..40) |l| {
+                const lw = &self.layers[l];
+                var t0 = clockNs();
+                try self.launchHcPre(lw.hc_attn, 1);
+                t_hc += try self.syncMs(t0);
+
+                if (!lw.is_qsa) {
+                    t0 = clockNs();
+                    try self.launchDenseGemv(lw.gdn_qkv_gate, self.d_xq8, self.d_x, self.d_qkvz, 1, 12288, dim);
+                    try self.launchDenseGemv(lw.gdn_beta_alpha, self.d_xq8, self.d_x, self.d_ba, 1, 64, dim);
+                    t_gdn_proj += try self.syncMs(t0);
+
+                    t0 = clockNs();
+                    {
+                        var q_a = self.d_qkvz; var cw_a = lw.gdn_conv1d; var cs_a = self.gdn_convs[gdn_i]; var cm0_a: ?*anyopaque = null;
+                        var m_a: u32 = 1; var qd_a: u32 = 8192; var st_a: u32 = 12288; var lc_a: u32 = 0;
+                        var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&cw_a), @ptrCast(&cs_a), @ptrCast(&cm0_a), @ptrCast(&m_a), @ptrCast(&qd_a), @ptrCast(&st_a), @ptrCast(&lc_a) };
+                        try self.rt.launch(self.dk.gdn_conv_silu, 8192 / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                    }
+                    {
+                        var q_a = self.d_qkvz; var st_a: u32 = 12288; var e_a = self.cfg.rms_norm_eps;
+                        var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&st_a), @ptrCast(&e_a) };
+                        try self.rt.launch(self.dk.gdn_qk_l2norm, 32, 1, 1, 64, 1, 1, 0, self.stream, &args);
+                    }
+                    {
+                        var q_a = self.d_qkvz; var ba_a = self.d_ba; var sa_a = lw.gdn_ssm_a_neg; var dt_a = lw.gdn_dt_bias;
+                        var s_a = self.gdn_states[gdn_i]; var sm0_a: ?*anyopaque = null; var o_a = self.d_attn_o; var m_a: u32 = 1; var st_a: u32 = 12288;
+                        var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&ba_a), @ptrCast(&sa_a), @ptrCast(&dt_a), @ptrCast(&s_a), @ptrCast(&sm0_a), @ptrCast(&o_a), @ptrCast(&m_a), @ptrCast(&st_a) };
+                        try self.rt.launch(self.dk.gdn_recurrence_decode, 32, 8, 1, 64, 1, 1, 0, self.stream, &args);
+                    }
+                    {
+                        var o_a = self.d_attn_o; var q_a = self.d_qkvz; var wn_a = lw.gdn_ssm_norm;
+                        var yo_a = self.d_attn_o; var yq_a = self.d_attn_oq8; var st_a: u32 = 12288; var e_a = self.cfg.rms_norm_eps;
+                        var args = [_]?*anyopaque{ @ptrCast(&o_a), @ptrCast(&q_a), @ptrCast(&wn_a), @ptrCast(&yo_a), @ptrCast(&yq_a), @ptrCast(&st_a), @ptrCast(&e_a) };
+                        try self.rt.launch(self.dk.gdn_gated_rmsnorm_q8_1, 32, 1, 1, 64, 1, 1, 0, self.stream, &args);
+                    }
+                    t_gdn_rec += try self.syncMs(t0);
+
+                    t0 = clockNs();
+                    try self.launchDenseGemv(lw.gdn_ssm_out, self.d_attn_oq8, self.d_attn_o, self.d_y, 1, dim, 4096);
+                    t_gdn_proj += try self.syncMs(t0);
+                    gdn_i += 1;
+                } else {
+                    t0 = clockNs();
+                    try self.launchDenseGemv(lw.qsa_wq, self.d_xq8, self.d_x, self.d_qkvz, 1, 8192, dim);
+                    try self.launchDenseGemv(lw.qsa_wk, self.d_xq8, self.d_x, self.d_qsa_k, 1, 512, dim);
+                    try self.launchDenseGemv(lw.qsa_wv, self.d_xq8, self.d_x, self.d_qsa_v, 1, 512, dim);
+                    t_qsa_proj += try self.syncMs(t0);
+
+                    t0 = clockNs();
+                    {
+                        var qi_a = self.d_qkvz; var ki_a = self.d_qsa_k; var vi_a = self.d_qsa_v;
+                        var qn_a = lw.qsa_q_norm; var kn_a = lw.qsa_k_norm; var qo_a = self.d_qsa_q; var go_a = self.d_qsa_gate;
+                        var kc_a = self.qsa_k_caches[qsa_i]; var vc_a = self.qsa_v_caches[qsa_i];
+                        var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_norm_eps; var z_a = zc;
+                        var args = [_]?*anyopaque{ @ptrCast(&qi_a), @ptrCast(&ki_a), @ptrCast(&vi_a), @ptrCast(&qn_a), @ptrCast(&kn_a), @ptrCast(&qo_a), @ptrCast(&go_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
+                        const fn_store = if (self.kv_kvarn) self.dk.qsa_qkv_rope_store_kvarn else self.dk.qsa_qkv_rope_store_q4_0;
+                        try self.rt.launch(fn_store, 18, 1, 1, 64, 1, 1, 0, self.stream, &args);
+                    }
+                    {
+                        const qk_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
+                        var q_a = self.d_qsa_q; var kc_a = self.qsa_k_caches[qsa_i]; var vc_a = self.qsa_v_caches[qsa_i];
+                        var sb_a: ?*anyopaque = null; var scnt_a: ?*anyopaque = null;
+                        var po_a = self.d_qsa_part_o; var pm_a = self.d_qsa_part_m; var pl_a = self.d_qsa_part_l;
+                        var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var ns_a: u32 = 16; var qks_a = qk_scale;
+                        var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&sb_a), @ptrCast(&scnt_a), @ptrCast(&po_a), @ptrCast(&pm_a), @ptrCast(&pl_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&ns_a), @ptrCast(&qks_a) };
+                        const fn_fa = if (self.kv_kvarn) self.dk.qsa_sparse_flashdecode_kvarn else self.dk.qsa_sparse_flashdecode_q4_0;
+                        try self.rt.launch(fn_fa, 2, 16, 1, 256, 1, 1, 0, self.stream, &args);
+                    }
+                    {
+                        var po_a = self.d_qsa_part_o; var pm_a = self.d_qsa_part_m; var pl_a = self.d_qsa_part_l;
+                        var g_a = self.d_qsa_gate; var yo_a = self.d_attn_o; var yq_a = self.d_attn_oq8; var ns_a: u32 = 16;
+                        var args = [_]?*anyopaque{ @ptrCast(&po_a), @ptrCast(&pm_a), @ptrCast(&pl_a), @ptrCast(&g_a), @ptrCast(&yo_a), @ptrCast(&yq_a), @ptrCast(&ns_a) };
+                        try self.rt.launch(self.dk.qsa_sparse_combine_q8_1, 16, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                    }
+                    t_qsa_attn += try self.syncMs(t0);
+
+                    t0 = clockNs();
+                    try self.launchDenseGemv(lw.qsa_wo, self.d_attn_oq8, self.d_attn_o, self.d_y, 1, dim, 4096);
+                    t_qsa_proj += try self.syncMs(t0);
+                    qsa_i += 1;
+                }
+
+                t0 = clockNs();
+                try self.launchHcPost(1);
+                try self.launchHcPre(lw.hc_ffn, 1);
+                t_hc += try self.syncMs(t0);
+
+                t0 = clockNs();
+                {
+                    var wr_a = lw.router_bf16; var x_a = self.d_x; var rl_a = self.d_hc_down;
+                    var m_a: u32 = 1; var o_a: u32 = self.cfg.n_expert; var i_a = dim;
+                    var gargs = [_]?*anyopaque{ @ptrCast(&wr_a), @ptrCast(&x_a), @ptrCast(&rl_a), @ptrCast(&m_a), @ptrCast(&o_a), @ptrCast(&i_a) };
+                    try self.rt.launch(self.dk.gemv_bf16_f32_wide, (self.cfg.n_expert + 7) / 8, 1, 1, 256, 1, 1, 0, self.stream, &gargs);
+                    var ws_a = lw.shexp_gate_inp_bf16;
+                    var ti_a = self.d_topk_idx; var tw_a = self.d_topk_w; var d_a = dim; var np_a: u32 = 1;
+                    var args = [_]?*anyopaque{ @ptrCast(&rl_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&tw_a), @ptrCast(&d_a), @ptrCast(&np_a) };
+                    try self.rt.launch(self.dk.moe_topk, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+                }
+                t_moe_rt += try self.syncMs(t0);
+
+                t0 = clockNs();
+                try self.launchMoeBlock(lw, 1);
+                t_moe_exps += try self.syncMs(t0);
+
+                t0 = clockNs();
+                try self.launchHcPost(1);
+                t_hc += try self.syncMs(t0);
+            }
+            const t0 = clockNs();
+            try self.launchHcPre(self.output_hc, 1);
+            try self.launchDenseGemv(self.output, self.d_xq8, self.d_x, self.d_logits, 1, self.n_vocab, dim);
+            t_lm += try self.syncMs(t0);
+        }
+        const f: f64 = @floatFromInt(reps);
+        std.debug.print("\n=== c1 DECODE BREAKDOWN (avg ms/tok, uncaptured) ===\n", .{});
+        std.debug.print("  HC (80x pre+post):  {d:6.2} ms\n", .{t_hc / f});
+        std.debug.print("  GDN proj (30x):     {d:6.2} ms\n", .{t_gdn_proj / f});
+        std.debug.print("  GDN rec+conv (30x): {d:6.2} ms\n", .{t_gdn_rec / f});
+        std.debug.print("  QSA proj (10x):     {d:6.2} ms\n", .{t_qsa_proj / f});
+        std.debug.print("  QSA attn (10x):     {d:6.2} ms\n", .{t_qsa_attn / f});
+        std.debug.print("  MoE router (40x):   {d:6.2} ms\n", .{t_moe_rt / f});
+        std.debug.print("  MoE exps (40x):     {d:6.2} ms\n", .{t_moe_exps / f});
+        std.debug.print("  LM head (248K):     {d:6.2} ms\n", .{t_lm / f});
+        std.debug.print("  SUM:                {d:6.2} ms\n", .{(t_hc + t_gdn_proj + t_gdn_rec + t_qsa_proj + t_qsa_attn + t_moe_rt + t_moe_exps + t_lm) / f});
+    }
+
+    /// Profile per-component GPU times of 1 C=128 prefill chunk.
+    pub fn profilePrefillBreakdown(self: *Qwen4Engine) !void {
+        const pk = self.pk orelse return;
+        const clen: u32 = 128;
+        const dim = self.cfg.hidden_size;
+        const ffn = self.cfg.expert_ffn_dim;
+        const zc: u32 = if (self.zero_centered_norm) 1 else 0;
+        var t_hc: f64 = 0;
+        var t_gdn_proj: f64 = 0;
+        var t_gdn_wy: f64 = 0;
+        var t_qsa_proj: f64 = 0;
+        var t_qsa_wmma: f64 = 0;
+        var t_moe_rt_sort: f64 = 0;
+        var t_moe_routed: f64 = 0;
+        var t_moe_shexp: f64 = 0;
+        try hip.check(self.rt.hipStreamSynchronize(self.stream));
+        var gdn_i: usize = 0;
+        var qsa_i: usize = 0;
+        for (0..40) |l| {
+            const lw = &self.layers[l];
+            var t0 = clockNs();
+            try self.launchPrefillHcPre(lw.hc_attn, clen);
+            t_hc += try self.syncMs(t0);
+
+            if (!lw.is_qsa) {
+                t0 = clockNs();
+                try self.launchPrefillGemm(lw.gdn_qkv_gate, self.ps.x, self.ps.qkvz, clen, 12288, dim);
+                try self.launchPrefillGemm(lw.gdn_beta_alpha, self.ps.x, self.ps.ba, clen, 64, dim);
+                t_gdn_proj += try self.syncMs(t0);
+
+                t0 = clockNs();
+                {
+                    var q_a = self.ps.qkvz; var ba_a = self.ps.ba; var sa_a = lw.gdn_ssm_a_neg; var dt_a = lw.gdn_dt_bias;
+                    var s_a = self.gdn_states[gdn_i]; var o_a = self.ps.attn_o; var t_a = clen; var st_a: u32 = 12288;
+                    var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&ba_a), @ptrCast(&sa_a), @ptrCast(&dt_a), @ptrCast(&s_a), @ptrCast(&o_a), @ptrCast(&t_a), @ptrCast(&st_a) };
+                    try self.rt.launch(pk.gdn_wy_chunk64_wmma, 32, 4, 1, 128, 1, 1, 0, self.stream, &args);
+                }
+                t_gdn_wy += try self.syncMs(t0);
+
+                t0 = clockNs();
+                try self.launchPrefillGemm(lw.gdn_ssm_out, self.ps.attn_o, self.ps.y, clen, dim, 4096);
+                t_gdn_proj += try self.syncMs(t0);
+                gdn_i += 1;
+            } else {
+                t0 = clockNs();
+                try self.launchPrefillGemm(lw.qsa_wq, self.ps.x, self.ps.qkvz, clen, 8192, dim);
+                try self.launchPrefillGemm(lw.qsa_wk, self.ps.x, self.ps.qsa_k, clen, 512, dim);
+                try self.launchPrefillGemm(lw.qsa_wv, self.ps.x, self.ps.qsa_v, clen, 512, dim);
+                t_qsa_proj += try self.syncMs(t0);
+
+                t0 = clockNs();
+                {
+                    const qk_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
+                    var q_a = self.ps.qsa_q; var g_a = self.ps.qsa_gate;
+                    var kc_a = self.qsa_k_caches[qsa_i]; var vc_a = self.qsa_v_caches[qsa_i];
+                    var sb_a: ?*anyopaque = null; var o_a = self.ps.attn_o;
+                    var qp_a = self.d_pos; var tq_a = clen; var ns_a: u32 = 0; var cap_a = self.full_ctx_cap;
+                    var qks_a = qk_scale; var kv_a: u32 = if (self.kv_kvarn) 1 else 0;
+                    var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&g_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&sb_a), @ptrCast(&o_a), @ptrCast(&qp_a), @ptrCast(&tq_a), @ptrCast(&ns_a), @ptrCast(&cap_a), @ptrCast(&qks_a), @ptrCast(&kv_a) };
+                    try self.rt.launch(pk.qsa_block_sparse_wmma, (clen + 15) / 16, 2, 4, 256, 1, 1, 0, self.stream, &args);
+                }
+                t_qsa_wmma += try self.syncMs(t0);
+
+                t0 = clockNs();
+                try self.launchPrefillGemm(lw.qsa_wo, self.ps.attn_o, self.ps.y, clen, dim, 4096);
+                t_qsa_proj += try self.syncMs(t0);
+                qsa_i += 1;
+            }
+
+            t0 = clockNs();
+            try self.launchPrefillHcPost(clen);
+            try self.launchPrefillHcPre(lw.hc_ffn, clen);
+            t_hc += try self.syncMs(t0);
+
+            t0 = clockNs();
+            {
+                var wr_a = lw.router_bf16; var ws_a = lw.shexp_gate_inp_bf16; var x_a = self.ps.x;
+                var ti_a = self.ps.topk_idx; var tw_a = self.ps.topk_w; var d_a = dim; var np_a: u32 = 1;
+                var args = [_]?*anyopaque{ @ptrCast(&wr_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&tw_a), @ptrCast(&d_a), @ptrCast(&np_a) };
+                try self.rt.launch(self.dk.moe_router, 1, clen, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var ti_a = self.ps.topk_idx; var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt;
+                var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot; var t_a = clen;
+                var args = [_]?*anyopaque{ @ptrCast(&ti_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&t_a) };
+                try self.rt.launch(self.dk.moe_group_sort, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            t_moe_rt_sort += try self.syncMs(t0);
+
+            t0 = clockNs();
+            {
+                var we_a = lw.ffn_gate_exps.ptr; var x_a = self.ps.xq8;
+                var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt; var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot;
+                var y_a = self.ps.moe_gate; var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_gate_exps.gtype); var xps_a: u32 = 0;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&x_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&xps_a) };
+                try self.rt.launch(self.dk.moe_grouped_q34_q8_1, (ffn + 31) / 32, 256, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var we_a = lw.ffn_up_exps.ptr; var x_a = self.ps.xq8;
+                var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt; var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot;
+                var y_a = self.ps.moe_up; var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_up_exps.gtype); var xps_a: u32 = 0;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&x_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&xps_a) };
+                try self.rt.launch(self.dk.moe_grouped_q34_q8_1, (ffn + 31) / 32, 256, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var we_a = lw.ffn_down_exps.ptr; var x_a = self.ps.moe_act_q8;
+                var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt; var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot;
+                var y_a = self.ps.moe_down; var o_a = dim; var i_a = ffn; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_down_exps.gtype); var xps_a: u32 = 1;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&x_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&xps_a) };
+                try self.rt.launch(self.dk.moe_grouped_q34_q8_1, (dim + 31) / 32, 256, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            t_moe_routed += try self.syncMs(t0);
+
+            t0 = clockNs();
+            try self.launchPrefillGemm(lw.ffn_gate_shexp, self.ps.x, self.ps.shexp_tmp, clen, ffn, dim);
+            try self.launchPrefillGemm(lw.ffn_up_shexp, self.ps.x, self.ps.shexp_tmp, clen, ffn, dim);
+            try self.launchPrefillGemm(lw.ffn_down_shexp, self.ps.shexp_tmp, self.ps.y, clen, dim, ffn);
+            t_moe_shexp += try self.syncMs(t0);
+            _ = zc;
+        }
+        const sum = t_hc + t_gdn_proj + t_gdn_wy + t_qsa_proj + t_qsa_wmma + t_moe_rt_sort + t_moe_routed + t_moe_shexp;
+        std.debug.print("\n=== C=128 PREFILL BREAKDOWN (ms per 128 tok = {d:.1} tok/s) ===\n", .{128.0 / (sum / 1000.0)});
+        std.debug.print("  HC (80x WMMA):      {d:6.2} ms\n", .{t_hc});
+        std.debug.print("  GDN proj (30x):     {d:6.2} ms\n", .{t_gdn_proj});
+        std.debug.print("  GDN WY (30x):       {d:6.2} ms\n", .{t_gdn_wy});
+        std.debug.print("  QSA proj (10x):     {d:6.2} ms\n", .{t_qsa_proj});
+        std.debug.print("  QSA WMMA (10x):     {d:6.2} ms\n", .{t_qsa_wmma});
+        std.debug.print("  MoE rt+sort (40x):  {d:6.2} ms\n", .{t_moe_rt_sort});
+        std.debug.print("  MoE routed (40x):   {d:6.2} ms\n", .{t_moe_routed});
+        std.debug.print("  MoE shexp (40x):    {d:6.2} ms\n", .{t_moe_shexp});
+        std.debug.print("  SUM:                {d:6.2} ms\n", .{sum});
     }
 };

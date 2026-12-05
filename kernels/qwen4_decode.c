@@ -92,8 +92,10 @@ static inline float fast_softplus(float x) {
 }
 
 static inline float w64_sum(float v) {
+    v += __builtin_amdgcn_mov_dpp(v, 0xB1, 0xf, 0xf, 1);
+    v += __builtin_amdgcn_mov_dpp(v, 0x4E, 0xf, 0xf, 1);
     uint32_t lane = __builtin_amdgcn_workitem_id_x() & 63u;
-    for (uint32_t s = 1; s <= 32; s <<= 1) {
+    for (uint32_t s = 4; s <= 32; s <<= 1) {
         union { float f; int i; } u;
         u.f = v;
         u.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ s) << 2), u.i);
@@ -340,6 +342,78 @@ void hc_up_mix_q8_1_f32(const float* __restrict__ up_logits, // [M, hc_count, di
     }
 }
 
+// Fused HC up Q8_0 GEMV + sigmoid mix + Q8_1 quantize (hoisted across M <= 4 so W_up is read ONCE!)
+// Grid: (dim / 32, 1, 1), Block: (256, 1, 1) — 32 output cols/WG = 1 exact Q8_1 block!
+static __attribute__((address_space(3), loader_uninitialized)) float lds_hc_up_out[4 * 32];
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void hc_up_mix_gemv_q8_0_q8_1(const uint8_t* __restrict__ W_up,       // SoA Q8_0 [4*dim, 256]
+                              const block_q8_1_exact* __restrict__ A, // [M, 8] Q8_1
+                              const float* __restrict__ f_norm,       // [M, 4, dim]
+                              float* __restrict__ x_out,              // [M, dim]
+                              block_q8_1_exact* __restrict__ x_q8,    // [M, dim/32]
+                              uint32_t M, uint32_t dim, uint32_t hc_count, uint32_t lowrank) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t sub = tid & 7u;       // 0..7 -> block b (when lowrank == 256, nb == 8)
+    uint32_t col_in_wg = tid >> 3; // 0..31
+    uint32_t wg_x = __builtin_amdgcn_workgroup_id_x();
+    uint32_t d = wg_x * 32u + col_in_wg;
+    if (d >= dim) return;
+
+    uint32_t nb = lowrank >> 5;
+    uint64_t total_blocks = (uint64_t)hc_count * dim * nb;
+    const uint4* qp_base = (const uint4*)W_up;
+    const uint16_t* dp_base = (const uint16_t*)(W_up + total_blocks * 32u);
+
+    float mix_acc[4] = {0,0,0,0};
+    for (uint32_t s = 0; s < hc_count; s++) {
+        uint64_t row = (uint64_t)s * dim + d;
+        float dot[4] = {0,0,0,0};
+        for (uint32_t b = sub; b < nb; b += 8u) {
+            uint64_t bi = row * nb + b;
+            float wd = fp16_to_f32(dp_base[bi]);
+            uint4 w0 = qp_base[bi * 2u + 0u];
+            uint4 w1 = qp_base[bi * 2u + 1u];
+            for (uint32_t m = 0; m < M; m++) {
+                const block_q8_1_exact* xb = A + (uint64_t)m * nb + b;
+                const int32_t* x4 = (const int32_t*)xb->qs;
+                int32_t idot = 0;
+                idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.x, 1, x4[0], idot, 0);
+                idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.y, 1, x4[1], idot, 0);
+                idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.z, 1, x4[2], idot, 0);
+                idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.w, 1, x4[3], idot, 0);
+                idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.x, 1, x4[4], idot, 0);
+                idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.y, 1, x4[5], idot, 0);
+                idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.z, 1, x4[6], idot, 0);
+                idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.w, 1, x4[7], idot, 0);
+                dot[m] += (wd * xb->d) * (float)idot;
+            }
+        }
+        for (uint32_t m = 0; m < M; m++) {
+            float up_logit = subwave8_sum(dot[m]);
+            if (sub == 0u) {
+                mix_acc[m] += fast_sigmoid(up_logit) * f_norm[((uint64_t)m * hc_count + s) * dim + d];
+            }
+        }
+    }
+    float inv_hc = 1.0f / (float)hc_count;
+    if (sub == 0u) {
+        for (uint32_t m = 0; m < M; m++) {
+            float val = mix_acc[m] * inv_hc;
+            x_out[(uint64_t)m * dim + d] = val;
+            lds_hc_up_out[m * 32u + col_in_wg] = val;
+        }
+    }
+    LDS_BARRIER();
+    if (x_q8) {
+        uint32_t m_q = tid >> 5;
+        if (m_q < M) {
+            q8_1_store_sub32(lds_hc_up_out[tid], tid, &x_q8[(uint64_t)m_q * (dim >> 5) + wg_x]);
+        }
+    }
+}
+
 // HC epilogue write: R[m, s, d] += inj[m, s] * y[m, d]
 // Grid: (ceil(dim / 256), hc_count, M), Block: (256, 1, 1)
 __attribute__((amdgpu_kernel))
@@ -543,7 +617,7 @@ void gdn_qk_l2norm_f32(float* __restrict__ qkvz, uint32_t stride_qkvz, float eps
 
 // Single-pass column-major GDN decode recurrence (also supports M <= 4 verify in-place!)
 // State S layout: [32, 128, 128] column-major = [h, v_col, k_row] (contiguous in k_row!)
-// Grid: (32, 4, 1) = 128 WGs, Block: (64, 1, 1) -> <= 28 VGPRs, 0 spills!
+// Grid: (32, 8, 1) = 256 WGs (16 V-cols/WG = 8 waves/CU), Block: (64, 1, 1) -> <= 36 VGPRs, 0 spills!
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(64, 64)))
 void gdn_recurrence_decode_f32(const float* __restrict__ qkvz,       // [M, 12288]
@@ -555,51 +629,54 @@ void gdn_recurrence_decode_f32(const float* __restrict__ qkvz,       // [M, 1228
                                float* __restrict__ out,              // [M, 4096]
                                uint32_t M, uint32_t stride_qkvz) {
     uint32_t h = __builtin_amdgcn_workgroup_id_x();      // 0..31 (V head)
-    uint32_t v_tile = __builtin_amdgcn_workgroup_id_y(); // 0..3 (32 V-cols per WG)
+    uint32_t v_tile = __builtin_amdgcn_workgroup_id_y(); // 0..7 (16 V-cols per WG)
     uint32_t lane = __builtin_amdgcn_workitem_id_x() & 63u;
     uint32_t qk_h = h & 15u; // upstream ggml gated_delta_net tiles K heads: ik1 = iv1 % nek1
-    uint32_t v_base = v_tile * 32u;
+    uint32_t v_base = v_tile * 16u;
 
     float a_neg = ssm_a_neg[h];
     float bias = dt_bias ? dt_bias[h] : 0.0f;
     float* S_head = S + (uint64_t)h * (128u * 128u);
     float* Sm0_head = S_m0 ? (S_m0 + (uint64_t)h * (128u * 128u)) : 0;
 
+    // Preload Q, K, beta, alpha for M <= 4 tokens into registers so S is read/written ONCE!
+    float q0[4], q1[4], k0[4], k1[4], bt[4], al[4];
     for (uint32_t m = 0; m < M; m++) {
         const float* row = qkvz + (uint64_t)m * stride_qkvz;
         const float* q_ptr = row + (uint64_t)qk_h * 128u;
         const float* k_ptr = row + 2048u + (uint64_t)qk_h * 128u;
-        const float* v_ptr = row + 4096u + (uint64_t)h * 128u;
-
-        float q0 = q_ptr[lane];
-        float q1 = q_ptr[lane + 64u];
-        float k0 = k_ptr[lane];
-        float k1 = k_ptr[lane + 64u];
-
+        q0[m] = q_ptr[lane];
+        q1[m] = q_ptr[lane + 64u];
+        k0[m] = k_ptr[lane];
+        k1[m] = k_ptr[lane + 64u];
         const float* ba = beta_alpha + (uint64_t)m * 64u;
-        float beta = fast_sigmoid(ba[h]);
-        float g = a_neg * fast_softplus(ba[32u + h] + bias);
-        float alpha = __builtin_expf(g);
+        bt[m] = fast_sigmoid(ba[h]);
+        al[m] = __builtin_expf(a_neg * fast_softplus(ba[32u + h] + bias));
+    }
 
-        for (uint32_t vc = 0; vc < 32u; vc++) {
-            uint32_t v_col = v_base + vc;
-            float* col_ptr = S_head + (uint64_t)v_col * 128u;
-            float sd0 = alpha * col_ptr[lane];
-            float sd1 = alpha * col_ptr[lane + 64u];
-            float mem = w64_sum(sd0 * k0 + sd1 * k1);
-            float delta = beta * (v_ptr[v_col] - mem);
-            float s0 = sd0 + k0 * delta;
-            float s1 = sd1 + k1 * delta;
-            col_ptr[lane] = s0;
-            col_ptr[lane + 64u] = s1;
+    for (uint32_t vc = 0; vc < 16u; vc++) {
+        uint32_t v_col = v_base + vc;
+        float* col_ptr = S_head + (uint64_t)v_col * 128u;
+        float s0 = col_ptr[lane];
+        float s1 = col_ptr[lane + 64u];
+        for (uint32_t m = 0; m < M; m++) {
+            float sd0 = al[m] * s0;
+            float sd1 = al[m] * s1;
+            float mem = w64_sum(sd0 * k0[m] + sd1 * k1[m]);
+            float v_val = qkvz[(uint64_t)m * stride_qkvz + 4096u + (uint64_t)h * 128u + v_col];
+            float delta = bt[m] * (v_val - mem);
+            s0 = sd0 + k0[m] * delta;
+            s1 = sd1 + k1[m] * delta;
             if (m == 0u && Sm0_head) {
                 float* m0_col = Sm0_head + (uint64_t)v_col * 128u;
                 m0_col[lane] = s0;
                 m0_col[lane + 64u] = s1;
             }
-            float o_v = w64_sum(s0 * q0 + s1 * q1);
+            float o_v = w64_sum(s0 * q0[m] + s1 * q1[m]);
             if (lane == 0u) out[(uint64_t)m * 4096u + (uint64_t)h * 128u + v_col] = o_v;
         }
+        col_ptr[lane] = s0;
+        col_ptr[lane + 64u] = s1;
     }
 }
 
@@ -1390,6 +1467,106 @@ void qwen4_moe_router_f32(const uint16_t* __restrict__ w_router_bf16, // [256, d
     }
 }
 
+// Fast parallel top-8 softmax + shared-expert scalar gate over precomputed router_logits[M, 256]
+// Grid: (1, M, 1), Block: (256, 1, 1) — warp reductions + warp-parallel top-8!
+static __attribute__((address_space(3), loader_uninitialized)) float lds_tk_v[32];
+static __attribute__((address_space(3), loader_uninitialized)) uint32_t lds_tk_i[32];
+
+static inline float w64_max(float v) {
+    uint32_t lane = __builtin_amdgcn_workitem_id_x() & 63u;
+    for (uint32_t s = 1; s <= 32; s <<= 1) {
+        union { float f; int i; } u; u.f = v;
+        u.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ s) << 2), u.i);
+        if (u.f > v) v = u.f;
+    }
+    return v;
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_moe_topk_f32(const float* __restrict__ router_logits, // [M, 256]
+                        const uint16_t* __restrict__ w_shexp_bf16,
+                        const float* __restrict__ x,             // [M, dim]
+                        uint32_t* __restrict__ topk_idx,         // [M, 8]
+                        float* __restrict__ topk_w,              // [M, 9]
+                        uint32_t dim, uint32_t norm_topk_prob) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t warp = tid >> 6;
+    uint32_t lane = tid & 63u;
+    uint32_t m = __builtin_amdgcn_workgroup_id_y();
+    float sum = router_logits[(uint64_t)m * 256u + tid];
+
+    // Parallel max over 256
+    float wm = w64_max(sum);
+    if (lane == 0u) lds_hc_rn[warp] = wm;
+    LDS_BARRIER();
+    float lmax = lds_hc_rn[0];
+    if (lds_hc_rn[1] > lmax) lmax = lds_hc_rn[1];
+    if (lds_hc_rn[2] > lmax) lmax = lds_hc_rn[2];
+    if (lds_hc_rn[3] > lmax) lmax = lds_hc_rn[3];
+
+    // Parallel exp + sum over 256
+    float ex = __builtin_expf(sum - lmax);
+    float ws = w64_sum(ex);
+    if (lane == 0u) lds_hc_rn[warp] = ws;
+    LDS_BARRIER();
+    float ex_sum = lds_hc_rn[0] + lds_hc_rn[1] + lds_hc_rn[2] + lds_hc_rn[3];
+    float prob = ex / ex_sum;
+
+    // Each of 4 warps extracts its top-8 from 64 experts into lds_tk_{v,i}[warp*8 + k]
+    float cur = prob;
+    for (uint32_t k = 0; k < 8u; k++) {
+        float bm = w64_max(cur);
+        uint64_t mask = __builtin_amdgcn_ballot_w64(cur == bm);
+        uint32_t win_lane = (uint32_t)__builtin_ctzll(mask);
+        if (lane == win_lane) {
+            lds_tk_v[warp * 8u + k] = cur;
+            lds_tk_i[warp * 8u + k] = tid;
+            cur = -2.0f;
+        }
+    }
+    LDS_BARRIER();
+
+    // Thread 0 merges 32 candidates -> top-8 (only 8*32 = 256 ops instead of 2048!)
+    if (tid == 0u) {
+        float wsum = 0.0f;
+        uint32_t chosen[8];
+        float cw[8];
+        for (uint32_t k = 0; k < 8u; k++) {
+            float bv = -1.0f;
+            uint32_t bi = 0u;
+            for (uint32_t e = 0; e < 32u; e++) {
+                if (lds_tk_v[e] > bv) { bv = lds_tk_v[e]; bi = e; }
+            }
+            chosen[k] = lds_tk_i[bi];
+            cw[k] = bv;
+            wsum += bv;
+            lds_tk_v[bi] = -2.0f;
+        }
+        float inv_w = (norm_topk_prob && wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+        for (uint32_t k = 0; k < 8u; k++) {
+            topk_idx[(uint64_t)m * 8u + k] = chosen[k];
+            topk_w[(uint64_t)m * 9u + k] = cw[k] * inv_w;
+        }
+    }
+    if (w_shexp_bf16) {
+        const float* xr = x + (uint64_t)m * dim;
+        float sh_acc = 0.0f;
+        for (uint32_t i = tid; i < dim; i += 256u) {
+            sh_acc += bf16_to_f32(w_shexp_bf16[i]) * xr[i];
+        }
+        sh_acc = w64_sum(sh_acc);
+        if (lane == 0u) lds_hc_rn[warp] = sh_acc;
+        LDS_BARRIER();
+        if (tid == 0u) {
+            float tot = lds_hc_rn[0] + lds_hc_rn[1] + lds_hc_rn[2] + lds_hc_rn[3];
+            topk_w[(uint64_t)m * 9u + 8u] = fast_sigmoid(tot);
+        }
+    } else if (tid == 0u) {
+        topk_w[(uint64_t)m * 9u + 8u] = 1.0f;
+    }
+}
+
 // SwiGLU + Q8_1 quantize across 9 expert slots (8 routed + 1 folded shared expert)
 // Grid: (ceil(ffn_dim / 256), 9, M), Block: (256, 1, 1)
 __attribute__((amdgpu_kernel))
@@ -1487,6 +1664,82 @@ void qwen4_gemv_q8_0_q8_1(const uint8_t* __restrict__ W,
     }
 }
 
+// Wide SoA Q8_0 (subwave32: 8 rows/WG) for small out_dim x large in_dim (e.g. hc_down 260x8192 -> 33 WGs!)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_gemv_q8_0_q8_1_wide(const uint8_t* __restrict__ W,
+                               const block_q8_1_exact* __restrict__ X,
+                               float* __restrict__ Y,
+                               uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 8u + (tid >> 5);
+    if (row >= out_dim) return;
+    uint32_t sub = tid & 31u;
+    uint32_t nb = in_dim >> 5;
+    uint64_t total_blocks = (uint64_t)out_dim * nb;
+    const uint4* qp = (const uint4*)(W + ((uint64_t)row * nb) * 32u);
+    const uint16_t* dp = (const uint16_t*)(W + total_blocks * 32u) + (uint64_t)row * nb;
+
+    float acc[4] = {0,0,0,0};
+    for (uint32_t b = sub; b < nb; b += 32u) {
+        float wd = fp16_to_f32(dp[b]);
+        uint4 w0 = qp[(uint64_t)b * 2u + 0u];
+        uint4 w1 = qp[(uint64_t)b * 2u + 1u];
+        for (uint32_t m = 0; m < M; m++) {
+            const block_q8_1_exact* xb = X + (uint64_t)m * nb + b;
+            const int32_t* x4 = (const int32_t*)xb->qs;
+            int32_t idot = 0;
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.x, 1, x4[0], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.y, 1, x4[1], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.z, 1, x4[2], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w0.w, 1, x4[3], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.x, 1, x4[4], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.y, 1, x4[5], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.z, 1, x4[6], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, (int32_t)w1.w, 1, x4[7], idot, 0);
+            acc[m] += (wd * xb->d) * (float)idot;
+        }
+    }
+    for (uint32_t m = 0; m < M; m++) {
+        float res = subwave32_sum(acc[m]);
+        if (sub == 0u) Y[(uint64_t)m * out_dim + row] = res;
+    }
+}
+
+// Wide SoA BF16 GEMV (subwave32: 8 rows/WG, uint4 = 8 BF16s/load) for MoE router (256x2048 -> 32 WGs!) & beta_alpha (64x2048 -> 8 WGs!)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_gemv_bf16_f32_wide(const uint16_t* __restrict__ W,
+                              const float* __restrict__ X,
+                              float* __restrict__ Y,
+                              uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 8u + (tid >> 5);
+    if (row >= out_dim) return;
+    uint32_t sub = tid & 31u;
+    const uint4* wr4 = (const uint4*)(W + (uint64_t)row * in_dim);
+    uint32_t n8 = in_dim >> 3;
+    float acc[4] = {0,0,0,0};
+    for (uint32_t k = sub; k < n8; k += 32u) {
+        uint4 wv = wr4[k];
+        float w0 = bf16_to_f32((uint16_t)(wv.x & 0xFFFFu)), w1 = bf16_to_f32((uint16_t)(wv.x >> 16));
+        float w2 = bf16_to_f32((uint16_t)(wv.y & 0xFFFFu)), w3 = bf16_to_f32((uint16_t)(wv.y >> 16));
+        float w4 = bf16_to_f32((uint16_t)(wv.z & 0xFFFFu)), w5 = bf16_to_f32((uint16_t)(wv.z >> 16));
+        float w6 = bf16_to_f32((uint16_t)(wv.w & 0xFFFFu)), w7 = bf16_to_f32((uint16_t)(wv.w >> 16));
+        uint32_t i = k << 3;
+        for (uint32_t m = 0; m < M; m++) {
+            float4 x0 = *(const float4*)(X + (uint64_t)m * in_dim + i);
+            float4 x1 = *(const float4*)(X + (uint64_t)m * in_dim + i + 4u);
+            acc[m] += w0 * x0.x + w1 * x0.y + w2 * x0.z + w3 * x0.w
+                    + w4 * x1.x + w5 * x1.y + w6 * x1.z + w7 * x1.w;
+        }
+    }
+    for (uint32_t m = 0; m < M; m++) {
+        float res = subwave32_sum(acc[m]);
+        if (sub == 0u) Y[(uint64_t)m * out_dim + row] = res;
+    }
+}
+
 // SoA BF16 / F32 dense GEMV for HC projections & routers (subwave4: 64 rows/WG)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
@@ -1532,19 +1785,18 @@ void qwen4_gemv_q4_k_q8_1(const uint8_t* __restrict__ W,
 
     float acc[4] = {0,0,0,0};
     for (uint32_t b = 0; b < nb; b++) {
-        const uint8_t* mp = mp_row + (uint64_t)b * 16u;
-        uint16_t dh = (uint16_t)mp[0] | ((uint16_t)mp[1] << 8);
-        uint16_t dmh = (uint16_t)mp[2] | ((uint16_t)mp[3] << 8);
-        float d = fp16_to_f32(dh);
-        float dmin = fp16_to_f32(dmh);
-        const uint8_t* sc = mp + 4u;
+        uint4 m4 = *(const uint4*)(mp_row + (uint64_t)b * 16u);
+        float d = fp16_to_f32((uint16_t)(m4.x & 0xFFFFu));
+        float dmin = fp16_to_f32((uint16_t)(m4.x >> 16));
         uint32_t s_val, m_val;
         if (sub < 4u) {
-            s_val = sc[sub] & 63u;
-            m_val = sc[sub + 4u] & 63u;
+            s_val = (m4.y >> (sub * 8u)) & 63u;
+            m_val = (m4.z >> (sub * 8u)) & 63u;
         } else {
-            s_val = (sc[sub + 4u] & 0xFu) | ((sc[sub - 4u] >> 6) << 4);
-            m_val = (sc[sub + 4u] >> 4) | ((sc[sub] >> 6) << 4);
+            uint32_t s4 = sub - 4u;
+            uint32_t sc8 = (m4.w >> (s4 * 8u)) & 0xFFu;
+            s_val = (sc8 & 0xFu) | ((((m4.y >> (s4 * 8u)) & 0xFFu) >> 6) << 4);
+            m_val = (sc8 >> 4) | ((((m4.z >> (s4 * 8u)) & 0xFFu) >> 6) << 4);
         }
         float ds = d * (float)s_val;
         float dm = dmin * (float)m_val;
@@ -1606,7 +1858,7 @@ static inline float dot_soa_q5k_sub32(const uint8_t* qp_row, const uint8_t* mp_r
     return d * (float)s_val * xb->d * (float)idot - dmin * (float)m_val * xb->s;
 }
 
-// SoA Q5_K (qb=160, mb=16) x Q8_1 sudot4 GEMV (dense, subwave8: 32 rows/WG)
+// SoA Q5_K (qb=160, mb=16) x Q8_1 sudot4 GEMV (dense, subwave8: 32 rows/WG, uint4 hoisted across M!)
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void qwen4_gemv_q5_k_q8_1(const uint8_t* __restrict__ W,
@@ -1621,11 +1873,42 @@ void qwen4_gemv_q5_k_q8_1(const uint8_t* __restrict__ W,
     uint64_t total_blocks = (uint64_t)out_dim * nb;
     const uint8_t* qp_row = W + ((uint64_t)row * nb) * 160u;
     const uint8_t* mp_row = W + total_blocks * 160u + ((uint64_t)row * nb) * 16u;
+    uint32_t sh = (sub & 1u) * 4u;
     float acc[4] = {0,0,0,0};
     for (uint32_t b = 0; b < nb; b++) {
+        const uint8_t* mp = mp_row + (uint64_t)b * 16u;
+        float d = fp16_to_f32((uint16_t)mp[0] | ((uint16_t)mp[1] << 8));
+        float dmin = fp16_to_f32((uint16_t)mp[2] | ((uint16_t)mp[3] << 8));
+        const uint8_t* sc = mp + 4u;
+        uint32_t s_val = (sub < 4u) ? (sc[sub] & 63u) : ((sc[sub + 4u] & 0xFu) | ((sc[sub - 4u] >> 6) << 4));
+        uint32_t m_val = (sub < 4u) ? (sc[sub + 4u] & 63u) : ((sc[sub + 4u] >> 4) | ((sc[sub] >> 6) << 4));
+        float ds = d * (float)s_val;
+        float dm = dmin * (float)m_val;
+        const uint4* q4 = (const uint4*)(qp_row + (uint64_t)b * 160u + (sub >> 1) * 32u);
+        const uint4* h4 = (const uint4*)(qp_row + (uint64_t)b * 160u + 128u);
+        uint4 v0 = q4[0], v1 = q4[1];
+        uint4 hv0 = h4[0], hv1 = h4[1];
+        int32_t w0 = (int32_t)(((v0.x >> sh) & 0x0F0F0F0Fu) | (((hv0.x >> sub) & 0x01010101u) << 4));
+        int32_t w1 = (int32_t)(((v0.y >> sh) & 0x0F0F0F0Fu) | (((hv0.y >> sub) & 0x01010101u) << 4));
+        int32_t w2 = (int32_t)(((v0.z >> sh) & 0x0F0F0F0Fu) | (((hv0.z >> sub) & 0x01010101u) << 4));
+        int32_t w3 = (int32_t)(((v0.w >> sh) & 0x0F0F0F0Fu) | (((hv0.w >> sub) & 0x01010101u) << 4));
+        int32_t w4 = (int32_t)(((v1.x >> sh) & 0x0F0F0F0Fu) | (((hv1.x >> sub) & 0x01010101u) << 4));
+        int32_t w5 = (int32_t)(((v1.y >> sh) & 0x0F0F0F0Fu) | (((hv1.y >> sub) & 0x01010101u) << 4));
+        int32_t w6 = (int32_t)(((v1.z >> sh) & 0x0F0F0F0Fu) | (((hv1.z >> sub) & 0x01010101u) << 4));
+        int32_t w7 = (int32_t)(((v1.w >> sh) & 0x0F0F0F0Fu) | (((hv1.w >> sub) & 0x01010101u) << 4));
         for (uint32_t m = 0; m < M; m++) {
             const block_q8_1_exact* xb = X + ((uint64_t)m * nb + b) * 8u + sub;
-            acc[m] += dot_soa_q5k_sub32(qp_row, mp_row, b, sub, xb);
+            const int32_t* x4 = (const int32_t*)xb->qs;
+            int32_t idot = 0;
+            idot = __builtin_amdgcn_sudot4(0, w0, 1, x4[0], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, w1, 1, x4[1], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, w2, 1, x4[2], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, w3, 1, x4[3], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, w4, 1, x4[4], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, w5, 1, x4[5], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, w6, 1, x4[6], idot, 0);
+            idot = __builtin_amdgcn_sudot4(0, w7, 1, x4[7], idot, 0);
+            acc[m] += ds * xb->d * (float)idot - dm * xb->s;
         }
     }
     for (uint32_t m = 0; m < M; m++) {
@@ -2069,6 +2352,8 @@ void qwen4_moe_gemv_iq2_q8_1(const uint8_t* __restrict__ W_exps,
     if (sub == 0u) Y[((uint64_t)m * 9u + slot) * out_dim + row] = res;
 }
 
+static __attribute__((address_space(3), loader_uninitialized)) uint32_t lds_iq3_grid[512];
+
 __attribute__((amdgpu_kernel))
 __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void qwen4_moe_gemv_q34_q8_1(const uint8_t* __restrict__ W_exps,
@@ -2080,9 +2365,18 @@ void qwen4_moe_gemv_q34_q8_1(const uint8_t* __restrict__ W_exps,
                              uint32_t n_experts, uint32_t gtype_exp, uint32_t gtype_sh,
                              uint32_t x_per_slot) {
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t slot = __builtin_amdgcn_workgroup_id_y();
+    uint32_t gt = (slot == 8u) ? gtype_sh : gtype_exp;
+    if (gt == 21u) {
+        lds_iq3_grid[tid] = iq3s_grid[tid];
+        lds_iq3_grid[tid + 256u] = iq3s_grid[tid + 256u];
+        LDS_BARRIER();
+    } else if (gt == 18u) {
+        lds_iq3_grid[tid] = iq3xxs_grid[tid];
+        LDS_BARRIER();
+    }
     uint32_t sub = tid & 7u;
     uint32_t row = __builtin_amdgcn_workgroup_id_x() * 32u + (tid >> 3);
-    uint32_t slot = __builtin_amdgcn_workgroup_id_y();
     uint32_t m = __builtin_amdgcn_workgroup_id_z();
     if (row >= out_dim) return;
 
@@ -2091,7 +2385,6 @@ void qwen4_moe_gemv_q34_q8_1(const uint8_t* __restrict__ W_exps,
         ? (X + ((uint64_t)m * 9u + slot) * (in_dim >> 5))
         : (X + (uint64_t)m * (in_dim >> 5));
     const uint8_t* W = (slot == 8u) ? W_shared : W_exps;
-    uint32_t gt = (slot == 8u) ? gtype_sh : gtype_exp;
     uint64_t total_rows = (slot == 8u) ? (uint64_t)out_dim : (uint64_t)n_experts * out_dim;
     uint64_t global_row = (slot == 8u)
         ? (uint64_t)row
@@ -2104,11 +2397,273 @@ void qwen4_moe_gemv_q34_q8_1(const uint8_t* __restrict__ W_exps,
     const uint8_t* mp_row = W + total_blocks * qb + (global_row * nb) * mb;
 
     float acc = 0.0f;
-    for (uint32_t b = 0; b < nb; b++) {
-        acc += dot_soa_q34_sub32(qp_row, mp_row, b, sub, &x_base[b * 8u + sub], gt);
+    if (gt == 21u) {
+        for (uint32_t b = 0; b < nb; b++) {
+            const uint8_t* mp = mp_row + (uint64_t)b * 14u;
+            float d = fp16_to_f32((uint16_t)mp[0] | ((uint16_t)mp[1] << 8));
+            uint32_t qh = mp[2u + sub];
+            uint32_t scb = mp[10u + (sub >> 1)];
+            float dl = d * (1.0f + 2.0f * (float)((sub & 1u) ? (scb >> 4) : (scb & 0xFu)));
+            const uint8_t* qp = qp_row + (uint64_t)b * 96u;
+            uint32_t qlo = *(const uint32_t*)(qp + sub * 8u);
+            uint32_t qhi = *(const uint32_t*)(qp + sub * 8u + 4u);
+            uint32_t sgn = *(const uint32_t*)(qp + 64u + sub * 4u);
+            const block_q8_1_exact* xb = &x_base[b * 8u + sub];
+            const int32_t* x4 = (const int32_t*)xb->qs;
+            int32_t idot = 0;
+            uint32_t g0 = lds_iq3_grid[(qlo & 0xFFu) | ((qh << 8) & 256u)];
+            uint32_t g1 = lds_iq3_grid[((qlo >> 8) & 0xFFu) | ((qh << 7) & 256u)];
+            uint32_t g2 = lds_iq3_grid[((qlo >> 16) & 0xFFu) | ((qh << 6) & 256u)];
+            uint32_t g3 = lds_iq3_grid[((qlo >> 24) & 0xFFu) | ((qh << 5) & 256u)];
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(g0, sgn & 15u), 1, x4[0], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(g1, (sgn >> 4) & 15u), 1, x4[1], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(g2, (sgn >> 8) & 15u), 1, x4[2], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(g3, (sgn >> 12) & 15u), 1, x4[3], idot, 0);
+            uint32_t g4 = lds_iq3_grid[(qhi & 0xFFu) | ((qh << 4) & 256u)];
+            uint32_t g5 = lds_iq3_grid[((qhi >> 8) & 0xFFu) | ((qh << 3) & 256u)];
+            uint32_t g6 = lds_iq3_grid[((qhi >> 16) & 0xFFu) | ((qh << 2) & 256u)];
+            uint32_t g7 = lds_iq3_grid[((qhi >> 24) & 0xFFu) | ((qh << 1) & 256u)];
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(g4, (sgn >> 16) & 15u), 1, x4[4], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(g5, (sgn >> 20) & 15u), 1, x4[5], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(g6, (sgn >> 24) & 15u), 1, x4[6], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(g7, (sgn >> 28) & 15u), 1, x4[7], idot, 0);
+            acc += dl * xb->d * (float)idot;
+        }
+    } else if (gt == 18u) {
+        for (uint32_t b = 0; b < nb; b++) {
+            float d = fp16_to_f32(((const uint16_t*)mp_row)[b]);
+            const uint8_t* qp = qp_row + (uint64_t)b * 96u;
+            uint32_t qlo = *(const uint32_t*)(qp + sub * 8u);
+            uint32_t qhi = *(const uint32_t*)(qp + sub * 8u + 4u);
+            uint32_t aux = *(const uint32_t*)(qp + 64u + sub * 4u);
+            float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+            const block_q8_1_exact* xb = &x_base[b * 8u + sub];
+            const int32_t* x4 = (const int32_t*)xb->qs;
+            int32_t idot = 0;
+            uint8_t s0 = ksigns_iq2xs[aux & 127u];
+            uint8_t s1 = ksigns_iq2xs[(aux >> 7) & 127u];
+            uint8_t s2 = ksigns_iq2xs[(aux >> 14) & 127u];
+            uint8_t s3 = ksigns_iq2xs[(aux >> 21) & 127u];
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[qlo & 0xFFu], s0 & 15u), 1, x4[0], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qlo >> 8) & 0xFFu], s0 >> 4), 1, x4[1], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qlo >> 16) & 0xFFu], s1 & 15u), 1, x4[2], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qlo >> 24) & 0xFFu], s1 >> 4), 1, x4[3], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[qhi & 0xFFu], s2 & 15u), 1, x4[4], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qhi >> 8) & 0xFFu], s2 >> 4), 1, x4[5], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qhi >> 16) & 0xFFu], s3 & 15u), 1, x4[6], idot, 0);
+            idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qhi >> 24) & 0xFFu], s3 >> 4), 1, x4[7], idot, 0);
+            acc += db * xb->d * (float)idot;
+        }
+    } else {
+        for (uint32_t b = 0; b < nb; b++) {
+            acc += dot_soa_q34_sub32(qp_row, mp_row, b, sub, &x_base[b * 8u + sub], gt);
+        }
     }
     float res = subwave8_sum(acc);
     if (sub == 0u) Y[((uint64_t)m * 9u + slot) * out_dim + row] = res;
+}
+
+// Fused MoE Gate + Up + SwiGLU + Q8_1 (IQ3_S/IQ3_XXS routed + Q5_K shared):
+// Eliminates d_moe_gate & d_moe_up DRAM traffic + 80 kernel launches!
+// Grid: (ffn_dim / 32, 9, M), Block: (256, 1, 1) — 32 rows/WG = 1 exact Q8_1 block!
+static __attribute__((address_space(3), loader_uninitialized)) float lds_moe_sw[32];
+
+static inline float dot_iq3s_lds_sub32(const uint8_t* qp_row, const uint8_t* mp_row,
+                                       uint32_t b, uint32_t sub, const block_q8_1_exact* xb) {
+    const uint8_t* mp = mp_row + (uint64_t)b * 14u;
+    float d = fp16_to_f32((uint16_t)mp[0] | ((uint16_t)mp[1] << 8));
+    uint32_t qh = mp[2u + sub];
+    uint32_t scb = mp[10u + (sub >> 1)];
+    float dl = d * (1.0f + 2.0f * (float)((sub & 1u) ? (scb >> 4) : (scb & 0xFu)));
+    const uint8_t* qp = qp_row + (uint64_t)b * 96u;
+    uint32_t qlo = *(const uint32_t*)(qp + sub * 8u);
+    uint32_t qhi = *(const uint32_t*)(qp + sub * 8u + 4u);
+    uint32_t sgn = *(const uint32_t*)(qp + 64u + sub * 4u);
+    const int32_t* x4 = (const int32_t*)xb->qs;
+    int32_t idot = 0;
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qlo & 0xFFu) | ((qh << 8) & 256u)], sgn & 15u), 1, x4[0], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[((qlo >> 8) & 0xFFu) | ((qh << 7) & 256u)], (sgn >> 4) & 15u), 1, x4[1], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[((qlo >> 16) & 0xFFu) | ((qh << 6) & 256u)], (sgn >> 8) & 15u), 1, x4[2], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[((qlo >> 24) & 0xFFu) | ((qh << 5) & 256u)], (sgn >> 12) & 15u), 1, x4[3], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qhi & 0xFFu) | ((qh << 4) & 256u)], (sgn >> 16) & 15u), 1, x4[4], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[((qhi >> 8) & 0xFFu) | ((qh << 3) & 256u)], (sgn >> 20) & 15u), 1, x4[5], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[((qhi >> 16) & 0xFFu) | ((qh << 2) & 256u)], (sgn >> 24) & 15u), 1, x4[6], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[((qhi >> 24) & 0xFFu) | ((qh << 1) & 256u)], (sgn >> 28) & 15u), 1, x4[7], idot, 0);
+    return dl * xb->d * (float)idot;
+}
+
+static inline float dot_iq3xxs_lds_sub32(const uint8_t* qp_row, const uint8_t* mp_row,
+                                         uint32_t b, uint32_t sub, const block_q8_1_exact* xb) {
+    float d = fp16_to_f32(((const uint16_t*)mp_row)[b]);
+    const uint8_t* qp = qp_row + (uint64_t)b * 96u;
+    uint32_t qlo = *(const uint32_t*)(qp + sub * 8u);
+    uint32_t qhi = *(const uint32_t*)(qp + sub * 8u + 4u);
+    uint32_t aux = *(const uint32_t*)(qp + 64u + sub * 4u);
+    float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+    const int32_t* x4 = (const int32_t*)xb->qs;
+    int32_t idot = 0;
+    uint8_t s0 = ksigns_iq2xs[aux & 127u];
+    uint8_t s1 = ksigns_iq2xs[(aux >> 7) & 127u];
+    uint8_t s2 = ksigns_iq2xs[(aux >> 14) & 127u];
+    uint8_t s3 = ksigns_iq2xs[(aux >> 21) & 127u];
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[qlo & 0xFFu], s0 & 15u), 1, x4[0], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qlo >> 8) & 0xFFu], s0 >> 4), 1, x4[1], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qlo >> 16) & 0xFFu], s1 & 15u), 1, x4[2], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qlo >> 24) & 0xFFu], s1 >> 4), 1, x4[3], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[qhi & 0xFFu], s2 & 15u), 1, x4[4], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qhi >> 8) & 0xFFu], s2 >> 4), 1, x4[5], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qhi >> 16) & 0xFFu], s3 & 15u), 1, x4[6], idot, 0);
+    idot = __builtin_amdgcn_sudot4(1, swar_apply_signs4(lds_iq3_grid[(qhi >> 24) & 0xFFu], s3 >> 4), 1, x4[7], idot, 0);
+    return db * xb->d * (float)idot;
+}
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_moe_gate_up_swiglu_q34_q8_1(const uint8_t* __restrict__ W_gate_exps,
+                                       const uint8_t* __restrict__ W_gate_sh,
+                                       const uint8_t* __restrict__ W_up_exps,
+                                       const uint8_t* __restrict__ W_up_sh,
+                                       const block_q8_1_exact* __restrict__ X,
+                                       const uint32_t* __restrict__ topk_idx,
+                                       block_q8_1_exact* __restrict__ Y_q8,
+                                       uint32_t ffn_dim, uint32_t in_dim,
+                                       uint32_t n_experts, uint32_t gtype_exp, uint32_t gtype_sh) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t slot = __builtin_amdgcn_workgroup_id_y();
+    uint32_t gt = (slot == 8u) ? gtype_sh : gtype_exp;
+    if (gt == 21u) {
+        lds_iq3_grid[tid] = iq3s_grid[tid];
+        lds_iq3_grid[tid + 256u] = iq3s_grid[tid + 256u];
+        LDS_BARRIER();
+    } else if (gt == 18u) {
+        lds_iq3_grid[tid] = iq3xxs_grid[tid];
+        LDS_BARRIER();
+    }
+    uint32_t sub = tid & 7u;
+    uint32_t row_in_wg = tid >> 3;
+    uint32_t wg_x = __builtin_amdgcn_workgroup_id_x();
+    uint32_t row = wg_x * 32u + row_in_wg;
+    uint32_t m = __builtin_amdgcn_workgroup_id_z();
+    if (row >= ffn_dim) return;
+
+    uint32_t nb = in_dim >> 8;
+    const block_q8_1_exact* x_base = X + (uint64_t)m * (in_dim >> 5);
+    const uint8_t* Wg = (slot == 8u) ? W_gate_sh : W_gate_exps;
+    const uint8_t* Wu = (slot == 8u) ? W_up_sh : W_up_exps;
+    uint64_t total_rows = (slot == 8u) ? (uint64_t)ffn_dim : (uint64_t)n_experts * ffn_dim;
+    uint64_t global_row = (slot == 8u)
+        ? (uint64_t)row
+        : ((uint64_t)topk_idx[(uint64_t)m * 8u + slot] * ffn_dim + row);
+
+    uint32_t qb = soa_qb_256(gt);
+    uint32_t mb = soa_mb_256(gt);
+    uint64_t total_blocks = total_rows * nb;
+    const uint8_t* qpg = Wg + (global_row * nb) * qb;
+    const uint8_t* mpg = Wg + total_blocks * qb + (global_row * nb) * mb;
+    const uint8_t* qpu = Wu + (global_row * nb) * qb;
+    const uint8_t* mpu = Wu + total_blocks * qb + (global_row * nb) * mb;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    if (gt == 21u) {
+        for (uint32_t b = 0; b < nb; b++) {
+            const block_q8_1_exact* xb = &x_base[b * 8u + sub];
+            acc_g += dot_iq3s_lds_sub32(qpg, mpg, b, sub, xb);
+            acc_u += dot_iq3s_lds_sub32(qpu, mpu, b, sub, xb);
+        }
+    } else if (gt == 18u) {
+        for (uint32_t b = 0; b < nb; b++) {
+            const block_q8_1_exact* xb = &x_base[b * 8u + sub];
+            acc_g += dot_iq3xxs_lds_sub32(qpg, mpg, b, sub, xb);
+            acc_u += dot_iq3xxs_lds_sub32(qpu, mpu, b, sub, xb);
+        }
+    } else {
+        for (uint32_t b = 0; b < nb; b++) {
+            const block_q8_1_exact* xb = &x_base[b * 8u + sub];
+            acc_g += dot_soa_q5k_sub32(qpg, mpg, b, sub, xb);
+            acc_u += dot_soa_q5k_sub32(qpu, mpu, b, sub, xb);
+        }
+    }
+    float g = subwave8_sum(acc_g);
+    float u = subwave8_sum(acc_u);
+    if (sub == 0u) lds_moe_sw[row_in_wg] = fast_silu(g) * u;
+    LDS_BARRIER();
+    if (tid < 32u) {
+        q8_1_store_sub32(lds_moe_sw[tid], tid, &Y_q8[((uint64_t)m * 9u + slot) * (ffn_dim >> 5) + wg_x]);
+    }
+}
+
+// Fused MoE Down + Weighted Reduce across all 9 slots (8 routed + 1 shared) -> y[M, dim]
+// Grid: (out_dim / 16, M, 1) = (128, M, 1), Block: (256, 1, 1) -> subwave16 (16 rows/WG, loads LUT ONCE!)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_moe_down_reduce_q34_q8_1(const uint8_t* __restrict__ W_exps,
+                                    const uint8_t* __restrict__ W_shared,
+                                    const block_q8_1_exact* __restrict__ X_slots, // [M, 9, in_dim/32]
+                                    const uint32_t* __restrict__ topk_idx,        // [M, 8]
+                                    const float* __restrict__ topk_w,             // [M, 9]
+                                    float* __restrict__ Y,                        // [M, out_dim]
+                                    uint32_t out_dim, uint32_t in_dim,
+                                    uint32_t n_experts, uint32_t gtype_exp, uint32_t gtype_sh) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    if (gtype_exp == 21u) {
+        lds_iq3_grid[tid] = iq3s_grid[tid];
+        lds_iq3_grid[tid + 256u] = iq3s_grid[tid + 256u];
+        LDS_BARRIER();
+    } else if (gtype_exp == 18u) {
+        lds_iq3_grid[tid] = iq3xxs_grid[tid];
+        LDS_BARRIER();
+    }
+    uint32_t sub16 = tid & 15u;
+    uint32_t sub = tid & 7u;
+    uint32_t b_init = (sub16 >> 3);
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 16u + (tid >> 4);
+    uint32_t m = __builtin_amdgcn_workgroup_id_y();
+    if (row >= out_dim) return;
+
+    uint32_t nb = in_dim >> 8;
+    uint32_t x_nb = in_dim >> 5;
+    uint32_t qb_e = soa_qb_256(gtype_exp);
+    uint32_t mb_e = soa_mb_256(gtype_exp);
+    uint64_t tot_e = (uint64_t)n_experts * out_dim * nb;
+
+    float acc = 0.0f;
+    for (uint32_t slot = 0; slot < 8u; slot++) {
+        uint32_t e = topk_idx[(uint64_t)m * 8u + slot];
+        float w = topk_w[(uint64_t)m * 9u + slot];
+        uint64_t grow = (uint64_t)e * out_dim + row;
+        const uint8_t* qp_row = W_exps + (grow * nb) * qb_e;
+        const uint8_t* mp_row = W_exps + tot_e * qb_e + (grow * nb) * mb_e;
+        const block_q8_1_exact* x_base = X_slots + ((uint64_t)m * 9u + slot) * x_nb;
+        float s_dot = 0.0f;
+        for (uint32_t b = b_init; b < nb; b += 2u) {
+            const block_q8_1_exact* xb = &x_base[b * 8u + sub];
+            if (gtype_exp == 21u) s_dot += dot_iq3s_lds_sub32(qp_row, mp_row, b, sub, xb);
+            else s_dot += dot_iq3xxs_lds_sub32(qp_row, mp_row, b, sub, xb);
+        }
+        acc += w * s_dot;
+    }
+    // Slot 8: shared expert (Q5_K)
+    {
+        float w = topk_w[(uint64_t)m * 9u + 8u];
+        uint32_t qb_s = soa_qb_256(gtype_sh);
+        uint32_t mb_s = soa_mb_256(gtype_sh);
+        uint64_t tot_s = (uint64_t)out_dim * nb;
+        const uint8_t* qp_row = W_shared + ((uint64_t)row * nb) * qb_s;
+        const uint8_t* mp_row = W_shared + tot_s * qb_s + ((uint64_t)row * nb) * mb_s;
+        const block_q8_1_exact* x_base = X_slots + ((uint64_t)m * 9u + 8u) * x_nb;
+        float s_dot = 0.0f;
+        for (uint32_t b = b_init; b < nb; b += 2u) {
+            s_dot += dot_soa_q5k_sub32(qp_row, mp_row, b, sub, &x_base[b * 8u + sub]);
+        }
+        acc += w * s_dot;
+    }
+    // Subwave16 reduction (subwave8 + XOR 8)
+    acc = subwave8_sum(acc);
+    uint32_t lane = tid & 63u;
+    union { float f; int i; } u; u.f = acc;
+    u.i = __builtin_amdgcn_ds_bpermute((int)((lane ^ 8u) << 2), u.i);
+    acc += u.f;
+    if (sub16 == 0u) Y[(uint64_t)m * out_dim + row] = acc;
 }
 
 // GPU Expert Grouping for Prefill: bucket T*8 (tok, slot) pairs by expert_id [0..255]
