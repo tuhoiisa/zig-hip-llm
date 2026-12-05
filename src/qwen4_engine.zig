@@ -56,6 +56,10 @@ pub const Qwen4DecodeKernels = struct {
     gemv_q4_0_q8_1: hip.hipFunction_t,
     moe_gemv_iq2_q8_1: hip.hipFunction_t,
     moe_gemv_q34_q8_1: hip.hipFunction_t,
+    moe_group_sort: hip.hipFunction_t,
+    moe_grouped_q34_q8_1: hip.hipFunction_t,
+    scatter_shexp: hip.hipFunction_t,
+    shexp_swiglu: hip.hipFunction_t,
     mtp_eh_concat_q8_1: hip.hipFunction_t,
     inc_pos: hip.hipFunction_t,
     argmax: hip.hipFunction_t,
@@ -106,6 +110,10 @@ pub const Qwen4DecodeKernels = struct {
             .gemv_q4_0_q8_1 = try getF(rt, hmod, "qwen4_gemv_q4_0_q8_1"),
             .moe_gemv_iq2_q8_1 = try getF(rt, hmod, "qwen4_moe_gemv_iq2_q8_1"),
             .moe_gemv_q34_q8_1 = try getF(rt, hmod, "qwen4_moe_gemv_q34_q8_1"),
+            .moe_group_sort = try getF(rt, hmod, "qwen4_moe_group_sort_u32"),
+            .moe_grouped_q34_q8_1 = try getF(rt, hmod, "qwen4_moe_grouped_q34_q8_1"),
+            .scatter_shexp = try getF(rt, hmod, "qwen4_scatter_shexp_f32"),
+            .shexp_swiglu = try getF(rt, hmod, "qwen4_shexp_swiglu_f32"),
             .mtp_eh_concat_q8_1 = try getF(rt, hmod, "mtp_eh_concat_q8_1_f32"),
             .inc_pos = try getF(rt, hmod, "qwen4_inc_pos_u32"),
             .argmax = try getF(rt, hmod, "qwen4_argmax_f32"),
@@ -208,11 +216,11 @@ pub const MtpWeights = struct {
 };
 
 pub const HostStaging = struct {
-    tok_ids: [64]u32 = @splat(0),
+    tok_ids: [128]u32 = @splat(0),
     pos: u32 = 0,
     out_ids: [4]u32 = @splat(0),
-    // 72 KiB pinned staging for CPU-gathered PLE IQ4_NL rows (up to 64 tokens x 1,152 B/tok)
-    ple_rows: [73728]u8 align(64) = @splat(0),
+    // 144 KiB pinned staging for CPU-gathered PLE IQ4_NL rows (up to 128 tokens x 1,152 B/tok)
+    ple_rows: [147456]u8 align(64) = @splat(0),
 };
 
 pub const PrefillScratch = struct {
@@ -248,6 +256,11 @@ pub const PrefillScratch = struct {
     moe_up: ?*anyopaque = null,
     moe_act_q8: ?*anyopaque = null,
     moe_down: ?*anyopaque = null,
+    exp_off: ?*anyopaque = null,
+    exp_cnt: ?*anyopaque = null,
+    pair_tok: ?*anyopaque = null,
+    pair_slot: ?*anyopaque = null,
+    shexp_tmp: ?*anyopaque = null,
     a_f16: ?*anyopaque = null,
     w_f16: ?*anyopaque = null,
 };
@@ -753,7 +766,7 @@ pub const Qwen4Engine = struct {
         self.d_x = try self.rt.alloc(4 * 2048 * 4);
         self.d_xq8 = try self.rt.alloc(4 * 64 * 40);
         self.d_y = try self.rt.alloc(4 * 2048 * 4);
-        self.d_ple_staged = try self.rt.alloc(73728);
+        self.d_ple_staged = try self.rt.alloc(147456);
         self.d_ple_e = try self.rt.alloc(4 * 2048 * 4);
         self.d_ple_eq8 = try self.rt.alloc(4 * 64 * 40);
         self.d_ple_k = try self.rt.alloc(4 * 8192 * 4);
@@ -788,7 +801,7 @@ pub const Qwen4Engine = struct {
 
     pub fn initPrefill(self: *Qwen4Engine, prefill_hsaco_path: [*:0]const u8) !void {
         self.pk = try Qwen4PrefillKernels.load(&self.rt, prefill_hsaco_path);
-        const C: usize = 64;
+        const C: usize = 128;
         self.ps = .{
             .ready = true,
             .tok_ids = try self.rt.alloc(C * 4),
@@ -822,6 +835,11 @@ pub const Qwen4Engine = struct {
             .moe_up = try self.rt.alloc(C * 9 * 512 * 4),
             .moe_act_q8 = try self.rt.alloc(C * 9 * 16 * 40),
             .moe_down = try self.rt.alloc(C * 9 * 2048 * 4),
+            .exp_off = try self.rt.alloc(256 * 4),
+            .exp_cnt = try self.rt.alloc(256 * 4),
+            .pair_tok = try self.rt.alloc(C * 8 * 4),
+            .pair_slot = try self.rt.alloc(C * 8 * 4),
+            .shexp_tmp = try self.rt.alloc(C * 2048 * 4),
             .a_f16 = try self.rt.alloc(C * 8192 * 2),
             .w_f16 = try self.rt.alloc(12288 * 2048 * 2),
         };
@@ -984,7 +1002,8 @@ pub const Qwen4Engine = struct {
             },
             .Q6_K => {
                 var x_a = x_q8;
-                var args = [_]?*anyopaque{ @ptrCast(&w_a), @ptrCast(&x_a), @ptrCast(&y_a), @ptrCast(&m_a), @ptrCast(&o_a), @ptrCast(&i_a) };
+                var tr_a: u32 = if (w.rows > 0) w.rows else out_dim;
+                var args = [_]?*anyopaque{ @ptrCast(&w_a), @ptrCast(&x_a), @ptrCast(&y_a), @ptrCast(&m_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&tr_a) };
                 try self.rt.launch(self.dk.gemv_q6_k_q8_1, (out_dim + 31) / 32, 1, 1, 256, 1, 1, 0, self.stream, &args);
             },
             .Q5_K => {
@@ -1319,8 +1338,8 @@ pub const Qwen4Engine = struct {
         return self.h_stage.out_ids[0];
     }
 
-    /// Populate blk.40 MTP KV cache at `mtp_pos` using current `d_R` (trunk h_{mtp_pos}) and `next_tok`.
-    fn updateMtpKv(self: *Qwen4Engine, next_tok: u32, mtp_pos: u32) !void {
+    /// Populate blk.40 MTP KV cache at `mtp_pos` using `h_ptr` (trunk h_{mtp_pos}) and `next_tok`.
+    fn updateMtpKvFromR(self: *Qwen4Engine, next_tok: u32, mtp_pos: u32, h_ptr: ?*anyopaque) !void {
         if (!self.mtp.enabled) return;
         const dim = self.cfg.hidden_size;
         const zc: u32 = if (self.zero_centered_norm) 1 else 0;
@@ -1338,7 +1357,7 @@ pub const Qwen4Engine = struct {
             try self.rt.launch(self.dk.embed_init_hc, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
         }
         {
-            var e_a = self.d_x; var rf_a = saved_R; var we_a = self.mtp.enorm; var wh_a = self.mtp.hnorm;
+            var e_a = self.d_x; var rf_a = h_ptr; var we_a = self.mtp.enorm; var wh_a = self.mtp.hnorm;
             var eo_a = self.d_mtp_eh; var eq_a = self.d_mtp_eh_q8; var d_a = dim; var eps_a = self.cfg.rms_norm_eps; var z_a = zc;
             var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&rf_a), @ptrCast(&we_a), @ptrCast(&wh_a), @ptrCast(&eo_a), @ptrCast(&eq_a), @ptrCast(&d_a), @ptrCast(&eps_a), @ptrCast(&z_a) };
             try self.rt.launch(self.dk.mtp_eh_concat_q8_1, 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
@@ -1432,40 +1451,104 @@ pub const Qwen4Engine = struct {
             try self.rt.launch(self.dk.moe_router, 1, clen, 1, 256, 1, 1, 0, self.stream, &args);
         }
         const use_iq2_g = (lw.ffn_gate_exps.gtype == .IQ2_XXS or lw.ffn_gate_exps.gtype == .IQ2_XS or lw.ffn_gate_exps.gtype == .IQ2_S or lw.ffn_gate_exps.gtype == .Q2_K);
-        const fn_gu = if (use_iq2_g) self.dk.moe_gemv_iq2_q8_1 else self.dk.moe_gemv_q34_q8_1;
-        {
-            var we_a = lw.ffn_gate_exps.ptr; var ws_a = lw.ffn_gate_shexp.ptr; var x_a = self.ps.xq8;
-            var ti_a = self.ps.topk_idx; var y_a = self.ps.moe_gate;
-            var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
-            var ge_a: u32 = @intFromEnum(lw.ffn_gate_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_gate_shexp.gtype);
-            var xps_a: u32 = 0;
-            var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
-            try self.rt.launch(fn_gu, (ffn + 31) / 32, 9, clen, 256, 1, 1, 0, self.stream, &args);
-        }
-        {
-            var we_a = lw.ffn_up_exps.ptr; var ws_a = lw.ffn_up_shexp.ptr; var x_a = self.ps.xq8;
-            var ti_a = self.ps.topk_idx; var y_a = self.ps.moe_up;
-            var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
-            var ge_a: u32 = @intFromEnum(lw.ffn_up_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_up_shexp.gtype);
-            var xps_a: u32 = 0;
-            var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
-            try self.rt.launch(fn_gu, (ffn + 31) / 32, 9, clen, 256, 1, 1, 0, self.stream, &args);
-        }
-        {
-            var g_a = self.ps.moe_gate; var u_a = self.ps.moe_up; var q_a = self.ps.moe_act_q8; var f_a = ffn;
-            var args = [_]?*anyopaque{ @ptrCast(&g_a), @ptrCast(&u_a), @ptrCast(&q_a), @ptrCast(&f_a) };
-            try self.rt.launch(self.dk.swiglu_q8_1, (ffn + 255) / 256, 9, clen, 256, 1, 1, 0, self.stream, &args);
-        }
-        const use_iq2_d = (lw.ffn_down_exps.gtype == .IQ2_XXS or lw.ffn_down_exps.gtype == .IQ2_XS or lw.ffn_down_exps.gtype == .IQ2_S or lw.ffn_down_exps.gtype == .Q2_K);
-        const fn_dn = if (use_iq2_d) self.dk.moe_gemv_iq2_q8_1 else self.dk.moe_gemv_q34_q8_1;
-        {
-            var we_a = lw.ffn_down_exps.ptr; var ws_a = lw.ffn_down_shexp.ptr; var x_a = self.ps.moe_act_q8;
-            var ti_a = self.ps.topk_idx; var y_a = self.ps.moe_down;
-            var o_a = dim; var i_a = ffn; var ne_a = self.cfg.n_expert;
-            var ge_a: u32 = @intFromEnum(lw.ffn_down_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_down_shexp.gtype);
-            var xps_a: u32 = 1;
-            var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
-            try self.rt.launch(fn_dn, (dim + 31) / 32, 9, clen, 256, 1, 1, 0, self.stream, &args);
+        if (!use_iq2_g) {
+            // 1. Bucket all clen*8 (tok, slot) pairs by expert_id [0..255] on GPU
+            {
+                var ti_a = self.ps.topk_idx; var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt;
+                var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot; var t_a = clen;
+                var args = [_]?*anyopaque{ @ptrCast(&ti_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&t_a) };
+                try self.rt.launch(self.dk.moe_group_sort, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            // 2. Grouped routed gate & up (1 expert per WG_y, up to 4x weight reuse!)
+            {
+                var we_a = lw.ffn_gate_exps.ptr; var x_a = self.ps.xq8;
+                var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt; var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot;
+                var y_a = self.ps.moe_gate; var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_gate_exps.gtype); var xps_a: u32 = 0;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&x_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&xps_a) };
+                try self.rt.launch(self.dk.moe_grouped_q34_q8_1, (ffn + 31) / 32, 256, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var we_a = lw.ffn_up_exps.ptr; var x_a = self.ps.xq8;
+                var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt; var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot;
+                var y_a = self.ps.moe_up; var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_up_exps.gtype); var xps_a: u32 = 0;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&x_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&xps_a) };
+                try self.rt.launch(self.dk.moe_grouped_q34_q8_1, (ffn + 31) / 32, 256, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            // 3. Shared expert gate & up via Wave32 WMMA -> scatter into slot 8
+            try self.launchPrefillGemm(lw.ffn_gate_shexp, self.ps.x, self.ps.shexp_tmp, clen, ffn, dim);
+            {
+                var s_a = self.ps.shexp_tmp; var y_a = self.ps.moe_gate; var o_a = ffn;
+                var args = [_]?*anyopaque{ @ptrCast(&s_a), @ptrCast(&y_a), @ptrCast(&o_a) };
+                try self.rt.launch(self.dk.scatter_shexp, (ffn + 255) / 256, clen, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            try self.launchPrefillGemm(lw.ffn_up_shexp, self.ps.x, self.ps.shexp_tmp, clen, ffn, dim);
+            {
+                var s_a = self.ps.shexp_tmp; var y_a = self.ps.moe_up; var o_a = ffn;
+                var args = [_]?*anyopaque{ @ptrCast(&s_a), @ptrCast(&y_a), @ptrCast(&o_a) };
+                try self.rt.launch(self.dk.scatter_shexp, (ffn + 255) / 256, clen, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            // 4. SwiGLU for routed slots + FP32 SwiGLU for WMMA shared down
+            {
+                var g_a = self.ps.moe_gate; var u_a = self.ps.moe_up; var q_a = self.ps.moe_act_q8; var f_a = ffn;
+                var args = [_]?*anyopaque{ @ptrCast(&g_a), @ptrCast(&u_a), @ptrCast(&q_a), @ptrCast(&f_a) };
+                try self.rt.launch(self.dk.swiglu_q8_1, (ffn + 255) / 256, 9, clen, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var g_a = self.ps.moe_gate; var u_a = self.ps.moe_up; var o_a = self.ps.shexp_tmp; var f_a = ffn;
+                var args = [_]?*anyopaque{ @ptrCast(&g_a), @ptrCast(&u_a), @ptrCast(&o_a), @ptrCast(&f_a) };
+                try self.rt.launch(self.dk.shexp_swiglu, (ffn + 255) / 256, clen, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            // 5. Grouped routed down + WMMA shared down -> scatter into slot 8
+            {
+                var we_a = lw.ffn_down_exps.ptr; var x_a = self.ps.moe_act_q8;
+                var eo_a = self.ps.exp_off; var ec_a = self.ps.exp_cnt; var pt_a = self.ps.pair_tok; var ps_a = self.ps.pair_slot;
+                var y_a = self.ps.moe_down; var o_a = dim; var i_a = ffn; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_down_exps.gtype); var xps_a: u32 = 1;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&x_a), @ptrCast(&eo_a), @ptrCast(&ec_a), @ptrCast(&pt_a), @ptrCast(&ps_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&xps_a) };
+                try self.rt.launch(self.dk.moe_grouped_q34_q8_1, (dim + 31) / 32, 256, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            try self.launchPrefillGemm(lw.ffn_down_shexp, self.ps.shexp_tmp, self.ps.y, clen, dim, ffn);
+            {
+                var s_a = self.ps.y; var y_a = self.ps.moe_down; var o_a = dim;
+                var args = [_]?*anyopaque{ @ptrCast(&s_a), @ptrCast(&y_a), @ptrCast(&o_a) };
+                try self.rt.launch(self.dk.scatter_shexp, (dim + 255) / 256, clen, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+        } else {
+            const fn_gu = self.dk.moe_gemv_iq2_q8_1;
+            {
+                var we_a = lw.ffn_gate_exps.ptr; var ws_a = lw.ffn_gate_shexp.ptr; var x_a = self.ps.xq8;
+                var ti_a = self.ps.topk_idx; var y_a = self.ps.moe_gate;
+                var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_gate_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_gate_shexp.gtype);
+                var xps_a: u32 = 0;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
+                try self.rt.launch(fn_gu, (ffn + 31) / 32, 9, clen, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var we_a = lw.ffn_up_exps.ptr; var ws_a = lw.ffn_up_shexp.ptr; var x_a = self.ps.xq8;
+                var ti_a = self.ps.topk_idx; var y_a = self.ps.moe_up;
+                var o_a = ffn; var i_a = dim; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_up_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_up_shexp.gtype);
+                var xps_a: u32 = 0;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
+                try self.rt.launch(fn_gu, (ffn + 31) / 32, 9, clen, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var g_a = self.ps.moe_gate; var u_a = self.ps.moe_up; var q_a = self.ps.moe_act_q8; var f_a = ffn;
+                var args = [_]?*anyopaque{ @ptrCast(&g_a), @ptrCast(&u_a), @ptrCast(&q_a), @ptrCast(&f_a) };
+                try self.rt.launch(self.dk.swiglu_q8_1, (ffn + 255) / 256, 9, clen, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var we_a = lw.ffn_down_exps.ptr; var ws_a = lw.ffn_down_shexp.ptr; var x_a = self.ps.moe_act_q8;
+                var ti_a = self.ps.topk_idx; var y_a = self.ps.moe_down;
+                var o_a = dim; var i_a = ffn; var ne_a = self.cfg.n_expert;
+                var ge_a: u32 = @intFromEnum(lw.ffn_down_exps.gtype); var gs_a: u32 = @intFromEnum(lw.ffn_down_shexp.gtype);
+                var xps_a: u32 = 1;
+                var args = [_]?*anyopaque{ @ptrCast(&we_a), @ptrCast(&ws_a), @ptrCast(&x_a), @ptrCast(&ti_a), @ptrCast(&y_a), @ptrCast(&o_a), @ptrCast(&i_a), @ptrCast(&ne_a), @ptrCast(&ge_a), @ptrCast(&gs_a), @ptrCast(&xps_a) };
+                try self.rt.launch(fn_gu, (dim + 31) / 32, 9, clen, 256, 1, 1, 0, self.stream, &args);
+            }
         }
         {
             var md_a = self.ps.moe_down; var tw_a = self.ps.topk_w; var y_a = self.ps.y; var d_a = dim;
@@ -1617,7 +1700,7 @@ pub const Qwen4Engine = struct {
         if (!self.mtp.enabled) {
             if (self.pk != null and self.ps.ready) {
                 while (i + 16 < tokens.len) {
-                    const clen = @min(@as(usize, 64), tokens.len - 1 - i);
+                    const clen = @min(@as(usize, 128), tokens.len - 1 - i);
                     try self.prefillChunkWmma(tokens[i .. i + clen]);
                     i += clen;
                 }
@@ -1649,7 +1732,7 @@ pub const Qwen4Engine = struct {
         while (i < tokens.len) : (i += 1) {
             const t = tokens[i];
             if (self.mtp.enabled and self.pos > 0) {
-                try self.updateMtpKv(t, self.pos - 1);
+                try self.updateMtpKvFromR(t, self.pos - 1, self.d_R);
             }
             last_tok = try self.stepToken(t);
         }
@@ -1723,7 +1806,7 @@ pub const Qwen4Engine = struct {
         if (!self.mtp.enabled or out_drafts.len == 0) return 0;
         const dim = self.cfg.hidden_size;
         const zc: u32 = if (self.zero_centered_norm) 1 else 0;
-        const lm_rows: u32 = self.n_vocab;
+        const lm_rows: u32 = if (self.mtp_shortlist > 0 and self.mtp_shortlist < self.n_vocab) self.mtp_shortlist else self.n_vocab;
         var cur_tok = anchor_tok;
         const depth = @min(out_drafts.len, 3);
 
@@ -1892,15 +1975,22 @@ pub const Qwen4Engine = struct {
                 try self.rollbackMtpState(pos_before, prev1_before, prev2_before, block_tokens[0 .. n_accept + 1]);
             }
         } else {
-            // All drafts accepted: advance PLE history & pos for all M tokens, and copy last row of d_R into slot 0
+            // All drafts accepted: plug mtp_k_cache for every accepted draft using exact trunk d_R[a],
+            // advance PLE history & pos for all M tokens, and copy last row of d_R into slot 0.
+            const r_row_bytes: usize = 4 * @as(usize, self.cfg.hidden_size) * 4;
+            for (0..n_accept) |a| {
+                const h_a: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_R.?) + a * r_row_bytes);
+                try self.updateMtpKvFromR(block_tokens[a + 1], pos_before + @as(u32, @intCast(a)), h_a);
+            }
             for (block_tokens) |tok| {
                 self.ple_prev2 = self.ple_prev1;
                 self.ple_prev1 = tok;
             }
-            const r_row_bytes: usize = 4 * @as(usize, self.cfg.hidden_size) * 4;
             const src_last: ?*anyopaque = @ptrFromInt(@intFromPtr(self.d_R.?) + (M - 1) * r_row_bytes);
             try hip.check(self.rt.hipMemcpyAsync(self.d_R, src_last, r_row_bytes, hip.hipMemcpyDeviceToDevice, self.stream));
             self.pos = pos_before + @as(u32, @intCast(M));
+            self.h_stage.pos = self.pos;
+            try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
         }
 
         return .{ .n_accept = n_accept, .bonus_tok = bonus_tok };

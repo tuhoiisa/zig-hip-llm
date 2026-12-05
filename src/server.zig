@@ -493,6 +493,8 @@ fn handleQwen4ChatCompletions(
 
     const t_gen0 = nowNs();
     var gen_count: usize = 0;
+    var mtp_acc_tot: usize = 0;
+    var mtp_draft_tot: usize = 0;
     var finish_reason: []const u8 = "length";
     var rng_ctr: u64 = 1;
     var cur_tok = next_tok;
@@ -526,6 +528,8 @@ fn handleQwen4ChatCompletions(
                 for (0..got_d) |i| block_in[i + 1] = drafts[i];
                 const vr = try qeng.verifyBlockMtp(block_in[0 .. got_d + 1], sparams, rng_ctr);
                 rng_ctr += got_d + 2;
+                mtp_acc_tot += vr.n_accept;
+                mtp_draft_tot += got_d;
                 adapt.recordVerifyStep(vr.n_accept, got_d);
 
                 var stopped = false;
@@ -561,9 +565,11 @@ fn handleQwen4ChatCompletions(
     try state.cache.saveCheckpointAny(any_eng, 1, committed.items.len, cur_tok);
 
     const gen_ms = @as(f64, @floatFromInt(nowNs() - t_gen0)) / 1e6;
-    std.debug.print("[qwen4-req] prompt={d} (cached={d}, prefill={d:.1}ms) | gen={d} in {d:.1}ms = {d:.1} tok/s\n", .{
+    const mtp_pct: f64 = if (mtp_draft_tot > 0) (100.0 * @as(f64, @floatFromInt(mtp_acc_tot)) / @as(f64, @floatFromInt(mtp_draft_tot))) else 0.0;
+    std.debug.print("[qwen4-req] prompt={d} (cached={d}, prefill={d:.1}ms) | gen={d} in {d:.1}ms = {d:.1} tok/s | mtp_acc={d}/{d} ({d:.1}%)\n", .{
         prompt_ids.len, start_pos, prefill_ms, gen_count, gen_ms,
         if (gen_ms > 0.0) (@as(f64, @floatFromInt(gen_count)) / (gen_ms / 1000.0)) else 0.0,
+        mtp_acc_tot, mtp_draft_tot, mtp_pct,
     });
 
     if (bw_opt) |*bw| {

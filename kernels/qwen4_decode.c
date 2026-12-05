@@ -1640,13 +1640,13 @@ __attribute__((amdgpu_flat_work_group_size(256, 256)))
 void qwen4_gemv_q6_k_q8_1(const uint8_t* __restrict__ W,
                           const block_q8_1_exact* __restrict__ X,
                           float* __restrict__ Y,
-                          uint32_t M, uint32_t out_dim, uint32_t in_dim) {
+                          uint32_t M, uint32_t out_dim, uint32_t in_dim, uint32_t total_rows) {
     uint32_t tid = __builtin_amdgcn_workitem_id_x();
     uint32_t sub = tid & 7u;
     uint32_t row = __builtin_amdgcn_workgroup_id_x() * 32u + (tid >> 3);
     if (row >= out_dim) return;
     uint32_t nb = in_dim >> 8;
-    uint64_t total_blocks = (uint64_t)out_dim * nb;
+    uint64_t total_blocks = (uint64_t)total_rows * nb;
     const uint8_t* qp_row = W + ((uint64_t)row * nb) * 208u;
     const uint16_t* dp_row = (const uint16_t*)(W + total_blocks * 208u) + (uint64_t)row * nb;
 
@@ -2111,6 +2111,125 @@ void qwen4_moe_gemv_q34_q8_1(const uint8_t* __restrict__ W_exps,
     }
     float res = subwave8_sum(acc);
     if (sub == 0u) Y[((uint64_t)m * 9u + slot) * out_dim + row] = res;
+}
+
+// GPU Expert Grouping for Prefill: bucket T*8 (tok, slot) pairs by expert_id [0..255]
+// Grid: (1, 1, 1), Block: (256, 1, 1)
+static __attribute__((address_space(3), loader_uninitialized)) uint32_t lds_exp_cnt[256];
+static __attribute__((address_space(3), loader_uninitialized)) uint32_t lds_exp_off[256];
+
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_moe_group_sort_u32(const uint32_t* __restrict__ topk_idx, // [T, 8]
+                              uint32_t* __restrict__ exp_off,        // [256]
+                              uint32_t* __restrict__ exp_cnt,        // [256]
+                              uint32_t* __restrict__ pair_tok,       // [T * 8]
+                              uint32_t* __restrict__ pair_slot,      // [T * 8]
+                              uint32_t T) {
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    lds_exp_cnt[tid] = 0u;
+    LDS_BARRIER();
+    uint32_t total = T * 8u;
+    for (uint32_t i = tid; i < total; i += 256u) {
+        uint32_t e = topk_idx[i] & 255u;
+        __atomic_fetch_add(&lds_exp_cnt[e], 1u, __ATOMIC_RELAXED);
+    }
+    LDS_BARRIER();
+    if (tid == 0u) {
+        uint32_t acc = 0u;
+        for (uint32_t e = 0; e < 256u; e++) {
+            lds_exp_off[e] = acc;
+            exp_off[e] = acc;
+            exp_cnt[e] = lds_exp_cnt[e];
+            acc += lds_exp_cnt[e];
+        }
+    }
+    LDS_BARRIER();
+    for (uint32_t i = tid; i < total; i += 256u) {
+        uint32_t e = topk_idx[i] & 255u;
+        uint32_t pos = __atomic_fetch_add(&lds_exp_off[e], 1u, __ATOMIC_RELAXED);
+        pair_tok[pos] = i >> 3;
+        pair_slot[pos] = i & 7u;
+    }
+}
+
+// Grouped Routed MoE Prefill (IQ3_S, IQ3_XXS, IQ4_XS, Q4_K, Q5_K, Q4_0):
+// Reads each expert's weights ONCE per 4 tokens assigned to that expert (up to 4x bandwidth savings, 0 extra VRAM!)
+// Grid: (ceil(out_dim / 32), 256, 1), Block: (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_moe_grouped_q34_q8_1(const uint8_t* __restrict__ W_exps,
+                                const block_q8_1_exact* __restrict__ X,
+                                const uint32_t* __restrict__ exp_off,
+                                const uint32_t* __restrict__ exp_cnt,
+                                const uint32_t* __restrict__ pair_tok,
+                                const uint32_t* __restrict__ pair_slot,
+                                float* __restrict__ Y,
+                                uint32_t out_dim, uint32_t in_dim,
+                                uint32_t n_experts, uint32_t gtype_exp, uint32_t x_per_slot) {
+    uint32_t e = __builtin_amdgcn_workgroup_id_y();
+    uint32_t cnt = exp_cnt[e];
+    if (cnt == 0u) return;
+    uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    uint32_t sub = tid & 7u;
+    uint32_t row = __builtin_amdgcn_workgroup_id_x() * 32u + (tid >> 3);
+    if (row >= out_dim) return;
+
+    uint32_t off = exp_off[e];
+    uint32_t nb = in_dim >> 8;
+    uint32_t qb = soa_qb_256(gtype_exp);
+    uint32_t mb = soa_mb_256(gtype_exp);
+    uint64_t total_blocks = (uint64_t)n_experts * out_dim * nb;
+    uint64_t global_row = (uint64_t)e * out_dim + row;
+    const uint8_t* qp_row = W_exps + (global_row * nb) * qb;
+    const uint8_t* mp_row = W_exps + total_blocks * qb + (global_row * nb) * mb;
+    uint32_t x_nb = in_dim >> 5;
+
+    for (uint32_t c0 = 0; c0 < cnt; c0 += 4u) {
+        uint32_t n_tok = (cnt - c0 < 4u) ? (cnt - c0) : 4u;
+        uint32_t toks[4] = {0,0,0,0}, slots[4] = {0,0,0,0};
+        for (uint32_t k = 0; k < n_tok; k++) {
+            toks[k] = pair_tok[off + c0 + k];
+            slots[k] = pair_slot[off + c0 + k];
+        }
+        float acc[4] = {0,0,0,0};
+        for (uint32_t b = 0; b < nb; b++) {
+            for (uint32_t k = 0; k < n_tok; k++) {
+                const block_q8_1_exact* xb = x_per_slot
+                    ? (X + ((uint64_t)toks[k] * 9u + slots[k]) * x_nb + b * 8u + sub)
+                    : (X + (uint64_t)toks[k] * x_nb + b * 8u + sub);
+                acc[k] += dot_soa_q34_sub32(qp_row, mp_row, b, sub, xb, gtype_exp);
+            }
+        }
+        for (uint32_t k = 0; k < n_tok; k++) {
+            float res = subwave8_sum(acc[k]);
+            if (sub == 0u) Y[((uint64_t)toks[k] * 9u + slots[k]) * out_dim + row] = res;
+        }
+    }
+}
+
+// Copy shared-expert WMMA output [T, out_dim] into slot 8 of Y[T, 9, out_dim]
+// Grid: (ceil(out_dim / 256), T, 1), Block: (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_scatter_shexp_f32(const float* __restrict__ src, float* __restrict__ Y, uint32_t out_dim) {
+    uint32_t d = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+    uint32_t m = __builtin_amdgcn_workgroup_id_y();
+    if (d < out_dim) Y[((uint64_t)m * 9u + 8u) * out_dim + d] = src[(uint64_t)m * out_dim + d];
+}
+
+// Extract slot 8 from Y[T, 9, ffn] + SwiGLU -> [T, ffn] FP32 for WMMA shared-expert down proj
+// Grid: (ceil(ffn / 256), T, 1), Block: (256, 1, 1)
+__attribute__((amdgpu_kernel))
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void qwen4_shexp_swiglu_f32(const float* __restrict__ gate, const float* __restrict__ up,
+                            float* __restrict__ out_f32, uint32_t ffn) {
+    uint32_t d = __builtin_amdgcn_workgroup_id_x() * 256u + __builtin_amdgcn_workitem_id_x();
+    uint32_t m = __builtin_amdgcn_workgroup_id_y();
+    if (d < ffn) {
+        uint64_t idx = ((uint64_t)m * 9u + 8u) * ffn + d;
+        out_f32[(uint64_t)m * ffn + d] = fast_silu(gate[idx]) * up[idx];
+    }
 }
 
 // ============================================================================
