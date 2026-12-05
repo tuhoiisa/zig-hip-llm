@@ -244,6 +244,13 @@ pub const Qwen4Engine = struct {
     gdn_states_snap: [30]?*anyopaque = @splat(null), // Allocated on demand for MTP M=2..4 rollback
     gdn_convs_snap: [30]?*anyopaque = @splat(null),
     ple_conv_hist: ?*anyopaque = null, // [16, 4, 2048] FP32 = 512 KiB
+    ple_conv_snap: ?*anyopaque = null,
+    mtp_k_cache: ?*anyopaque = null, // Dense QSA KV cache for blk.40 MTP (no indexer)
+    mtp_v_cache: ?*anyopaque = null,
+    d_mtp_eh: ?*anyopaque = null, // [4, 4096] FP32
+    d_mtp_eh_q8: ?*anyopaque = null, // [4, 128] block_q8_1_exact
+    d_mtp_R: ?*anyopaque = null, // [4, 2048] FP32
+    mtp_snap_ready: bool = false,
     qsa_k_caches: [10]?*anyopaque = @splat(null),
     qsa_v_caches: [10]?*anyopaque = @splat(null),
     qsa_idx_fp8: [10]?*anyopaque = @splat(null), // [ceil(ctx/4), 128] packed FP8 E4M3
@@ -578,8 +585,23 @@ pub const Qwen4Engine = struct {
         }
     }
 
+    fn uploadSoAMaybeIq2Xs(self: *Qwen4Engine, name: []const u8, quant_iq2_xs: bool) !WeightBuf {
+        if (!quant_iq2_xs) return try self.uploadSoA(name);
+        const ref = self.bundle.findTensor(name) orelse return error.MissingTensor;
+        const bytes = ref.data();
+        const iq2 = try quant_repack.compressToIq2XsSoA(self.alloc, ref.info.ggml_type, bytes, @intCast(ref.info.numElements()));
+        defer self.alloc.free(iq2);
+        const ptr = try self.rt.alloc(iq2.len);
+        try self.rt.upload(ptr, iq2);
+        return .{
+            .ptr = ptr,
+            .gtype = .IQ2_XS,
+            .cols = @intCast(ref.info.dims[0]),
+            .rows = @intCast(ref.info.dims[1]),
+        };
+    }
+
     fn uploadMtpLayer(self: *Qwen4Engine, quant_iq2_xs: bool) !void {
-        _ = quant_iq2_xs; // Load-time IQ2_XS compression wired in Phase Q3
         self.mtp.enabled = true;
         self.mtp.enorm = try self.uploadRawOpt("blk.40.nextn.enorm.weight") orelse try self.uploadRawOpt("nextn.enorm.weight");
         self.mtp.hnorm = try self.uploadRawOpt("blk.40.nextn.hnorm.weight") orelse try self.uploadRawOpt("nextn.hnorm.weight");
@@ -598,14 +620,24 @@ pub const Qwen4Engine = struct {
         // No QSA indexer cache for blk.40 MTP (dense causal)
         lw.router_bf16 = try self.uploadBf16Opt("blk.40.ffn_gate_inp.weight");
         lw.shexp_gate_inp_bf16 = try self.uploadBf16Opt("blk.40.ffn_gate_inp_shexp.weight");
-        lw.ffn_gate_exps = try self.uploadSoA("blk.40.ffn_gate_exps.weight");
-        lw.ffn_up_exps = try self.uploadSoA("blk.40.ffn_up_exps.weight");
-        lw.ffn_down_exps = try self.uploadSoA("blk.40.ffn_down_exps.weight");
+        lw.ffn_gate_exps = try self.uploadSoAMaybeIq2Xs("blk.40.ffn_gate_exps.weight", quant_iq2_xs);
+        lw.ffn_up_exps = try self.uploadSoAMaybeIq2Xs("blk.40.ffn_up_exps.weight", quant_iq2_xs);
+        lw.ffn_down_exps = try self.uploadSoAMaybeIq2Xs("blk.40.ffn_down_exps.weight", quant_iq2_xs);
         lw.ffn_gate_shexp = try self.uploadSoA("blk.40.ffn_gate_shexp.weight");
         lw.ffn_up_shexp = try self.uploadSoA("blk.40.ffn_up_shexp.weight");
         lw.ffn_down_shexp = try self.uploadSoA("blk.40.ffn_down_shexp.weight");
         self.mtp.layer = lw;
         self.mtp.hc_head = try self.loadHc("blk.40.nextn.hc_head");
+
+        const kv_bytes: usize = @as(usize, self.full_ctx_cap) * 2 * 8 * 18;
+        self.mtp_k_cache = try self.rt.alloc(kv_bytes);
+        self.mtp_v_cache = try self.rt.alloc(kv_bytes);
+        self.d_mtp_eh = try self.rt.alloc(4 * 4096 * 4);
+        self.d_mtp_eh_q8 = try self.rt.alloc(4 * 128 * 40);
+        self.d_mtp_R = try self.rt.alloc(4 * 2048 * 4);
+        if (quant_iq2_xs) {
+            std.debug.print("[qwen4] MTP blk.40 loaded with load-time IQ2_XS expert compression (~265 MiB)\n", .{});
+        }
     }
 
     fn allocateStatesAndScratch(self: *Qwen4Engine) !void {
@@ -1166,5 +1198,219 @@ pub const Qwen4Engine = struct {
             last_tok = try self.stepToken(t);
         }
         return last_tok;
+    }
+
+    fn ensureMtpSnapshots(self: *Qwen4Engine) !void {
+        if (self.mtp_snap_ready) return;
+        const gdn_s_bytes: usize = 32 * 128 * 128 * 4;
+        const gdn_c_bytes: usize = 3 * 8192 * 4;
+        for (0..30) |i| {
+            self.gdn_states_snap[i] = try self.rt.alloc(gdn_s_bytes);
+            self.gdn_convs_snap[i] = try self.rt.alloc(gdn_c_bytes);
+        }
+        self.ple_conv_snap = try self.rt.alloc(16 * 4 * 2048 * 4);
+        self.mtp_snap_ready = true;
+    }
+
+    /// Snapshot GDN FP32 states + GDN conv1d + PLE conv1d on GPU before M=2..4 verify.
+    fn snapshotStatesForMtp(self: *Qwen4Engine) !void {
+        try self.ensureMtpSnapshots();
+        const s_floats: u32 = 32 * 128 * 128;
+        const c_floats: u32 = 3 * 8192;
+        const p_floats: u32 = 16 * 4 * 2048;
+        for (0..30) |i| {
+            var src_s = self.gdn_states[i]; var dst_s = self.gdn_states_snap[i]; var ns = s_floats;
+            var args_s = [_]?*anyopaque{ @ptrCast(&src_s), @ptrCast(&dst_s), @ptrCast(&ns) };
+            try self.rt.launch(self.dk.copy_f32, ((s_floats / 4) + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args_s);
+
+            var src_c = self.gdn_convs[i]; var dst_c = self.gdn_convs_snap[i]; var nc = c_floats;
+            var args_c = [_]?*anyopaque{ @ptrCast(&src_c), @ptrCast(&dst_c), @ptrCast(&nc) };
+            try self.rt.launch(self.dk.copy_f32, ((c_floats / 4) + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args_c);
+        }
+        var src_p = self.ple_conv_hist; var dst_p = self.ple_conv_snap; var np = p_floats;
+        var args_p = [_]?*anyopaque{ @ptrCast(&src_p), @ptrCast(&dst_p), @ptrCast(&np) };
+        try self.rt.launch(self.dk.copy_f32, ((p_floats / 4) + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args_p);
+    }
+
+    /// Exact atomic rollback of GDN states, GDN conv1d, PLE conv1d, PLE 2-token history, and pos.
+    pub fn rollbackMtpState(self: *Qwen4Engine, pos_before: u32, prev1_before: u32, prev2_before: u32, accepted_tokens: []const u32) !void {
+        const s_floats: u32 = 32 * 128 * 128;
+        const c_floats: u32 = 3 * 8192;
+        const p_floats: u32 = 16 * 4 * 2048;
+        for (0..30) |i| {
+            var src_s = self.gdn_states_snap[i]; var dst_s = self.gdn_states[i]; var ns = s_floats;
+            var args_s = [_]?*anyopaque{ @ptrCast(&src_s), @ptrCast(&dst_s), @ptrCast(&ns) };
+            try self.rt.launch(self.dk.copy_f32, ((s_floats / 4) + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args_s);
+
+            var src_c = self.gdn_convs_snap[i]; var dst_c = self.gdn_convs[i]; var nc = c_floats;
+            var args_c = [_]?*anyopaque{ @ptrCast(&src_c), @ptrCast(&dst_c), @ptrCast(&nc) };
+            try self.rt.launch(self.dk.copy_f32, ((c_floats / 4) + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args_c);
+        }
+        var src_p = self.ple_conv_snap; var dst_p = self.ple_conv_hist; var np = p_floats;
+        var args_p = [_]?*anyopaque{ @ptrCast(&src_p), @ptrCast(&dst_p), @ptrCast(&np) };
+        try self.rt.launch(self.dk.copy_f32, ((p_floats / 4) + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args_p);
+
+        self.pos = pos_before;
+        self.ple_prev1 = prev1_before;
+        self.ple_prev2 = prev2_before;
+        self.h_stage.pos = pos_before;
+        try hip.check(self.rt.hipMemcpyAsync(self.d_pos, &self.h_stage.pos, 4, hip.hipMemcpyHostToDevice, self.stream));
+
+        // Replay only accepted tokens to leave GDN states, PLE conv, and QSA KV + indexer cell count exact
+        for (accepted_tokens) |tok| {
+            _ = try self.stepToken(tok);
+        }
+    }
+
+    /// Draft 1..3 speculative tokens using 1-layer MTP (`blk.40` dense QSA + MoE + shared output.weight).
+    pub fn draftMtpTokens(self: *Qwen4Engine, anchor_tok: u32, out_drafts: []u32) !usize {
+        if (!self.mtp.enabled or out_drafts.len == 0) return 0;
+        const dim = self.cfg.hidden_size;
+        const zc: u32 = if (self.zero_centered_norm) 1 else 0;
+        const lm_rows: u32 = if (self.mtp_shortlist > 0 and self.mtp_shortlist < self.n_vocab) self.mtp_shortlist else self.n_vocab;
+        var cur_tok = anchor_tok;
+        const depth = @min(out_drafts.len, 3);
+
+        for (0..depth) |step| {
+            self.h_stage.tok_ids[0] = cur_tok;
+            try hip.check(self.rt.hipMemcpyAsync(self.d_tok_ids, &self.h_stage.tok_ids, 4, hip.hipMemcpyHostToDevice, self.stream));
+            // Embed cur_tok into d_x (1 stream)
+            {
+                var e_a = self.tok_embd.ptr; var t_a = self.d_tok_ids; var r_a = self.d_x;
+                var d_a = dim; var h_a: u32 = 1; var g_a: u32 = @intFromEnum(self.tok_embd.gtype);
+                var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&t_a), @ptrCast(&r_a), @ptrCast(&d_a), @ptrCast(&h_a), @ptrCast(&g_a) };
+                try self.rt.launch(self.dk.embed_init_hc, (dim + 255) / 256, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            // Concat [RMSNorm_0(emb, enorm); RMSNorm_0(R_final[s], hnorm[s])] -> eh_proj -> d_mtp_R
+            {
+                var e_a = self.d_x; var rf_a = self.d_R; var we_a = self.mtp.enorm; var wh_a = self.mtp.hnorm;
+                var eo_a = self.d_mtp_eh; var eq_a = self.d_mtp_eh_q8; var d_a = dim; var eps_a = self.cfg.rms_eps; var z_a = zc;
+                var args = [_]?*anyopaque{ @ptrCast(&e_a), @ptrCast(&rf_a), @ptrCast(&we_a), @ptrCast(&wh_a), @ptrCast(&eo_a), @ptrCast(&eq_a), @ptrCast(&d_a), @ptrCast(&eps_a), @ptrCast(&z_a) };
+                try self.rt.launch(self.dk.mtp_eh_concat_q8_1, 4, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            try self.launchDenseGemv(self.mtp.eh_proj, self.d_mtp_eh_q8, self.d_mtp_eh, self.d_mtp_R, 4, dim, 2 * dim);
+
+            // Run 1-layer blk.40 (dense QSA, no indexer) + MoE + nextn.hc_head -> shared output.weight
+            const saved_R = self.d_R;
+            self.d_R = self.d_mtp_R;
+            defer self.d_R = saved_R;
+
+            const lw = &self.mtp.layer;
+            try self.launchHcPre(lw.hc_attn, 1);
+            try self.launchDenseGemv(lw.qsa_wq, self.d_xq8, self.d_x, self.d_qkvz, 1, 8192, dim);
+            try self.launchDenseGemv(lw.qsa_wk, self.d_xq8, self.d_x, self.d_qsa_k, 1, 512, dim);
+            try self.launchDenseGemv(lw.qsa_wv, self.d_xq8, self.d_x, self.d_qsa_v, 1, 512, dim);
+            {
+                var qi_a = self.d_qkvz; var ki_a = self.d_qsa_k; var vi_a = self.d_qsa_v;
+                var qn_a = lw.qsa_q_norm; var kn_a = lw.qsa_k_norm;
+                var qo_a = self.d_qsa_q; var go_a = self.d_qsa_gate;
+                var kc_a = self.mtp_k_cache; var vc_a = self.mtp_v_cache;
+                var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var th_a = self.cfg.rope_theta; var e_a = self.cfg.rms_eps; var z_a = zc;
+                var args = [_]?*anyopaque{ @ptrCast(&qi_a), @ptrCast(&ki_a), @ptrCast(&vi_a), @ptrCast(&qn_a), @ptrCast(&kn_a), @ptrCast(&qo_a), @ptrCast(&go_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&th_a), @ptrCast(&e_a), @ptrCast(&z_a) };
+                try self.rt.launch(self.dk.qsa_qkv_rope_store_q4_0, 18, 1, 1, 64, 1, 1, 0, self.stream, &args);
+            }
+            {
+                const qk_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
+                var q_a = self.d_qsa_q; var kc_a = self.mtp_k_cache; var vc_a = self.mtp_v_cache;
+                var sb_a: ?*anyopaque = null; var scnt_a: ?*anyopaque = null;
+                var po_a = self.d_qsa_part_o; var pm_a = self.d_qsa_part_m; var pl_a = self.d_qsa_part_l;
+                var p_a = self.d_pos; var cap_a = self.full_ctx_cap; var ns_a: u32 = 16; var qks_a = qk_scale;
+                var args = [_]?*anyopaque{ @ptrCast(&q_a), @ptrCast(&kc_a), @ptrCast(&vc_a), @ptrCast(&sb_a), @ptrCast(&scnt_a), @ptrCast(&po_a), @ptrCast(&pm_a), @ptrCast(&pl_a), @ptrCast(&p_a), @ptrCast(&cap_a), @ptrCast(&ns_a), @ptrCast(&qks_a) };
+                try self.rt.launch(self.dk.qsa_sparse_flashdecode_q4_0, 2, 16, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var po_a = self.d_qsa_part_o; var pm_a = self.d_qsa_part_m; var pl_a = self.d_qsa_part_l;
+                var g_a = self.d_qsa_gate; var yo_a = self.d_attn_o; var yq_a = self.d_attn_oq8; var ns_a: u32 = 16;
+                var args = [_]?*anyopaque{ @ptrCast(&po_a), @ptrCast(&pm_a), @ptrCast(&pl_a), @ptrCast(&g_a), @ptrCast(&yo_a), @ptrCast(&yq_a), @ptrCast(&ns_a) };
+                try self.rt.launch(self.dk.qsa_sparse_combine_q8_1, 16, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            try self.launchDenseGemv(lw.qsa_wo, self.d_attn_oq8, self.d_attn_o, self.d_y, 1, dim, 4096);
+            try self.launchHcPost(1);
+            try self.launchHcPre(lw.hc_ffn, 1);
+            try self.launchMoeBlock(lw, 1);
+            try self.launchHcPost(1);
+            try self.launchHcPre(self.mtp.hc_head, 1);
+            try self.launchDenseGemv(self.output, self.d_xq8, self.d_x, self.d_logits, 1, lm_rows, dim);
+            {
+                var l_a = self.d_logits; var o_a = self.d_out_ids; var v_a = lm_rows;
+                var args = [_]?*anyopaque{ @ptrCast(&l_a), @ptrCast(&o_a), @ptrCast(&v_a) };
+                try self.rt.launch(self.dk.argmax, 1, 1, 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.out_ids, self.d_out_ids, 4, hip.hipMemcpyDeviceToHost, self.stream));
+            try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
+            cur_tok = self.h_stage.out_ids[0];
+            out_drafts[step] = cur_tok;
+        }
+        return depth;
+    }
+
+    pub const VerifyMtpResult = struct {
+        n_accept: usize,
+        bonus_tok: u32,
+    };
+
+    /// Verify M = 2..4 tokens via captured HIP Graph with exact atomic GDN+PLE+QSA rollback on mismatch.
+    pub fn verifyBlockMtp(self: *Qwen4Engine, block_tokens: []const u32, params: sampler.SamplerParams, rng_counter: u64) !VerifyMtpResult {
+        const M: usize = block_tokens.len;
+        if (M < 2 or M > 4) return error.InvalidVerifySize;
+
+        const pos_before = self.pos;
+        const prev1_before = self.ple_prev1;
+        const prev2_before = self.ple_prev2;
+        try self.snapshotStatesForMtp();
+
+        const ple_bytes = self.gatherPleRowsHost(block_tokens);
+        @memcpy(self.h_stage.tok_ids[0..M], block_tokens);
+        try hip.check(self.rt.hipMemcpyAsync(self.d_tok_ids, &self.h_stage.tok_ids, M * 4, hip.hipMemcpyHostToDevice, self.stream));
+        if (ple_bytes > 0) {
+            try hip.check(self.rt.hipMemcpyAsync(self.d_ple_staged, &self.h_stage.ple_rows, ple_bytes, hip.hipMemcpyHostToDevice, self.stream));
+        }
+
+        if (self.verify_graph_execs[M] == null) {
+            try hip.check(self.rt.hipStreamBeginCapture(self.stream, 0));
+            try self.buildTrunkForward(@intCast(M));
+            try hip.check(self.rt.hipStreamEndCapture(self.stream, &self.verify_graphs[M]));
+            try hip.check(self.rt.hipGraphInstantiate(&self.verify_graph_execs[M], self.verify_graphs[M], null, null, 0));
+        }
+        try hip.check(self.rt.hipGraphLaunch(self.verify_graph_execs[M], self.stream));
+        if (params.temperature > 0.0) {
+            // Lossless GPU sampling across all M rows with fixed RNG advance (n_max + 2)
+            {
+                var l_a = self.d_logits; var wm_a = self.d_samp_max; var v_a = self.n_vocab;
+                var args = [_]?*anyopaque{ @ptrCast(&l_a), @ptrCast(&wm_a), @ptrCast(&v_a) };
+                try self.rt.launch(self.dk.sample_max_pass1, 32, @intCast(M), 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var l_a = self.d_logits; var wm_a = self.d_samp_max; var cv_a = self.d_samp_cval; var ci_a = self.d_samp_cid; var v_a = self.n_vocab;
+                var args = [_]?*anyopaque{ @ptrCast(&l_a), @ptrCast(&wm_a), @ptrCast(&cv_a), @ptrCast(&ci_a), @ptrCast(&v_a) };
+                try self.rt.launch(self.dk.sample_filter_pass2, 32, @intCast(M), 1, 256, 1, 1, 0, self.stream, &args);
+            }
+            {
+                var cv_a = self.d_samp_cval; var ci_a = self.d_samp_cid; var o_a = self.d_out_ids;
+                var it_a: f32 = 1.0 / params.temperature; var mp_a = params.min_p; var tp_a = params.top_p;
+                var sd_a = params.seed; var ct_a = rng_counter;
+                var args = [_]?*anyopaque{ @ptrCast(&cv_a), @ptrCast(&ci_a), @ptrCast(&o_a), @ptrCast(&it_a), @ptrCast(&mp_a), @ptrCast(&tp_a), @ptrCast(&sd_a), @ptrCast(&ct_a) };
+                try self.rt.launch(self.dk.sample_reduce_pass3, 1, @intCast(M), 1, 64, 1, 1, 0, self.stream, &args);
+            }
+        }
+        try hip.check(self.rt.hipMemcpyAsync(&self.h_stage.out_ids, self.d_out_ids, M * 4, hip.hipMemcpyDeviceToHost, self.stream));
+        try self.rt.syncStreamFast(self.stream, self.sync_event, self.spin_wait);
+
+        var n_accept: usize = 0;
+        while (n_accept + 1 < M and self.h_stage.out_ids[n_accept] == block_tokens[n_accept + 1]) : (n_accept += 1) {}
+        const bonus_tok = self.h_stage.out_ids[n_accept];
+
+        if (n_accept + 1 < M) {
+            try self.rollbackMtpState(pos_before, prev1_before, prev2_before, block_tokens[0 .. n_accept + 1]);
+        } else {
+            // All drafts accepted: advance PLE history & pos for all M tokens
+            for (block_tokens) |tok| {
+                self.ple_prev2 = self.ple_prev1;
+                self.ple_prev1 = tok;
+            }
+            self.pos = pos_before + @as(u32, @intCast(M));
+        }
+
+        return .{ .n_accept = n_accept, .bonus_tok = bonus_tok };
     }
 };
